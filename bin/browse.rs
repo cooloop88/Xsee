@@ -1089,6 +1089,12 @@ struct App {
     /// 鼠标扫过去 hover 没人发现，界面就"移上去没反应"。
     hover_menu: Option<usize>,
     scroll: i32,
+    /// 这一帧"面板底下是什么"的令牌：墙代号 + 皮肤 + 目录/条目/缩略图/滚动/指针等
+    /// 会让栏面底下像素变化的东西。面板成品面缓存拿它判命中；一样才准贴上一帧的面。
+    face_bg: u64,
+    /// 同上，另外摞进当前滚动位置。只有底栏、右栏这种"外扩那一圈会探进格子"的面用它；
+    /// 顶条、左栏、树底下是墙，滚动不该让它们重烘（否则滚缩略图时白扔十几毫秒）。
+    face_bg_scroll: u64,
     /// 上一帧画进常驻位图的那个滚动位置。这一帧只列表在动、而且动的距离不到一屏，
     /// 就把位图里那一屏整体搬到新位置，只补新露出来的那一条 —— 靠的就是这两个数之差。
     paint_scroll: i32,
@@ -1245,6 +1251,12 @@ struct App {
     /// 底坞当前的实际宽度（上一次绘制量出来的）。zones 拿它把坞居中摆，
     /// 帧与帧之间只差一次动画步长，看不见。
     dock_w: i32,
+    /// 底坞这一帧实际画出来的矩形（含右端对齐后的左缘）。条带帧只补它的落地影，
+    /// 不重画坞本身，所以要把这个矩形留着。
+    dock_rect: RECT,
+    /// 顶条这一帧实际画出来的矩形（胶囊右端会并进 ☰/窗钮那一格，比 `z.path` 宽）。
+    /// 条带帧只补它的落地影，不重画顶条本体。
+    title_rect: RECT,
     /// 顶条胶囊"装下全部内容"需要多宽（上一次绘制量出来的）。
     /// 胶囊按它收窄，面包屑和查找框之间就不会空出一大截——两边间距等于 `gap` 那一档。
     /// 0 = 还没量过，先按 940 的满宽画一帧。
@@ -1311,6 +1323,10 @@ struct App {
     crumb_hot: Option<usize>,
     /// 上一帧动画脏区带：下一帧的带子 = 上帧 ∪ 本帧，动画收尾清空。
     anim_dirty_prev: Option<RECT>,
+    /// 这一帧是左栏摊开/收起的布局动画帧：脏区已经按栏带收窄，允许局部重绘。
+    rail_pane: bool,
+    /// 这一帧是目录树节点展开/收起：脏区就是树浮片那一块，允许局部重绘。
+    tree_pane: bool,
     /// 显示名缓存：按 stamp（换目录/改名）与藏后缀开关失效。
     disp_cache: (usize, bool, Vec<String>),
     /// "挂在哪类里"角标缓存：按 stamp 失效 + 500ms 兜底（类目编辑要能看见）。
@@ -2339,6 +2355,8 @@ fn app() -> &'static Mutex<App> {
             hover_btn: None,
             hover_menu: None,
             scroll: 0,
+            face_bg: 0,
+            face_bg_scroll: 0,
             scroll_vel: 0.0,
             scroll_until: Instant::now(),
             anim_defer: false,
@@ -2438,6 +2456,8 @@ fn app() -> &'static Mutex<App> {
             mbtn: RECT::default(),
             menu_end: 0,
             dock_w: 0,
+            dock_rect: RECT::default(),
+            title_rect: RECT::default(),
             sarc_grow: 0,
             path_w: 0,
             pill_now: 0,
@@ -2461,6 +2481,8 @@ fn app() -> &'static Mutex<App> {
             crumb_ui: ui::control::Ui::new(),
             crumb_hot: None,
             anim_dirty_prev: None,
+            rail_pane: false,
+            tree_pane: false,
             disp_cache: (0usize, false, Vec::new()),
             cat_flags: (0usize, std::time::Instant::now(), Vec::new()),
             pv_stat: (String::new(), None, std::time::Instant::now()),
@@ -6163,8 +6185,105 @@ unsafe fn wall_bmp(hdc: HDC, w: i32, h: i32, s: &Theme) -> Option<HBITMAP> {
         e.set(e.get() + 1);
         e.get()
     });
+    // 旧墙已经没了，任何拿它当背景的面都不作数：整批放掉，下一帧重烘。
+    glass::face_cache_drop();
     CUR_WALL.with(|c| c.set(Some((dib, w, h, ep))));
     Some(dib)
+}
+
+/// 这一帧**四栏**（上栏 / 下栏 / 左栏 / 右栏）面板底下的"背景令牌"。
+///
+/// 只吃会让栏面底下那一块像素变化的东西：墙位图版本（`WALL_EPOCH`）、皮肤的配方
+/// （tint/opacity/hair/frame/hi/stroke_w/blur）、画幅类型（整窗帧 vs 局部帧）、
+/// DPI/缩放、版式与面板矩形所在的那套几何、以及格子内容（缩略图到货/换目录）。
+///
+/// **指针、悬停、选中、滚动一律不进这个键**：四栏的 `panel_face` 本身不随指针变
+/// （悬停/选中是叠在栏面之上画的，不改栏面像素），指针动一格不能把四栏磨砂全部重烘。
+/// 滚动只影响浮在格子上的目录树，树另用 `face_scroll_key`。
+fn face_bg_key(a: &App, rc: &RECT, full: bool, pane: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    WALL_EPOCH.with(|e| e.get()).hash(&mut h);
+    // 整窗帧与局部帧的底不一样：局部帧只把 `rd` 里的地面铺回去、格子只补 `ur`，
+    // 栏底下那一块可能是墙而不是卡片。两种帧的面必须分开存，不许互相顶替。
+    (full as u8, pane as u8).hash(&mut h);
+    a.th.name.hash(&mut h);
+    // 皮肤标识：栏面配方只由这几项决定（tint/alpha/blur 另在 `PanelKey` 里再认一次）。
+    let v = theme::visual();
+    (
+        v.opacity.map(f64::to_bits),
+        v.tint,
+        v.hair,
+        v.frame,
+        v.hi.map(f64::to_bits),
+        v.stroke_w,
+        v.blur_radius.map(f64::to_bits),
+        v.blur_sigma.map(f64::to_bits),
+    )
+        .hash(&mut h);
+    a.dir.hash(&mut h);
+    a.entries.len().hash(&mut h);
+    a.thumbs.len().hash(&mut h);
+    a.got.hash(&mut h);
+    a.err.hash(&mut h);
+    (a.mode as u8).hash(&mut h);
+    // DPI/缩放与卡片尺寸：面板圆角、糊影采样余量都按它算。
+    a.scale.to_bits().hash(&mut h);
+    a.thumb_h.hash(&mut h);
+    (a.sort as u8).hash(&mut h);
+    a.sort_desc.hash(&mut h);
+    a.filt_dirs.hash(&mut h);
+    a.filt_nonimg.hash(&mut h);
+    a.filt_cat.hash(&mut h);
+    // 版式/密度会改卡片位置，连带面板底下那一块像素；字体换了连字带都变。
+    a.layout.hash(&mut h);
+    a.density.hash(&mut h);
+    a.left_w.hash(&mut h);
+    a.pv_h.hash(&mut h);
+    a.bar_main.hash(&mut h);
+    a.bar_path.hash(&mut h);
+    a.bar_status.hash(&mut h);
+    a.tb_text.hash(&mut h);
+    a.tb_below.hash(&mut h);
+    (a.font.0 as isize).hash(&mut h);
+    (
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        a.flash.is_some(),
+        a.band.is_some(),
+        a.drag.is_some(),
+        a.menu_bar_on,
+        a.open_menu.is_some(),
+    )
+        .hash(&mut h);
+    (
+        a.bmenu.is_some(),
+        a.ctx_pop_open,
+        a.dlg.is_some(),
+        a.ren_edit.is_some(),
+        a.pop_dy,
+        a.pop_dy_tree,
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
+/// 只有**浮在格子上的目录树**才在四栏令牌之上再认滚动、目录内容与选中：
+/// 树就贴在格子上，格子一滚、选中一换，树底下的邻居就换了。
+/// 指针（`a.pt`）仍然不进：悬停是叠在树面之上画的，不改树面像素。
+fn face_scroll_key(base: u64, a: &App) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base.hash(&mut h);
+    (
+        a.scroll,
+        a.paint_scroll,
+        a.sel,
+        a.sel_lit,
+        a.marked.len(),
+    )
+        .hash(&mut h);
+    h.finish()
 }
 
 /// 把烘好的地面贴进 dst（窗口坐标，可以只是这一帧的更新矩形）。
@@ -6222,15 +6341,14 @@ unsafe fn paste_card_wall(hdc: HDC, r: &RECT) {
 ///
 /// 条带帧是把上一帧那一屏整体搬 dy，搬过来的像素分两种身份：
 ///   · 卡片矩形里的（卡面、缩略图、字）：挂的是内容坐标，搬到位就是对的；
-///   · 卡片矩形外的（缝、行间、右侧留白）：挂的其实是**窗口坐标**的墙，
+///   · 卡片矩形外的（缝、行间、右侧留白）：挂的是**窗口坐标**的底，
 ///     跟着搬就整体错位 dy——这就是"缩略图周围一圈很淡的虚影"。
 ///
-/// 老版本补缝铺的是 `skin.canvas` 纯色，那时候地面本来就是纯色，看不出差别；
-/// 现在地面是一张按窗口 cover 的照片，铺纯色就露馅：最右那条（末列卡片到滑块）
-/// 又宽又长，就是他说"最右边的缩略图到滑块之前都有虚影"的地方。
-/// 所以这里一律**贴墙**，不铺色——墙按窗口坐标取，位置天然是对的。
+/// 补的底与整窗帧是同一处落笔：都取 `CUR_WALL`（`wall_bmp` → `glass::bg_ground`
+/// 按 `sf.bg` 烘出来的那张整窗位图）。这里有且只有这一层，不铺纯色、不铺第二层。
 ///
-/// 返回 false 表示这一帧补不成（墙位图没建出来 / 不是卡片档），调用方退回整块重画。
+/// 返回 false 表示这一帧补不成（不是卡片档 / 底图位图还没建出来），
+/// 调用方退回整块重画。
 unsafe fn ground_gaps(hdc: HDC, a: &App, g: &RECT, s: &Theme) -> bool {
     if !cards(s) {
         return false;
@@ -6238,32 +6356,41 @@ unsafe fn ground_gaps(hdc: HDC, a: &App, g: &RECT, s: &Theme) -> bool {
     let Some((bmp, w, h, _)) = CUR_WALL.with(|c| c.get()) else {
         return false;
     };
+    let mem = CreateCompatibleDC(Some(hdc));
+    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+    gaps_rects(a, s, g, &mut |r| unsafe { paste_wall_rect(hdc, mem, g, w, h, &r) });
+    SelectObject(mem, old);
+    let _ = DeleteDC(mem);
+    true
+}
+
+/// 条带帧要补的"非卡片矩形"清单：列缝、行缝、末行以下、末行右边空位。
+/// 每一块都把底图按窗口坐标贴回（由调用方给落笔函数）。
+fn gaps_rects(a: &App, s: &Theme, g: &RECT, f: &mut impl FnMut(RECT)) {
     let (cw, ch) = a.cell_g(*g);
     let pitch = a.row_h().max(1);
     let cols = a.cols_n(g.right - g.left).max(1) as i32;
     let x0 = a.grid_x0(*g);
     let edge = card_edge(s);
-    let mem = CreateCompatibleDC(Some(hdc));
-    let old = SelectObject(mem, HGDIOBJ(bmp.0));
     // 列缝：最左那条留白 + 每两根列线 + 最右那条（末列卡片到滑块）。
-    paste_wall_rect(hdc, mem, g, w, h, &RECT { left: g.left, top: g.top, right: x0 + edge, bottom: g.bottom });
+    f(RECT { left: g.left, top: g.top, right: x0 + edge, bottom: g.bottom });
     for ccol in 1..cols {
         let x = x0 + ccol * cw;
-        paste_wall_rect(hdc, mem, g, w, h, &RECT { left: x - edge, top: g.top, right: x + edge, bottom: g.bottom });
+        f(RECT { left: x - edge, top: g.top, right: x + edge, bottom: g.bottom });
     }
-    paste_wall_rect(hdc, mem, g, w, h, &RECT { left: x0 + cols * cw - edge, top: g.top, right: g.right, bottom: g.bottom });
+    f(RECT { left: x0 + cols * cw - edge, top: g.top, right: g.right, bottom: g.bottom });
     // 行缝：上一行的底到这一行的顶（第一行顶上垫的那几像素也一起补）
     let top = (a.scroll / pitch).max(0);
     let lines = ((g.bottom - g.top) / pitch + 3).max(1);
     for ri in top.saturating_sub(1)..(top + lines) {
         let dy = ri as i64 * pitch as i64 - a.scroll as i64;
         let y = g.top + a.grid_top_pad() + dy as i32;
-        paste_wall_rect(hdc, mem, g, w, h, &RECT { left: g.left, top: y + ch, right: g.right, bottom: y + pitch });
+        f(RECT { left: g.left, top: y + ch, right: g.right, bottom: y + pitch });
     }
     if top == 0 {
         // 第一行顶上的垫高：上面那个循环从"上一行"起，头一行没有上一行，单独补。
         let y0 = g.top + a.grid_top_pad() - a.scroll;
-        paste_wall_rect(hdc, mem, g, w, h, &RECT { left: g.left, top: g.top, right: g.right, bottom: y0 });
+        f(RECT { left: g.left, top: g.top, right: g.right, bottom: y0 });
     }
     // 内容到头那两块的旧像素：条带把上一帧的卡片搬进了这两块，而这一帧没有格子会画
     // 到它们，滚到最头上就留着一片没消失的画面（他 2026-11-03 报）。
@@ -6275,34 +6402,17 @@ unsafe fn ground_gaps(hdc: HDC, a: &App, g: &RECT, s: &Theme) -> bool {
         let cols_n = cols as usize;
         let rows = n.div_ceil(cols_n) as i32;
         let y_last = g.top + a.grid_top_pad() + (rows - 1) * pitch - a.scroll;
-        paste_wall_rect(
-            hdc,
-            mem,
-            g,
-            w,
-            h,
-            &RECT { left: g.left, top: y_last + ch, right: g.right, bottom: g.bottom },
-        );
+        f(RECT { left: g.left, top: y_last + ch, right: g.right, bottom: g.bottom });
         let used = (n - (rows - 1) as usize * cols_n) as i32;
         if used < cols {
-            paste_wall_rect(
-                hdc,
-                mem,
-                g,
-                w,
-                h,
-                &RECT {
-                    left: x0 + used * cw - edge,
-                    top: y_last,
-                    right: g.right,
-                    bottom: y_last + ch,
-                },
-            );
+            f(RECT {
+                left: x0 + used * cw - edge,
+                top: y_last,
+                right: g.right,
+                bottom: y_last + ch,
+            });
         }
     }
-    SelectObject(mem, old);
-    let _ = DeleteDC(mem);
-    true
 }
 
 // ── 主页面 ⇄ 查看模式：上栏、下栏换脸 ───────────────────────────────────
@@ -6684,6 +6794,7 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
     if !xsee_host::viewer::is_open() && cap.right > g.right {
         g.right = cap.right;
     }
+    a.title_rect = g;
     // 主界面这一条不糊：底图本来就是一张磨砂感的地图，在它上面再糊一遍是重复做工
     // （他 2026-11-02 定："直接改成透明效果"）。只留落地影和发丝边。
     // 大图态这枚压在照片上、糊的是照片，那一路照旧现算模糊，走 `pane_ring` 而不是
@@ -6700,12 +6811,13 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
     // 第 7 色：四栏那道 1px 细边框单独可配（`sf.hair`），0 = 回落全场 `edge_color`。
     pane_top.edge = if s.layout.top.stroke() == 0 { 0 } else { glass::bar_edge(&s.skin) };
     if xsee_host::viewer::is_open() {
+        // 大图态底下是那张图，不是墙：不接面板底缓存（图一换令牌也认不出）。
         glass::pane_ring(hdc, &g, &pane_top);
     } else if !s.layout.top.float() {
         // 参数组 B：实底 + 只画朝内那条底边，和左栏/网格相接处不出双线。
-        glass::pane_slab(hdc, &g, &pane_top, glass::Sides::BOTTOM);
+        glass::pane_slab_cached(hdc, &g, &pane_top, glass::Sides::BOTTOM, a.face_bg);
     } else {
-        glass::pane_clear(hdc, &g, &pane_top);
+        glass::pane_clear_cached(hdc, &g, &pane_top, a.face_bg);
     }
     // 跟顶条同一张面、同一条边（2026-11-07 他点名合并）：☰ 与窗钮直接坐在顶条上，
     // 不再另开一枚胶囊、也不再有自己的底色和外框。
@@ -7380,6 +7492,7 @@ unsafe fn paint_bar(hdc: HDC, a: &mut App, s: &Theme) {
     };
     let g = RECT { left: gl, top: g0.top, right: gl + total, bottom: g0.bottom };
     a.dock_w = total;
+    a.dock_rect = g;
     // 底坞：面与上栏、左右栏、右键菜单**同一支**（`glass::of`，`sf.tint` +
     // `sf.opacity` 的真 alpha），只按 `L.bottom.*` 改几何（圆角、落不落影、描边）。
     // 栏下不铺空白区贴图。这一笔还是只能往上画、不能拿地面去铺：坞带左右两侧压着
@@ -7401,9 +7514,9 @@ unsafe fn paint_bar(hdc: HDC, a: &mut App, s: &Theme) {
 
     if !s.layout.bottom.float() {
         // 参数组 B：实底/平底通栏 + 只画朝内那条顶边，左右两头不描（不再和窗口边形成暗缝）。
-        glass::pane_slab(hdc, &g, &dock_pane, glass::Sides::TOP);
+        glass::pane_slab_cached(hdc, &g, &dock_pane, glass::Sides::TOP, a.face_bg);
     } else {
-        glass::pane_clear(hdc, &g, &dock_pane);
+        glass::pane_clear_cached(hdc, &g, &dock_pane, a.face_bg);
     }
 
     // ---- 一排按钮 ----
@@ -11307,8 +11420,12 @@ unsafe fn tree_toggle_keep(hwnd: HWND, row: usize, y_off: i32) {
     let h = (z.tree.bottom - z.tree.top - (32.0 * g.scale).round() as i32).max(0);
     let maxs = (rows.len() as i32 * rh - h).max(0);
     g.tscroll = (row as i32 * rh - y_off).clamp(0, maxs);
+    // 树节点开合只改树浮片自己那一块（行、选中、折叠箭头、滚动条）：脏区收窄到
+    // 树矩形 + 影子余量，`render_into` 走栏/树局部帧，不再整窗重排缩略图。
+    g.tree_pane = true;
+    let r = inflate_rect(z.tree, (32.0 * g.scale).round() as i32);
     drop(g);
-    refresh(hwnd);
+    invalidate(hwnd, &r);
 }
 
 /// 树里当前该点亮哪一行：先找完全相同的路径，找不到就沿路径往上找最近的上级行。
@@ -11580,17 +11697,17 @@ unsafe fn paint_rail(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     // 面已按 `of` 的 alpha 掺纱（与右键菜单同一支），糊影只在 `blur > 0` 时才烘。
     if flat {
         // 参数组 B：实底 + 只画朝内那条右边线。
-        glass::pane_slab(hdc, &g, &pane, glass::Sides::RIGHT);
+        glass::pane_slab_cached(hdc, &g, &pane, glass::Sides::RIGHT, a.face_bg);
     } else if a.rail_t > 0.0 && pane.blur > 0 {
         match rail_frost(hdc, a, z, s, pane.blur) {
-            Some(f) => glass::pane_frost(hdc, &g, &pane, &f),
+            Some(f) => glass::pane_frost_cached(hdc, &g, &pane, &f, a.face_bg),
             None => glass::pane(hdc, &g, &pane),
         }
     } else {
         // 不展开的时候这栏底下就是那面磨砂地图，什么东西都没被它盖住，所以全透；
         // 要糊的只有指上去展开那一档——它压住第一列卡片（他 2026-11-02 定的口径）。
         rail_frost_drop();
-        glass::pane_clear(hdc, &g, &pane);
+        glass::pane_clear_cached(hdc, &g, &pane, a.face_bg);
     }
     let face = mix(p.wall, pane.tint, pane.alpha as f64 / 255.0);
     let side = px(ITEM_SIDE);
@@ -11801,7 +11918,10 @@ unsafe fn paint_tree(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     pane.radius = trad;
     pane.edge = if s.layout.left.stroke() == 0 { 0 } else { glass::bar_edge(&s.skin) };
     pane.lift = 0;
-    glass::panel_face(hdc, &g, &pane);
+    // 左栏展开时它会盖住树左缘一截，树的糊影会读到不同宽度的栏：把展开进度并进令牌，
+    // 动画期间宁可每帧重烘，也别让树的糊影停在旧宽度上。
+    let bg = a.face_bg_scroll ^ (a.rail_t.to_bits() as u64).rotate_left(21);
+    glass::panel_face_cached(hdc, &g, &pane, bg);
     if pane.edge != 0 {
         glass::border(hdc, &g, pane.radius.max(1), pane.edge);
     }
@@ -12425,45 +12545,50 @@ unsafe fn paint_grid(
     band: Option<&RECT>,
     skip: Option<&RECT>,
     fresh: &HashSet<usize>,
+    // 条带帧里必须整块重画的静态区：栏落地影压在网格上的那几条边、浮在网格上的
+    // 目录树整条——这些像素被 ScrollDC 一起搬走了，必须按新位置重铺回底色。
+    force: &[RECT],
 ) {
     let t0g = std::time::Instant::now();
     a.zone(theme::Z_GRID);
     // 名字要不要带后缀跟资源管理器走：一帧读一次开关，改完系统设置下一帧就变。
     refresh_hide_ext();
     let g = z.grid;
-    // 那一档灰要铺到四栏的内缘，中间不留缝：`z.grid` 让开了滚动条槽和 2px 内收，
-    // 于是上、下、右三边各露出一条地面色的带子，只有左栏那头是贴着的
-    // （他 2026-11-06 点名：不要这条带子，和 HTML 一样）。
-    // 浮起档（版式 A）四周本来就有缝、要透出地面，那一档照旧只铺 `z.grid`。
-    // 空白层（`sf.blank` 第 6 色 / `sf.blank_img` 贴图）铺满整窗：四栏底下、
-    // 菜单底下和列表空白区是同一个底（他 2026-11-07 定：四栏只有一层，和菜单同一套）。
-    // 这是全软件唯一一处铺它的地方；栏下不再另铺地面或第二层贴图。
-    let gbg = a.client;
-    if gbg.right > gbg.left && gbg.bottom > gbg.top {
-        let keep_bg = clip(hdc, &gbg);
-        // 第 6 色：主窗列表空白统一读 `sf.blank`；没设就还是 `grid`（像素不变）。
-        glass::blank(hdc, &gbg, &s.skin, s.skin.grid);
-        let _ = RestoreDC(hdc, keep_bg);
-    }
+    // 整窗底只有底图这一层：`render_into` 的 `ground_paste` 已经按更新矩形把它铺满，
+    // 四栏内缘那条带子也由它覆盖。这里不再铺任何"网格底色"，也没有第二层。
     let keep7 = clip(hdc, &g);
     // 左栏底下那几列卡片照常画：栏子摊开时它右缘压着网格第一列，那一列的卡片正是
     // 玻璃要透出来的糊影源（见 paint_rail 的 rail_frost，烘的就是这一帧的像素）。
     // 以前这里在展开中把栏子那块从网格裁剪里挖掉，省下一列卡片的绘制，代价是
     // 烘出来的糊影里没有卡片，玻璃就成了一块死板的深色——"模糊效果没有了"。
     //
-    // 地面（那面图片墙）由 render_into 按更新矩形整块铺好了，这里不再铺：铺两遍
-    // 就多一次全网格 SRCCOPY，而且格子本来就是按"地面已经干净"算的。
-    // 只有列表 / 详细两档要自己铺底：这两档的行只在选中 / 悬停时上色，空行是"裸"的，
-    // 底色全靠这一块。卡片档不铺底，行与行之间直接透出墙来。
+    // 地面（`sf.bg` 那一层底图）由 render_into 按更新矩形整块铺好了，这里不再铺。
+    // 列表 / 详细两档也不铺整行底：只有选中行上 `sel_face` 色纱，空白行直接露底图。
+    // 卡片档的行缝同理，透出来的就是同一条底图。
     let listy = matches!(a.mode, Mode::List | Mode::Detail);
-    // 底色就是上面那一块 `gbg`（`grid` 那一档灰）：卡片自己是白，落在灰底上才分得出浮片。
-    // 条带帧成不成就看补缝：缝里的墙补回来了才留 band，补不成所有格子重画。
+    // 底色只有底图这一层：卡片自己是白，落在底图上才分得出浮片。
+    // 条带帧成不成就看补缝：缝里的底图补回来了才留 band，补不成所有格子重画。
     let mut band = band;
     if band.is_some() && !ground_gaps(hdc, a, &g, s) {
         band = None;
     }
     if !cards(s) {
         band = None;
+    }
+    // 条带帧：静态区（影边、目录树条）从墙重铺整块，再让格子循环把压在上面的格子
+    // 整卡重画。铺的是"这一帧该有的墙"，所以搬错的影、树像素不会残留。
+    if band.is_some() {
+        for zr in force {
+            let rr = RECT {
+                left: zr.left.max(g.left),
+                top: zr.top.max(g.top),
+                right: zr.right.min(g.right),
+                bottom: zr.bottom.min(g.bottom),
+            };
+            if rr.right > rr.left && rr.bottom > rr.top {
+                paste_card_wall(hdc, &rr);
+            }
+        }
     }
     let (first, last) = a.range(g);
     a.vis = (first, last);
@@ -12527,9 +12652,11 @@ unsafe fn paint_grid(
                 continue;
             }
         }
-        // 条带帧：这一格没被新露出来那条压上，位图里搬过来的就是它，一笔都不用动。
+        // 条带帧：这一格没被新露出来那条压上、也不在静态重铺区里，位图里搬过来的
+        // 就是它，一笔都不用动。
+        let in_force = force.iter().any(|zr| cross(&r, zr));
         if let Some(b) = band {
-            if !cross(&r, b) {
+            if !cross(&r, b) && !in_force {
                 // 半透明卡面不能跳：卡面里"透出来"的那截墙是上一次画卡时按当时的
                 // 位置烘进去的，跟着搬运就整体错位，卡边一圈对不上墙。
                 // 这格必须整卡重画（重画里会先 paste_card_wall 再叠半透明）。
@@ -13736,8 +13863,8 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let mut dims = None;
     if big.bottom - big.top > px(40.0) {
         let keep = round_clip(hdc, &big, px(12.0));
-        // 预览底就是列表地面那一档（#0e1116 出厂即 grid），不再钉一支
-        fill(hdc, &big, s.skin.grid);
+        // 预览底跟主界面同一个皮肤底色（`canvas`），不再另钉一支
+        fill(hdc, &big, s.skin.canvas);
         if let Some(t) = hit {
             dib_cover(hdc, &big, t.1, t.2, &t.3);
             dims = Some((t.4, t.5));
@@ -13750,7 +13877,7 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
                 big.top + (big.bottom - big.top - fsz) / 2,
                 fsz,
                 p.ink3,
-                s.skin.grid,
+                s.skin.canvas,
             );
         } else if a.sel != usize::MAX {
             let fsz = px(56.0);
@@ -13761,7 +13888,7 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
                 big.top + (big.bottom - big.top - fsz) / 2,
                 fsz,
                 s.skin.line,
-                s.skin.grid,
+                s.skin.canvas,
             );
         }
         unround(hdc, keep);
@@ -14196,7 +14323,7 @@ unsafe fn paint_pv_old(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             imgbox.top + (imgbox.bottom - imgbox.top - isz) / 2,
             isz,
             s.skin.acc,
-            if bands(s) { s.skin.canvas } else { s.skin.grid },
+            s.skin.canvas,
         );
         cap_l = "文件夹".to_string();
     } else if a.entries.get(a.sel).map(|e| !e.is_image).unwrap_or(false) {
@@ -14208,7 +14335,7 @@ unsafe fn paint_pv_old(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             imgbox.top + (imgbox.bottom - imgbox.top - isz) / 2,
             isz,
             s.skin.acc,
-            if bands(s) { s.skin.canvas } else { s.skin.grid },
+            s.skin.canvas,
         );
         cap_l = "非图片文件".to_string();
         cap_r = a
@@ -16736,7 +16863,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                                 };
                                 // 0 = 不设：色块画回落到的派生值，数值照写 0x000000（不设）。
                                 let fallback = if vk.key == "sf.blank" {
-                                    s.skin.surface(Surface::Grid)
+                                    s.skin.surface(Surface::Canvas)
                                 } else {
                                     glass::edge_color(&s.skin)
                                 };
@@ -20882,14 +21009,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let z = zones(&g, rc, mh);
     // 脏区整块落在列表里 = 这一帧只有列表在动。
     let gz = grid_box(&z, g.mode == Mode::Detail, &s);
-    // 脏区整块落在列表里 = 这一帧只有列表在动，走条带快路径（本批启用）：
-    // ScrollDC 把上一帧那屏整体搬到新的滚动位置，只补新露出来的那条带。
-    // 玻璃版布局下顶条/底坞/右栏都不压网格（底坞在墙底下方 32px、右栏在网格右缘
-    // 外 12px），压在墙上的只有两样——悬停展开的左栏（条带帧强制重画，见 hit_rail）
-    // 和目录树浮出（开着就直接退回整窗重绘）。XSEE_BAND=0 退回整窗口径做对拍。
-    // 条带快路径会留下未重建的栏面（只搬网格那一块），与"整窗单层底"的口径冲突：
-    // 这一版整段关掉，`only_grid` 恒假，既不搬也不再裁着画。
-    let only_grid = false;
+    // 条带快路径本身不重画栏面：栏面在这一帧里一个像素都不碰，所以不存在
+    // “二次合成透明度/磨砂”的机会，也不会把上一帧的栏面盖掉。
     let mut ur = RECT {
         left: upd.left.max(rc.left),
         top: upd.top.max(rc.top),
@@ -20912,11 +21033,72 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     } else {
         true
     };
-    // 唯一渲染路径：每帧整窗全量重绘（他 2026-11-07 定：四栏只有一层，可调透明度，
-    // 没有任何额外底；局部帧会留下未被重建的像素，色块/分色都由此而来）。
-    // 脏区不再参与：`upd` 一律当整窗，`rd` 等于 `rc`，裁剪与局部快路全部不走。
-    ur = rc;
-    let full = true;
+    // 脏区整块落在列表里 = 这一帧只有列表在动：只搬列表、只补新露出来的那一条带，
+    // 栏面一个像素都不碰（不重画栏 → 不会二次合成透明度/磨砂，也不会把栏面盖掉）。
+    // 条带帧会把压在列表上的栏**落地影**一起搬走，画完列表后单独补影（见下面
+    // `body_shadow` 那段），所以影不进这里的排除条件；栏/浮片/弹层本体压着列表就退回整窗。
+    let gzc = RECT {
+        left: gz.left.max(rc.left),
+        top: gz.top.max(rc.top),
+        right: gz.right.min(rc.right),
+        bottom: gz.bottom.min(rc.bottom),
+    };
+    let only_grid = !drag
+        && !g.first_paint
+        && within(&ur, &gzc)
+        && g.dlg.is_none()
+        && g.dlg_drag.is_none()
+        && !g.menu_bar_on
+        && g.open_menu.is_none()
+        && g.bmenu.is_none()
+        && !g.ctx_pop_open
+        && g.ctx_at.is_none()
+        && g.ctx_cat.is_none()
+        && g.flash.is_none()
+        && g.band.is_none()
+        && g.pop_dy == 0
+        && g.pop_dy_tree == 0
+        && g.rail_t == 0.0
+        && g.rail_em_t == 0.0
+        && !g.rail_hot
+        && !cross(&gzc, &z.insp)
+        && !cross(&gzc, &z.bar)
+        && !cross(&gzc, &RECT { left: z.path.left, top: rc.top, right: rc.right, bottom: z.path.bottom })
+        && !cross(&gzc, &z.rail);
+    // 栏/树局部帧：左栏摊开收起、树节点开合这几帧只动一格浮片，脏区已由
+    // `anim_tick`/`toggle` 收窄成那条带子。条件与「只画列表」同款——弹层、对话框、
+    // 拖框、改名框压着屏时一律退回整窗；更新区超过小半屏也不接（那说明是布局/换目录）。
+    // 另外必须真的压着左栏或树：否则窄脏区可能来自别的动画（淡入带、胶囊）。
+    // 左栏正在摊开/收起（`rail_t` 处于中间态）本身就是布局在动：这一段的任何窄脏区
+    // 都可以按局部帧画。`rail_pane` 只补"落定那一拍"（`rail_t` 已到 0/1、带子还没刷）。
+    let rail_anim = g.rail_t > 0.0 && g.rail_t < 1.0;
+    let pane_req = rail_anim || g.rail_pane || g.tree_pane;
+    g.rail_pane = false;
+    g.tree_pane = false;
+    let pane_frame = !only_grid
+        && pane_req
+        && !drag
+        && !g.first_paint
+        && g.dlg.is_none()
+        && g.dlg_drag.is_none()
+        && !g.menu_bar_on
+        && g.open_menu.is_none()
+        && g.bmenu.is_none()
+        && !g.ctx_pop_open
+        && g.ctx_at.is_none()
+        && g.ctx_cat.is_none()
+        && g.flash.is_none()
+        && g.band.is_none()
+        && g.ren_edit.is_none()
+        && g.pop_dy == 0
+        && g.pop_dy_tree == 0
+        && (ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
+            <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100
+        && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
+    if !only_grid && !pane_frame {
+        ur = rc;
+    }
+    let full = !only_grid && !pane_frame;
     let _ = base_ok;
     // 局部帧只画内容、不再合成栏面：栏面已经在成品底图 `base` 里（整窗画完那一刻
     // 抄下来的完整画面，见帧尾）。这里先算出 `ur` 里**属于栏**的那几块，随后
@@ -20993,6 +21175,10 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     g.pill = z.path;
     g.win_w = rc.right - rc.left;
     g.client = rc;
+    // 面板底令牌每帧算一次，五个栏面入口共用。算在这里：格子还没画，但"底下是什么"
+    // 只取决于状态，不取决于这一帧画到哪。
+    g.face_bg = face_bg_key(&*g, &rc, full, pane_frame);
+    g.face_bg_scroll = face_scroll_key(g.face_bg, &*g);
     // 探针钉住的那一枚：进度直接顶到放大到底那一档，不等动画帧（没钉就一次都不做）。
     if g.zoom_pin != iconzoom::NONE {
         let kk = g.zoom_pin;
@@ -21037,9 +21223,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 只画列表那一帧：面板、树、上栏、右栏一个字不动，只把列表这一块搬到新的
     // 滚动位置、补上新露出来的那一条。
     //
-    // 搬运会把地面（按窗口坐标 cover 的那张照片墙）一起搬走 dy，卡片缝里就露出
-    // "搬偏了的背景"。所以搬完必须按缝的位置把墙原位贴回来（ground_gaps）——
-    // 补缝里贴的是墙本身，不是纯色，这一步才不会再留下那圈淡虚影。
+    // 搬运会把底图（窗口坐标锚定的那一层）一起搬走 dy，卡片缝里就露出
+    // "搬偏了的背景"。所以搬完必须按缝的位置把底图原位贴回来（ground_gaps）——
+    // 贴的是同一张 `CUR_WALL`，与整窗帧的 `ground_paste` 一处同源。
     //
     // 绘制追帧限速（只作用于条带路径）：动量滚动的目标位置每帧最多追一行高，
     // 条带帧就恒是一两行格子，不会因为绘制慢、位移堆到近一整屏而退化成整格重画。
@@ -21076,8 +21262,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let covers = full
         || (ur.left <= z.grid.left
             && ur.top <= z.grid.top
-            && ur.right >= z.grid.right
-            && ur.bottom >= z.grid.bottom);
+            && ur.right >= z.grid.right.min(rc.right)
+            && ur.bottom >= z.grid.bottom.min(rc.bottom));
     let band_ok = band_scroll()
         && covers
         && !fresh
@@ -21086,6 +21272,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && dy != 0
         && dy.abs() < gh
         && matches!(g.mode, Mode::Grid | Mode::Small);
+    let mut force: Vec<RECT> = Vec::new();
     if only_grid && band_ok {
         let _ = ScrollDC(mem, 0, -dy, Some(&z.grid), Some(&z.grid), None, None);
         // 搬完空出来的那一条：往下滚露在底下，往上滚露在顶上
@@ -21094,6 +21281,70 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         } else {
             RECT { left: z.grid.left, top: z.grid.top, right: z.grid.right, bottom: (z.grid.top - dy).min(z.grid.bottom) }
         });
+        // 静态覆盖物（栏落地影落在网格上的四条边、浮在网格上的目录树）被
+        // ScrollDC 一起搬了位，必须从墙重铺。
+        //
+        // 但"要不要重铺"取决于栏本身怎么画，不能一律照搬四条边：
+        // - 栏不浮起（`L.*.float=false`）时没有落地影，栏本体又都在网格外，
+        //   搬进网格里的本来就是正确卡片——这四条边一条都不用重铺。
+        // - 树不浮起且实底（`sf.opacity=1`）时，重画是**覆盖式**：整块圆角矩形
+        //   被同一色填满，只有四个圆角缺口（实底铺不进去）会露出被搬偏的上一帧，
+        //   重铺那四个小方块就够，不碰整条树带里几十张卡片。
+        // - 树半透明（`sf.opacity<1`）会二次合成、树浮起会有影残差：这两种才整条重铺。
+        let m = glass::shadow_reach(s.scale);
+        let gcl = RECT {
+            left: z.grid.left.max(rc.left),
+            top: z.grid.top.max(rc.top),
+            right: z.grid.right.min(rc.right),
+            bottom: z.grid.bottom.min(rc.bottom),
+        };
+        let mut push = |r: RECT| {
+            if r.right > r.left && r.bottom > r.top {
+                force.push(r);
+            }
+        };
+        if s.layout.top.float() {
+            push(RECT { left: gcl.left, top: gcl.top, right: gcl.right, bottom: (gcl.top + m).min(gcl.bottom) });
+        }
+        if s.layout.bottom.float() {
+            push(RECT { left: gcl.left, top: (gcl.bottom - m).max(gcl.top), right: gcl.right, bottom: gcl.bottom });
+        }
+        if s.layout.left.float() {
+            push(RECT { left: gcl.left, top: gcl.top, right: (gcl.left + m).min(gcl.right), bottom: gcl.bottom });
+        }
+        if s.layout.right.float() {
+            push(RECT { left: (gcl.right - m).max(gcl.left), top: gcl.top, right: gcl.right, bottom: gcl.bottom });
+        }
+        if z.tree.right > z.tree.left {
+            let tree_pane = glass::of(&s.skin, s.scale);
+            let solid = tree_pane.alpha == 255 && !s.layout.left.float();
+            if solid {
+                // 树面是实底、不投影：重画是覆盖式的，只有四个圆角缺口要还回去。
+                // 缺口尺寸按树自己的圆角（`L.left.tree_radius`）算。
+                let rad = s
+                    .layout
+                    .tree_radius_px(s.scale, z.tree.bottom - z.tree.top, Tokens::new(s.scale).radius_of())
+                    .max(1);
+                let corners = [
+                    (z.tree.left, z.tree.top),
+                    (z.tree.right - rad, z.tree.top),
+                    (z.tree.left, z.tree.bottom - rad),
+                    (z.tree.right - rad, z.tree.bottom - rad),
+                ];
+                for (x, y) in corners {
+                    push(RECT { left: x, top: y, right: x + rad, bottom: y + rad });
+                }
+            } else {
+                // 半透明（会二次合成）或浮起（影会被搬走留残差）：整条压覆区从墙重铺。
+                // 下面多带 |dy|：上一帧的影被搬到旧位置上方的这一段，也要一起抹掉。
+                push(RECT {
+                    left: gcl.left,
+                    top: gcl.top,
+                    right: (z.tree.right + m).min(gcl.right),
+                    bottom: (z.tree.bottom + m + dy.abs()).min(gcl.bottom),
+                });
+            }
+        }
     }
     // 右键弹层盖着的时候，指针只是从弹层上扫过：画底下那屏时把指针当成不在屏上，
     // 树行、格子、按钮的悬停才不会在菜单底下跟着跑。只有弹层自己那几笔用真实位置。
@@ -21117,27 +21368,15 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && g.pop_dy == 0
         && g.pop_dy_tree == 0
         && g.zoom.tail();
-    // 四栏全部相接（都不浮起）且空白层开着 = 栏下用空白层那一支（`sf.blank` +
-    // 皮肤配了的 `sf.blank_img`）。13:19 那版局部帧就是这么铺的，观感是透明的。
-    let blank_all = !(s.layout.top.float()
-        || s.layout.bottom.float()
-        || s.layout.left.float()
-        || s.layout.right.float())
-        && glass::blank_on();
     let t_ground = std::time::Instant::now();
     // 条带帧的地面由补缝逐条贴回（paint_grid 里），这里不再整块重贴。
     // 但 ScrollDC 的搬运范围只有 z.grid，更新矩形比它大的那几条边（右侧那条滚动槽、
     // 滑块贴着框线的那一条）没人搬、也没人补：旧滑块会原地留着，看着就是滑块
-    // 拖出一条残影。这几条按窗口坐标贴回墙，滑块在 paint_grid 末尾重画。
+    // 拖出一条残影。这几条按窗口坐标贴回同一层底图，滑块在 paint_grid 末尾重画。
     if band.is_none() && !hover_frame {
-        // 栏下不铺任何额外一层。空白层（`sf.blank` + `sf.blank_img`）整窗只有一处落笔：
-        // `paint_grid` 的 `gbg = a.client`，四栏底下和菜单底下是同一个底。
-        // 地面（`sf.bg` 那支 `ground_paste`）只留给"空白层没配"的老皮肤路径，
-        // 两头不能同时铺（他 2026-11-07 定：四栏只有一层，和菜单同一套）。
-        if !blank_all {
-            let under = if full { rc } else { rd };
-            ground_paste(mem, &under, rc.right - rc.left, rc.bottom - rc.top, &s);
-        }
+        // 整窗只有底图这一层：栏下、菜单下、列表空白都是同一条 `sf.bg`，没有第二层。
+        let under = if full { rc } else { rd };
+        ground_paste(mem, &under, rc.right - rc.left, rc.bottom - rc.top, &s);
     } else {
         let g = z.grid;
         let sides = [
@@ -21148,6 +21387,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         ];
         for r in sides {
             if r.right > r.left && r.bottom > r.top {
+                // 同一个 `ground_paste`，窗口坐标贴回同一条底图。
                 ground_paste(mem, &r, rc.right - rc.left, rc.bottom - rc.top, &s);
             }
         }
@@ -21195,7 +21435,44 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         draw
     };
     let grid_skip = if full { None } else { Some(ur) };
-    paint_grid(mem, &mut g, &z, &st_grid, band.as_ref(), grid_skip.as_ref(), &new_cells);
+    paint_grid(mem, &mut g, &z, &st_grid, band.as_ref(), grid_skip.as_ref(), &new_cells, &force);
+    // 条带帧只搬了网格那一块：压在网格上的**栏落地影**跟着一起搬了位，而栏本体
+    // 这一帧不重画。画完网格把影按原矩形重贴一遍——用的就是整窗帧同一张环形
+    // 烘焙位图（`shadow_clip` 的缓存），只走 AlphaBlend，不经过模糊/合成入口，
+    // 所以像素与整窗帧一致，也不会把栏面重新合成一次。
+    if only_grid {
+        let k = s.scale;
+        let tk = Tokens::new(k);
+        if s.layout.top.float() && g.title_rect.right > g.title_rect.left {
+            let rad = s.layout.top.radius_px(k, g.title_rect.bottom - g.title_rect.top, tk.radius_of());
+            glass::body_shadow(mem, &g.title_rect, rad, glass::lift_px(k));
+        }
+        if s.layout.left.float() && z.rail.right > z.rail.left {
+            let rad = s.layout.left.radius_px(k, z.rail.bottom - z.rail.top, tk.radius_of());
+            glass::body_shadow(mem, &z.rail, rad, glass::lift_px(k));
+        }
+        // 目录树浮在网格上：网格这一帧整块重画过，树体必须整块画回去盖住它，
+        // 而且磨砂采的必须是这一帧刚铺好的卡片（不能留着上一帧的糊料）。
+        // 条带帧只搬到网格那一块，树在网格外面的上半截（顶条下方那条缝里）没被搬，
+        // 重画时裁到网格框里，免得把没动的半截又合成一次。
+        if z.tree.right > z.tree.left {
+            if band.is_some() {
+                let keep_t = clip(mem, &z.grid);
+                paint_tree(mem, &mut g, &z, &st_tree);
+                let _ = RestoreDC(mem, keep_t);
+            } else {
+                paint_tree(mem, &mut g, &z, &st_tree);
+            }
+        }
+        if s.layout.right.float() && z.insp.right > z.insp.left {
+            let rad = s.layout.right.radius_px(k, z.insp.bottom - z.insp.top, tk.radius_of());
+            glass::drop_shadow_ring(mem, &z.insp, rad, k);
+        }
+        if s.layout.bottom.float() && g.bar_main && g.dock_rect.right > g.dock_rect.left {
+            let rad = s.layout.bottom.radius_px(k, g.dock_rect.bottom - g.dock_rect.top, tk.radius_of());
+            glass::body_shadow(mem, &g.dock_rect, rad, glass::lift_px(k));
+        }
+    }
     let grid_us = t_grid.elapsed().as_micros();
     // 框选框：只画一道深灰边，中间不加任何色纱 —— 拖框途中盖一层颜色会像已经选中了整片。
     // 这里也不碰主色，主色是"已经选中"的说法。框按内容坐标记，所以这里减掉滚动量。
@@ -21228,7 +21505,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let hit_insp = full || cross(&ur, &inflate_rect(z.insp, pm));
     let top_strip = RECT { left: rc.left, top: rc.top, right: rc.right, bottom: rc.top + (64.0 * s.scale).round() as i32 };
     let hit_top = full || cross(&ur, &inflate_rect(top_strip, pm));
-    let hit_bar = full || cross(&ur, &inflate_rect(z.bar, pm));
+    // 栏/树局部帧的脏区上沿就压在底栏边线上（影子余量），底栏本身一个字没变：
+    // 按零余量判，别把底栏拉进来白画一遍（`rd` 也没有扩到底栏）。
+    let hit_bar = full || cross(&ur, &inflate_rect(z.bar, if pane_frame { 0 } else { pm }));
     // 悬停帧的第一笔：把 `ur` 里属于栏的那几块从成品底图 `base` 直接拷回 `mem`。
     // 拷回的是「没有任何悬停反馈」时的栏面成品，栏的透明度/磨砂/贴图已经在里面合成过，
     // 这里不再碰它们。随后面板照常走一遍，但所有栏面入口都被 `glass::mute` 静音，
@@ -21354,7 +21633,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
                 // 用的 `face_body`（糊影 + 按 `sf.opacity` 的色纱）。到 1 铺实色，
                 // 中间档真透出后面的内容，0 不画；栏下不铺空白区贴图。
                 let p = glass::of(&s.skin, s.scale);
-                glass::panel_face(mem, &z.insp, &p);
+                glass::panel_face_cached(mem, &z.insp, &p, a.face_bg);
                 // 四角由 `rounded()` 先存底图再还原、边框由它收尾描，这里不留自绘边。
                 probe_line(&format!(
                     "insp tab={} pv={}x{} org={}x{} pv_on={} org_on={} srch={}",
@@ -21567,6 +21846,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             SRCCOPY,
         );
     }
+
+
     if saved != 0 {
         let _ = RestoreDC(mem, saved);
     }
@@ -22125,6 +22406,9 @@ unsafe fn anim_tick(hwnd: HWND) {
             union_rect(&mut dirty, r);
         }
     }
+    // 左栏摊开/收起这一拍：带子已经按栏宽收窄，标给 `render_into` 走局部帧。
+    // 落定那一拍（`rail_settle`）也算——它的带子同样是"整条扫过的栏目"。
+    g.rail_pane = (g.rail_t > 0.0 && g.rail_t < 1.0) || rail_settle;
     g.zoom.begin(dt);
     let tick_info = format!(
         "t rt={:.2} dt={:.2} ct={:.2} pw={} pt={:.2} ft={:.2} band={}",
@@ -28663,10 +28947,11 @@ fn band_fix() -> bool {
 /// 部分没跟着搬，下一帧再照原记录搬就整体错位——滚过之后整屏卡片只剩一块块空卡面，
 /// 要等鼠标把那一格重新脏出来才补上（他 2026-11-06 报的"滚动时大批缩略图不显示"）。
 /// 关掉以后滚动帧把整张网格重画一遍，缩略图到货当帧就画上去，不再赌位图里的旧像素。
-/// `XSEE_BANDSCROLL=1` 可以打开它做对拍。
+/// 默认开启：只有"脏区整块覆盖网格"的帧才搬（缩略图到货那种小块帧不搬），
+/// `XSEE_BANDSCROLL=0` 可退回整块列表重画做对拍。
 fn band_scroll() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("XSEE_BANDSCROLL").map(|v| v == "1").unwrap_or(false))
+    *B.get_or_init(|| std::env::var("XSEE_BANDSCROLL").map(|v| v != "0").unwrap_or(true))
 }
 
 /// 命中表探针（PDOCK / PTAB / RAILP）：给冒烟脚本取控件矩形的，和每帧耗时的

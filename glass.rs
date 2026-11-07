@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::System::Registry::{
@@ -65,6 +66,7 @@ pub fn mute(_on: bool) {
 fn muted() -> bool {
     MUTED.with(|c| c.get())
 }
+
 
 /// 正文那一块：窗口边往里让一条缝，浮片都按它摆。
 pub fn body(rc: &RECT, k: f64) -> RECT {
@@ -568,10 +570,22 @@ unsafe fn blit_mask(
 /// 视口原点被折回 `(0,0)`，所以所有现有画法一行都不用改。
 ///
 /// 返回 `false` 只在离屏面建不出来时（内存吃紧），调用方自己决定退化怎么画。
-unsafe fn round_layer<F: FnOnce(HDC)>(hdc: HDC, r: &RECT, rad: i32, m: i32, draw: F) -> bool {
+/// 离屏那一层：预乘过的成品面。`bmp` 的左上角对应窗口坐标 `(x0, y0)`，
+/// 有效本体在 `(m, m)` 起的 `rw×rh` 那一块（外面一圈 alpha=0，只给模糊当邻居）。
+struct Layer {
+    bmp: HBITMAP,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    m: i32,
+}
+
+/// 把一层离屏面按覆盖率预乘好，留着不删。`round_layer` 与面缓存共用这一份。
+unsafe fn round_layer_bmp<F: FnOnce(HDC)>(hdc: HDC, r: &RECT, rad: i32, m: i32, draw: F) -> Option<Layer> {
     let (rw, rh) = (r.right - r.left, r.bottom - r.top);
     if rw <= 1 || rh <= 1 {
-        return false;
+        return None;
     }
     let m = m.max(0).min(neighbor(m, r));
     let (w, h) = (rw + m * 2, rh + m * 2);
@@ -590,62 +604,208 @@ unsafe fn round_layer<F: FnOnce(HDC)>(hdc: HDC, r: &RECT, rad: i32, m: i32, draw
     };
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     let Ok(dib) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-        return false;
+        return None;
     };
     if bits.is_null() {
         let _ = DeleteObject(HGDIOBJ(dib.0));
-        return false;
+        return None;
     }
     let mem = CreateCompatibleDC(Some(hdc));
     let old = SelectObject(mem, HGDIOBJ(dib.0));
     // 窗口坐标 → 离屏设备坐标：逻辑 (x0,y0) 落在离屏面左上角 (0,0)。
     let ok = SetViewportOrgEx(mem, -x0, -y0, None).as_bool();
-    if ok {
-        let _ = SetStretchBltMode(mem, HALFTONE);
-        let _ = SetBrushOrgEx(mem, 0, 0, None);
-        // 先把背景（含外扩那一圈）抄进来：它既是模糊的邻居，也是圆角以外的底。
-        // 抄不动（面板有一截在客户区外）就整条放弃，让调用方走目标 DC 上的直画路径，
-        // 绝不能拿一张全黑的离屏面去贴。
-        if BitBlt(mem, x0, y0, w, h, Some(hdc), x0, y0, SRCCOPY).is_err() {
-            SelectObject(mem, old);
-            let _ = DeleteObject(HGDIOBJ(dib.0));
-            let _ = DeleteDC(mem);
-            return false;
+    if !ok {
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem);
+        return None;
+    }
+    let _ = SetStretchBltMode(mem, HALFTONE);
+    let _ = SetBrushOrgEx(mem, 0, 0, None);
+    // 先把背景（含外扩那一圈）抄进来：它既是模糊的邻居，也是圆角以外的底。
+    // 抄不动（面板有一截在客户区外）就整条放弃，让调用方走目标 DC 上的直画路径，
+    // 绝不能拿一张全黑的离屏面去贴。
+    if BitBlt(mem, x0, y0, w, h, Some(hdc), x0, y0, SRCCOPY).is_err() {
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem);
+        return None;
+    }
+    let prev = bounds();
+    set_bounds(RECT { left: x0, top: y0, right: x0 + w, bottom: y0 + h });
+    draw(mem);
+    set_bounds(prev);
+    // 覆盖率折进 alpha（预乘）：r 以内按蒙版，外扩那一圈 alpha = 0。
+    let cov = cov_mask(rw, rh, rad.max(0), rad.max(0));
+    let px = bits as *mut u32;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            let a = if x >= m && y >= m && x < m + rw && y < m + rh {
+                cov[((y - m) * rw + (x - m)) as usize] as u32
+            } else {
+                0
+            };
+            let v = *px.add(i);
+            *px.add(i) = (a << 24)
+                | ((((v >> 16) & 0xff) * a / 255) << 16)
+                | ((((v >> 8) & 0xff) * a / 255) << 8)
+                | ((v & 0xff) * a / 255);
         }
-        let prev = bounds();
-        set_bounds(RECT { left: x0, top: y0, right: x0 + w, bottom: y0 + h });
-        draw(mem);
-        set_bounds(prev);
-        // 覆盖率折进 alpha（预乘）：r 以内按蒙版，外扩那一圈 alpha = 0。
-        let cov = cov_mask(rw, rh, rad.max(0), rad.max(0));
-        let px = bits as *mut u32;
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                let a = if x >= m && y >= m && x < m + rw && y < m + rh {
-                    cov[((y - m) * rw + (x - m)) as usize] as u32
-                } else {
-                    0
-                };
-                let v = *px.add(i);
-                *px.add(i) = (a << 24)
-                    | ((((v >> 16) & 0xff) * a / 255) << 16)
-                    | ((((v >> 8) & 0xff) * a / 255) << 8)
-                    | ((v & 0xff) * a / 255);
-            }
-        }
-        let bf = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = AlphaBlend(hdc, r.left, r.top, rw, rh, mem, x0 + m, y0 + m, rw, rh, bf);
     }
     SelectObject(mem, old);
-    let _ = DeleteObject(HGDIOBJ(dib.0));
     let _ = DeleteDC(mem);
-    ok
+    Some(Layer { bmp: dib, x0, y0, w, h, m })
+}
+
+/// 把预乘好的一层贴回窗口坐标 `r`。像素和 `round_layer_bmp` 里原来那一步完全一样。
+unsafe fn blit_face(hdc: HDC, r: &RECT, bmp: HBITMAP, m: i32) {
+    let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+    let bf = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let mem = CreateCompatibleDC(Some(hdc));
+    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+    let _ = AlphaBlend(hdc, r.left, r.top, rw, rh, mem, m, m, rw, rh, bf);
+    SelectObject(mem, old);
+    let _ = DeleteDC(mem);
+}
+
+unsafe fn blit_layer(hdc: HDC, r: &RECT, l: &Layer) {
+    blit_face(hdc, r, l.bmp, l.m);
+}
+
+unsafe fn round_layer<F: FnOnce(HDC)>(hdc: HDC, r: &RECT, rad: i32, m: i32, draw: F) -> bool {
+    match round_layer_bmp(hdc, r, rad, m, draw) {
+        Some(l) => {
+            blit_layer(hdc, r, &l);
+            let _ = DeleteObject(HGDIOBJ(l.bmp.0));
+            true
+        }
+        None => false,
+    }
+}
+
+// ── 面板成品面缓存 ────────────────────────────────────────────────────────
+//
+// 一块栏面每帧重算的其实是同一张图：底图没变、几何没变，糊影/色纱/圆角预乘
+// 出来的像素就一模一样。这里把 `round_layer_bmp` 的成品（预乘好的不透明面）
+// 留下来，下一帧直接 AlphaBlend 上去，省掉抄底、缩小、三遍盒模糊、逐像素预乘。
+//
+// 过期判据由调用方给的 `bg` 令牌负责：令牌里必须已经摞进墙/底图版本、皮肤、
+// 目录/缩略图/滚动/指针这些会让面板底下像素变化的项——宁可多失效一次，也绝不
+// 拿旧背景贴出新色块。`XSEE_FACE_CACHE=0` 可整条关掉做 A/B。
+
+const FACE_SLOTS: usize = 8;
+const FACE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+struct PanelKey {
+    l: i32,
+    t: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    tint: u32,
+    alpha: u8,
+    blur: i32,
+    bg: u64,
+    src: u64,
+}
+
+struct PanelSlot {
+    key: PanelKey,
+    bmp: HBITMAP,
+    m: i32,
+    used: u64,
+}
+
+thread_local! {
+    static PANE_FACES: RefCell<Vec<PanelSlot>> = const { RefCell::new(Vec::new()) };
+    static PANE_TICK: Cell<u64> = const { Cell::new(0) };
+}
+
+fn face_cached() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("XSEE_FACE_CACHE") {
+        Ok(v) => v != "0",
+        Err(_) => true,
+    })
+}
+
+/// 换皮肤、换底图、改窗口大小这类会让**所有**缓存面失效的事，直接整批放掉。
+pub fn face_cache_drop() {
+    PANE_FACES.with(|c| {
+        let mut v = c.borrow_mut();
+        for s in v.drain(..) {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(s.bmp.0));
+            }
+        }
+    });
+}
+
+fn face_tick() -> u64 {
+    PANE_TICK.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        n
+    })
+}
+
+unsafe fn face_hit(k: &PanelKey) -> Option<(HBITMAP, i32)> {
+    if !face_cached() {
+        return None;
+    }
+    let stamp = face_tick();
+    PANE_FACES.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(s) = v.iter_mut().find(|s| s.key == *k) {
+            s.used = stamp;
+            return Some((s.bmp, s.m));
+        }
+        None
+    })
+}
+
+unsafe fn face_put(k: PanelKey, l: &Layer) -> bool {
+    if !face_cached() {
+        return false;
+    }
+    let bytes = (l.w.max(1) as usize) * (l.h.max(1) as usize) * 4;
+    if bytes > FACE_BYTES {
+        return false;
+    }
+    let stamp = face_tick();
+    PANE_FACES.with(|c| {
+        let mut v = c.borrow_mut();
+        let live = |v: &Vec<PanelSlot>| -> usize {
+            v.iter()
+                .map(|s| {
+                    let w = (s.key.w + s.m * 2).max(1) as usize;
+                    let h = (s.key.h + s.m * 2).max(1) as usize;
+                    w * h * 4
+                })
+                .sum()
+        };
+        while !v.is_empty() && (v.len() >= FACE_SLOTS || live(&v) + bytes > FACE_BYTES) {
+            let i = v
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.used)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let s = v.remove(i);
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(s.bmp.0));
+            }
+        }
+        v.push(PanelSlot { key: k, bmp: l.bmp, m: l.m, used: stamp });
+        true
+    })
 }
 
 
@@ -1651,6 +1811,20 @@ pub unsafe fn drop_shadow_ring(hdc: HDC, r: &RECT, radius: i32, k: f64) {
     shadow_clip(hdc, r, w, h, radius.max(1), lift, true);
 }
 
+/// 只补一圈落地影（环形烘焙位图 + AlphaBlend），不碰本体。
+/// 条带帧把网格整体搬了位置，压在网格上的栏影会被一起搬走；用这个入口在网格
+/// 重画之后把影原位再铺一遍，像素与整窗帧一致，也不经过模糊/合成入口。
+pub unsafe fn body_shadow(hdc: HDC, r: &RECT, radius: i32, lift: i32) {
+    if muted() {
+        return;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if lift <= 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    shadow_clip(hdc, r, w, h, radius.max(1), lift, true);
+}
+
 /// 板块边缘那一圈：走 C/D 那两套方案（照 CSS 的图层模型画，见 frame.rs）。
 ///
 /// 外描会落在 `r` 外面 1 CSS px（×2 后是 2 CSS px），所以调用方给的是**板块矩形本身**，
@@ -1692,6 +1866,22 @@ unsafe fn lay_face(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>) {
 /// 缓存那条路上（`bake_face` → `pane_cached`）边框必须等贴回之后再描：烘的是面板那一格
 /// w×h，框外那半圈外描根本不在位图里，烘进去也是白烘，贴回来还会被圆角裁掉。
 unsafe fn face_body(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>) {
+    face_body_bg(hdc, r, p, src, None);
+}
+
+/// 预烘糊影的代号：就是那张位图本身。同一块矩形重新烘过（滚动/墙变了）
+/// 会拿到新的位图句柄，代号跟着变——缓存面不会把旧糊影当成新的接着用。
+fn frost_key(f: Option<&Frost>) -> u64 {
+    match f {
+        None => 0,
+        // 句柄按对象对齐、低位恒为 0，`| 1` 只是把 0 号空位让出来。
+        Some(f) => (f.bmp.0 as usize as u64) | 1,
+    }
+}
+
+/// [`face_body`] 带缓存的那一支：`bg` 是调用方给的"这一帧面板底下是什么"令牌。
+/// 令牌一样就没必要重算同一张面；令牌不一样宁可重烘一次，绝不贴旧背景。
+unsafe fn face_body_bg(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>, bg: Option<u64>) {
     let rad = p.radius.max(1);
     // 不糊就只剩一层色纱：直接按覆盖率铺，连离屏面都不用开。
     if src.is_none() && p.blur < 2 {
@@ -1702,6 +1892,33 @@ unsafe fn face_body(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>) {
     }
     // 预烘的那张已经糊过了，不再外扩邻居；现算的才要 `p.blur` 那一圈采样余量。
     let m = if src.is_some() { 0 } else { p.blur };
+    if let Some(bg) = bg {
+        let key = PanelKey {
+            l: r.left,
+            t: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+            radius: rad,
+            tint: p.tint,
+            alpha: p.alpha,
+            blur: p.blur,
+            bg,
+            src: frost_key(src),
+        };
+        if let Some((bmp, sm)) = face_hit(&key) {
+            blit_face(hdc, r, bmp, sm);
+            return;
+        }
+        if let Some(l) = round_layer_bmp(hdc, r, rad, m, |mem| lay_face(mem, r, p, src)) {
+            // 存进缓存的那张归缓存所有，不能再删；没存下的（关掉缓存 / 超上限）当场释放。
+            let kept = face_put(key, &l);
+            blit_face(hdc, r, l.bmp, l.m);
+            if !kept {
+                let _ = DeleteObject(HGDIOBJ(l.bmp.0));
+            }
+            return;
+        }
+    }
     // 糊影 + 色纱整块先落在离屏面上，最后按覆盖率贴回：弧上是 256 档过渡，
     // 不再用 `CreateRoundRectRgn` 那种 1-bit 裁剪（那正是真机上"正面框还是锯齿"的来源）。
     let ok = round_layer(hdc, r, rad, m, |mem| lay_face(mem, r, p, src));
@@ -1735,12 +1952,18 @@ unsafe fn face(hdc: HDC, r: &RECT, p: &Pane) {
 /// 目录树浮层、图标悬停气泡都只调这一处；颜色与 alpha 不再有第二个算式。
 /// 圆角 / 描边 / 落地影 / 单边这些**几何**仍按各槽位分支，不在这里。
 pub unsafe fn panel_face(hdc: HDC, r: &RECT, p: &Pane) {
-    face_under(hdc, r, p, None);
+    face_under(hdc, r, p, None, None);
+}
+
+/// 带缓存的面入口：`bg` 是这一帧面板底下那份背景的令牌（见 [`face_body_bg`]）。
+/// 只给四栏/树/右栏这类"面板底下是墙 + 格子、令牌能说清"的调用点用。
+pub unsafe fn panel_face_cached(hdc: HDC, r: &RECT, p: &Pane, bg: u64) {
+    face_under(hdc, r, p, None, Some(bg));
 }
 
 /// [`panel_face`] 的内部实现。`src` 只有 `pane_frost` 那一支会传预烘好的糊影，
 /// alpha 语义（0 不铺 / 255 实底 / 中间掺纱）三支完全共用，不按来源分叉。
-unsafe fn face_under(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>) {
+unsafe fn face_under(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>, bg: Option<u64>) {
     if muted() {
         return;
     }
@@ -1756,7 +1979,7 @@ unsafe fn face_under(hdc: HDC, r: &RECT, p: &Pane, src: Option<&Frost>) {
         fill_round(hdc, r, rad, rad, p.tint, 255);
         return;
     }
-    face_body(hdc, r, p, src);
+    face_body_bg(hdc, r, p, src, bg);
 }
 
 /// 画一块悬浮玻璃。调用顺序：先画底下的内容，再画玻璃。
@@ -1779,6 +2002,14 @@ pub unsafe fn pane(hdc: HDC, r: &RECT, p: &Pane) {
 /// 颜色对不上。本体本来就是糊出来的一张不透明底，影压在它里面本来就看不见——看不见
 /// 的那一笔反倒把颜色带偏，那就干脆别压。
 pub unsafe fn pane_ring(hdc: HDC, r: &RECT, p: &Pane) {
+    pane_ring_bg(hdc, r, p, None);
+}
+
+pub unsafe fn pane_ring_cached(hdc: HDC, r: &RECT, p: &Pane, bg: u64) {
+    pane_ring_bg(hdc, r, p, Some(bg));
+}
+
+unsafe fn pane_ring_bg(hdc: HDC, r: &RECT, p: &Pane, bg: Option<u64>) {
     if muted() {
         return;
     }
@@ -1786,7 +2017,7 @@ pub unsafe fn pane_ring(hdc: HDC, r: &RECT, p: &Pane) {
     if w <= 0 || h <= 0 {
         return;
     }
-    panel_face(hdc, r, p);
+    face_under(hdc, r, p, None, bg);
     if p.lift > 0 {
         shadow_clip(hdc, r, w, h, p.radius.max(1), p.lift, true);
     }
@@ -1802,6 +2033,14 @@ pub unsafe fn pane_ring(hdc: HDC, r: &RECT, p: &Pane) {
 /// 还要糊的只剩两类：压住缩略图的浮层（左栏指上去展开、查看窗下栏）和菜单、独立窗口。
 /// `p.edge == 0` 时连边都不描，由调用方收尾（`rounded()` 那一档四角要先还原底图）。
 pub unsafe fn pane_clear(hdc: HDC, r: &RECT, p: &Pane) {
+    pane_clear_bg(hdc, r, p, None);
+}
+
+pub unsafe fn pane_clear_cached(hdc: HDC, r: &RECT, p: &Pane, bg: u64) {
+    pane_clear_bg(hdc, r, p, Some(bg));
+}
+
+unsafe fn pane_clear_bg(hdc: HDC, r: &RECT, p: &Pane, bg: Option<u64>) {
     if muted() {
         return;
     }
@@ -1817,7 +2056,7 @@ pub unsafe fn pane_clear(hdc: HDC, r: &RECT, p: &Pane) {
     }
     // 本体那一层只走唯一的面入口 `panel_face`：`alpha=0` 不铺（露出底图），
     // `alpha=255` 铺实底，中间档糊影 + 色纱。这里不再自己算 alpha、也不再自己 `blend`。
-    panel_face(hdc, r, p);
+    face_under(hdc, r, p, None, bg);
     if p.edge != 0 {
         border(hdc, r, p.radius.max(1), p.edge);
     }
@@ -2169,6 +2408,14 @@ pub unsafe fn fill_solid(hdc: HDC, r: &RECT, c: u32) {
 /// `p.alpha` 到 255 铺实色（`sf.opacity=1`），中间档掺一层纱，0 才只描边。
 /// 圆角一律按 `p.radius` 收，半径 0 就是直角板。
 pub unsafe fn pane_slab(hdc: HDC, r: &RECT, p: &Pane, sides: Sides) {
+    pane_slab_bg(hdc, r, p, sides, None);
+}
+
+pub unsafe fn pane_slab_cached(hdc: HDC, r: &RECT, p: &Pane, sides: Sides, bg: u64) {
+    pane_slab_bg(hdc, r, p, sides, Some(bg));
+}
+
+unsafe fn pane_slab_bg(hdc: HDC, r: &RECT, p: &Pane, sides: Sides, bg: Option<u64>) {
     if muted() {
         return;
     }
@@ -2180,7 +2427,7 @@ pub unsafe fn pane_slab(hdc: HDC, r: &RECT, p: &Pane, sides: Sides) {
         shadow_clip(hdc, r, w, h, p.radius.max(1), p.lift, true);
     }
     // 本体只走唯一的面入口：四栏、菜单、气泡、树、对话框壳同一套 alpha 语义。
-    panel_face(hdc, r, p);
+    face_under(hdc, r, p, None, bg);
     if p.edge != 0 {
         let e = 1;
         if sides.top {
@@ -2310,6 +2557,14 @@ pub unsafe fn frost_blit(hdc: HDC, f: &Frost, r: &RECT) {
 /// 用烘好的糊影顶替 `face()` 里那一步模糊：圆角裁剪 + 贴糊影 + 掺色 + 描边，
 /// 落地影照旧先落。出来的像素和 `pane()` 一模一样，只差底下是烘的时候那一瞬的内容。
 pub unsafe fn pane_frost(hdc: HDC, r: &RECT, p: &Pane, f: &Frost) {
+    pane_frost_bg(hdc, r, p, f, None);
+}
+
+pub unsafe fn pane_frost_cached(hdc: HDC, r: &RECT, p: &Pane, f: &Frost, bg: u64) {
+    pane_frost_bg(hdc, r, p, f, Some(bg));
+}
+
+unsafe fn pane_frost_bg(hdc: HDC, r: &RECT, p: &Pane, f: &Frost, bg: Option<u64>) {
     if muted() {
         return;
     }
@@ -2325,7 +2580,7 @@ pub unsafe fn pane_frost(hdc: HDC, r: &RECT, p: &Pane, f: &Frost) {
     }
     let rad = p.radius.max(1);
     // 糊影是预烘好的那张，贴上来之后接同一条唯一的面链（圆角、alpha 语义不分叉）。
-    face_under(hdc, r, p, Some(f));
+    face_under(hdc, r, p, Some(f), bg);
     border(hdc, r, rad, p.edge);
 }
 

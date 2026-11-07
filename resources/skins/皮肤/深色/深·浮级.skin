@@ -8,7 +8,7 @@
 #   主题色加深 #86a136（同色相压暗一档）  主题色上的字 #0a0c0f（--accInk）
 # 玻璃片的白色薄纱不是第六支色：它是文字色按 5.5% 压出来的（sf.opacity/sf.tint）。
 ver=2
-name=深·浮级
+name=深·浮级·浮影R20
 style=precision
 order=38
 face=Segoe UI

@@ -3260,11 +3260,8 @@ mod tests {
     /// 老文件不迁移也成立。（影棚暖白带着一行 `g.ctrl_h=28`，值就是默认，照样算没改。）
     #[test]
     fn old_skin_files_load_with_default_visual() {
-        let old_files = [
-            include_str!("builtin.skin"),
-            include_str!("resources/skins/皮肤/浅色/影棚暖白.skin"),
-            include_str!("resources/skins/皮肤/深色/墨青珊瑚.skin"),
-        ];
+        // 影棚暖白 / 墨青珊瑚已按用户要求删除，这一档只留出厂皮肤。
+        let old_files = [include_str!("builtin.skin")];
         for (i, text) in old_files.iter().enumerate() {
             let l = look_from_text(text);
             for k in visual_keys() {
@@ -3501,23 +3498,12 @@ mod tests {
 
     /// 三份按 HTML 版面做的皮肤：文件就在 `resources/skins/皮肤` 下，随工程一起走。
     /// 左边是显示名，中间是文件全文，右边是期望的五基色（地面/文字/主题色/加深/主题色上的字）。
-    const NEW_SKINS: [(&str, &str, [u32; 5]); 3] = [
-        (
-            "看图台·依据版",
-            include_str!("resources/skins/皮肤/深色/看图台·依据版.skin"),
-            [0x0d1014, 0xeef1f4, 0xc8f050, 0x86a136, 0x0d1206],
-        ),
-        (
-            "浮光·深空浮片",
-            include_str!("resources/skins/皮肤/深色/浮光·深空浮片.skin"),
-            [0x0a0c0f, 0xe9edf2, 0xc8f050, 0x86a136, 0x0a0c0f],
-        ),
-        (
-            "案纸·赭橙",
-            include_str!("resources/skins/皮肤/浅色/案纸·赭橙.skin"),
-            [0xf4f5f7, 0x171b21, 0xb4530f, 0x794013, 0xffffff],
-        ),
-    ];
+    // 看图台·依据版 / 浮光·深空浮片已按用户要求删除，只留现存这份按 HTML 版面做的皮肤。
+    const NEW_SKINS: [(&str, &str, [u32; 5]); 1] = [(
+        "案纸·赭橙",
+        include_str!("resources/skins/皮肤/浅色/案纸·赭橙.skin"),
+        [0xf4f5f7, 0x171b21, 0xb4530f, 0x794013, 0xffffff],
+    )];
 
     #[test]
     fn three_new_skins_parse_and_keep_five_bases() {

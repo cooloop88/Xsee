@@ -20,7 +20,6 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 use crate::theme::{cref, lum, mix};
-use crate::ui::tokens::Tokens;
 
 pub struct Fmt {
     pub label: &'static str,
@@ -202,7 +201,8 @@ unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32
     // RoundRect 的右/下是开区间，补一格才和网格里的牌面对齐。
     let right = x + (g.right * u).round() as i32 + 1;
     let bottom = y + (g.bottom * u).round() as i32 + 1;
-    let rad = Tokens::new(u).radius(bottom - top);
+    // 格式牌是内容标记，不跟皮肤圆角走：角半径只由本档版式（`g.rad`，24 网格）决定。
+    let rad = (g.rad * u).round().max(2.0) as i32;
     // 牌面走覆盖率蒙版：以前 `RoundRect` 的几何笔在四角是二值边界，小图标上尤其明显。
     let plate = RECT { left, top, right, bottom };
     let fill_c = mix(ink, bg, 0.90);
