@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Xsee 主界面 · 三版分层机制对比</title>
+<style>
+/* ============================================================
+   三版只摊开一个维度：靠什么把「墙 / 浮片 / 浮层」分开。
+   强调色、字号阶梯、图标、布局几何都不动，免得几个维度混在一起看不出谁起作用。
+   布局数字照抄副本 zones()：INSET 一条缝、BAR_H 56、左栏静止 56、右栏 286、目录树浮片 236。
+   网格里的图是 CSS 渐变占位，不是真实缩略图——真实观感要在程序里拍。
+   ============================================================ */
+:root{
+  --acc:#c8f050; --acc-ink:#0d1014;
+  --f1:hsl(214 20% 94%); --f2:hsl(214 14% 82%); --f3:hsl(214 10% 64%); --f4:hsl(214 10% 46%);
+  --ui:"Segoe UI","Microsoft YaHei UI",sans-serif;
+  --disp:"Bahnschrift","Segoe UI Semibold",sans-serif;
+  --mono:"Consolas","Cascadia Mono",monospace;
+  --mo:1;
+  --r-pill:999px; --r-pane:20px; --r-card:10px; --r-ctl:8px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:#05070a;font-family:var(--ui);color:var(--f2)}
+body{padding:22px 26px 70px}
+h1{font-family:var(--disp);font-size:22px;letter-spacing:.4px;color:#fff}
+h1 em{font-style:normal;color:var(--acc)}
+.lead{font-size:12.5px;line-height:1.85;color:var(--f3);max-width:1180px;margin-top:7px}
+.lead b{color:var(--f2);font-weight:600}
+.bar{display:flex;gap:7px;align-items:center;margin:16px 0 6px;flex-wrap:wrap;position:sticky;top:0;
+  background:#05070a;padding:12px 0;z-index:50}
+.ver{font-family:var(--disp);font-size:12px;letter-spacing:.3px;padding:8px 15px;border-radius:999px;cursor:pointer;
+  border:1px solid hsl(214 10% 22%);background:hsl(214 12% 11%);color:var(--f3);
+  transition:background calc(.12s*var(--mo)) ease,color calc(.12s*var(--mo)) ease,border-color calc(.12s*var(--mo)) ease}
+.ver:hover{color:var(--f1);border-color:hsl(214 10% 34%)}
+.ver.on{background:var(--acc);border-color:var(--acc);color:var(--acc-ink);font-weight:700}
+.note{font-size:12px;line-height:1.8;color:var(--f3);max-width:1180px;margin:2px 0 14px;padding:10px 13px;
+  border-left:2px solid var(--acc);background:hsl(214 12% 8%)}
+.note b{color:var(--f1)}.note code{font-family:var(--mono);font-size:11px;color:var(--acc)}
+
+/* ==================== 三版变量 ==================== */
+/* A：纯明度台阶（Lapce / Zed 那一路）。不用磨砂、不用阴影，一档一个用途。 */
+body[data-v=a]{
+  --wall:hsl(218 13% 7%); --wall-img:none;
+  --pane:hsl(218 13% 12%); --pane-b:hsl(218 13% 17%); --pane-sh:none;
+  --pop:hsl(218 13% 14%); --pop-b:hsl(218 13% 20%); --pop-sh:none;
+  --card:hsl(218 13% 11%); --card-b:hsl(218 13% 16%);
+  --hov:hsl(218 13% 18%); --sel:hsl(218 13% 23%);
+  --hair:hsl(218 13% 16%); --glow:none;
+}
+/* B：同底色，靠边框 + 双层阴影立层次（shadcn / gpui-kit 那一路）。 */
+body[data-v=b]{
+  --wall:hsl(0 0% 4%); --wall-img:none;
+  --pane:hsl(0 0% 4%); --pane-b:hsl(0 0% 15%);
+  --pane-sh:0 12px 24px -4px rgba(0,0,0,.18),0 4px 8px -2px rgba(0,0,0,.18);
+  --pop:hsl(0 0% 4%); --pop-b:hsl(0 0% 17%);
+  --pop-sh:0 20px 25px -5px rgba(0,0,0,.1),0 8px 10px -6px rgba(0,0,0,.1);
+  --card:hsl(0 0% 6%); --card-b:hsl(0 0% 13%);
+  --hov:hsl(0 0% 12%); --sel:hsl(0 0% 16%);
+  --hair:hsl(0 0% 10%); --glow:none;
+}
+/* C：保留磨砂，但把雾压暗 + 补一层纱 + 发丝边 + 落地影（你现有路线的加强版）。 */
+body[data-v=c]{
+  --wall:hsl(216 24% 6%); --wall-img:radial-gradient(900px 520px at 30% 0%,hsl(214 26% 15%),transparent 70%),linear-gradient(180deg,hsl(216 24% 9%),hsl(216 26% 5%));
+  --pane:hsl(216 26% 8% / .72); --pane-b:hsl(0 0% 100% / .14);
+  --pane-sh:0 24px 50px -20px rgba(0,0,0,.9);
+  --pop:hsl(216 28% 6% / .92); --pop-b:hsl(0 0% 100% / .14);
+  --pop-sh:0 30px 60px -24px rgba(0,0,0,.95);
+  --card:hsl(216 22% 10%); --card-b:hsl(0 0% 100% / .07);
+  --hov:hsl(0 0% 100% / .08); --sel:hsl(0 0% 100% / .14);
+  --hair:hsl(0 0% 100% / .06); --glow:none;
+}
+
+/* ==================== 窗口 ==================== */
+.stage{border:1px solid hsl(214 10% 18%);border-radius:14px;background:#04060a;padding:12px;overflow:auto}
+.win{position:relative;width:1600px;height:900px;overflow:hidden;background:var(--wall);
+  box-shadow:0 0 0 1px hsl(0 0% 100% / .08);font-size:12px;transform-origin:0 0;transform:scale(var(--z,.78));color:var(--f2)}
+.wall{position:absolute;inset:0;padding:66px 24px 106px 78px;overflow:hidden;background-image:var(--wall-img);
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;align-content:start}
+
+/* 浮片通用 */
+.pane{background:var(--pane);border:1px solid var(--pane-b);box-shadow:var(--pane-sh);border-radius:var(--r-pane)}
+
+/* 顶栏胶囊 */
+.pill{position:absolute;left:78px;top:12px;height:44px;width:770px;display:flex;align-items:center;gap:9px;
+  padding:0 8px 0 14px;border-radius:var(--r-pill);background:var(--pane);border:1px solid var(--pane-b);box-shadow:var(--pane-sh);
+  transition:box-shadow calc(.18s*var(--mo)) ease}
+.bc{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--f2);white-space:nowrap}
+.bc i{color:var(--f4);font-style:normal}.bc b{font-weight:600;color:var(--f1)}
+.sarc{display:flex;align-items:center;gap:7px;height:28px;min-width:190px;padding:0 11px;border-radius:var(--r-pill);
+  background:var(--hov);color:var(--f3);font-size:11px;cursor:text;
+  transition:background calc(.16s*var(--mo)) ease,color calc(.16s*var(--mo)) ease,box-shadow calc(.16s*var(--mo)) ease}
+.sarc:hover{color:var(--f1)}
+.sarc.act{background:var(--pop);border:1px solid var(--acc);color:var(--f1);box-shadow:0 0 0 3px hsl(78 84% 63% / .14)}
+.sarc .kbd{margin-left:auto;font-family:var(--mono);font-size:9px;color:var(--f4)}
+.vs{display:flex;gap:2px;padding:3px;border-radius:var(--r-pill);background:var(--hov)}
+.vs span{width:26px;height:20px;border-radius:var(--r-pill);display:flex;align-items:center;justify-content:center;color:var(--f3);
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease}
+.vs span:hover{background:var(--sel);color:var(--f1)}
+.vs span.on{background:var(--sel);color:var(--f1)}
+.zl{display:flex;align-items:center;gap:6px;color:var(--f3);font-family:var(--mono);font-size:10px;margin-left:auto}
+.zl b{width:18px;height:18px;border-radius:50%;background:var(--hov);display:flex;align-items:center;justify-content:center;font-weight:400}
+.zl .tk{width:46px;height:3px;border-radius:2px;background:var(--sel);position:relative}
+.zl .tk i{position:absolute;inset:0 58% 0 0;background:var(--acc);border-radius:2px}
+/* 窗钮 */
+.wbtn{position:absolute;right:12px;top:12px;height:44px;display:flex;align-items:center;gap:2px;padding:0 6px;
+  border-radius:var(--r-pill);background:var(--pane);border:1px solid var(--pane-b);box-shadow:var(--pane-sh)}
+.wbtn span{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:var(--f3);
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease}
+.wbtn span:hover{background:var(--sel);color:var(--f1)}
+.wbtn span.x:hover{background:hsl(0 72% 51%);color:#fff}
+.wbtn .sep{width:1px;height:22px;background:var(--pane-b);margin:0 4px}
+
+/* 左栏 */
+.rail{position:absolute;left:12px;top:66px;bottom:106px;width:56px;padding:10px 0;display:flex;flex-direction:column;
+  align-items:center;gap:4px;background:var(--pane);border:1px solid var(--pane-b);box-shadow:var(--pane-sh);
+  transition:width calc(.22s*var(--mo)) cubic-bezier(.16,1,.3,1),background calc(.22s*var(--mo)) ease}
+.rail:hover{width:186px;background:var(--pop);align-items:stretch}
+.rk{height:38px;width:38px;flex:none;border-radius:12px;display:flex;align-items:center;gap:11px;padding:0 10px;color:var(--f3);cursor:pointer;
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease,width calc(.22s*var(--mo)) cubic-bezier(.16,1,.3,1)}
+.rail:hover .rk{width:100%}
+.rk:hover{background:var(--hov);color:var(--f1)}
+.rk.on{background:hsl(78 84% 63% / .16);color:hsl(78 60% 80%)}
+.rk svg{width:20px;height:20px;flex:none}
+.rk em{font-style:normal;font-size:12px;white-space:nowrap;opacity:0;max-width:0;overflow:hidden;
+  transition:opacity calc(.18s*var(--mo)) cubic-bezier(.16,1,.3,1),max-width calc(.18s*var(--mo)) cubic-bezier(.16,1,.3,1)}
+.rail:hover .rk em{opacity:1;max-width:150px}
+.rail .end{margin-top:auto}
+
+/* 目录树浮片 */
+.treefly{position:absolute;left:78px;top:66px;width:236px;padding:8px;border-radius:16px;
+  background:var(--pop);border:1px solid var(--pop-b);box-shadow:var(--pop-sh);
+  opacity:0;transform:translateX(-8px);pointer-events:none;
+  transition:opacity calc(.18s*var(--mo)) cubic-bezier(.16,1,.3,1),transform calc(.18s*var(--mo)) ease}
+.rail:hover + .treefly,.treefly:hover{opacity:1;transform:none;pointer-events:auto}
+.treefly h5{font-family:var(--disp);font-size:10px;letter-spacing:1.2px;color:var(--f4);font-weight:600;padding:6px 8px 5px}
+.tr{height:27px;display:flex;align-items:center;gap:8px;padding:0 8px;border-radius:8px;font-size:12px;color:var(--f2);cursor:pointer;
+  transition:background calc(.14s*var(--mo)) ease}
+.tr:hover{background:var(--hov)}.tr.on{background:hsl(78 84% 63% / .15);color:var(--f1)}
+.tr svg{width:15px;height:15px;color:var(--f4);flex:none}
+.tr .n{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--f4)}
+
+/* 卡片 */
+.ti{position:relative;height:142px;border-radius:var(--r-card);overflow:hidden;background:var(--card);
+  box-shadow:inset 0 1px 0 hsl(0 0% 100% / .06),0 0 0 1px var(--card-b),0 10px 24px -14px rgba(0,0,0,.85);
+  transition:transform calc(.18s*var(--mo)) cubic-bezier(.16,1,.3,1),box-shadow calc(.18s*var(--mo)) ease}
+.ti:hover{transform:translateY(-3px);box-shadow:0 0 0 1px var(--f1),0 18px 34px -14px rgba(0,0,0,.95)}
+.ti.sel{box-shadow:0 0 0 2px var(--acc),0 18px 34px -12px rgba(0,0,0,.95)}
+.ti .im{height:112px;display:block;width:100%;object-fit:cover}
+.ti .cap{position:absolute;left:0;right:0;bottom:0;padding:24px 10px 8px;font-size:11px;white-space:nowrap;overflow:hidden;
+  background:linear-gradient(transparent,hsl(216 30% 3% / .92))}
+.ti .cap b{font-weight:500;display:inline-block;max-width:96px;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+.ti .cap s{float:right;text-decoration:none;font-family:var(--mono);color:var(--f3);font-size:10px}
+.ti .pin{position:absolute;left:8px;top:8px;width:17px;height:17px;border-radius:5px;background:hsl(78 84% 63% / .92);color:var(--wall);
+  display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;opacity:0;transform:scale(.8);
+  transition:opacity calc(.18s*var(--mo)) ease,transform calc(.18s*var(--mo)) cubic-bezier(.34,1.56,.64,1)}
+.ti.cat .pin{opacity:1;transform:none}
+
+/* 底坞 */
+.dock{position:absolute;left:50%;transform:translateX(-50%);bottom:12px;height:56px;display:flex;align-items:center;gap:2px;
+  padding:0 8px;border-radius:var(--r-pane);background:var(--pane);border:1px solid var(--pane-b);box-shadow:var(--pane-sh)}
+.dk{height:42px;min-width:42px;padding:0 11px;border-radius:13px;display:flex;align-items:center;color:var(--f2);cursor:pointer;white-space:nowrap;
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease}
+.dk:hover{background:var(--sel);color:var(--f1)}
+.dk.d:hover{background:hsl(0 72% 51% / .22);color:hsl(0 88% 82%)}
+.dk svg{width:19px;height:19px;flex:none}
+.dk em{font-style:normal;font-size:0;max-width:0;opacity:0;overflow:hidden;
+  transition:font-size calc(.18s*var(--mo)) ease,max-width calc(.18s*var(--mo)) ease,margin calc(.18s*var(--mo)) ease,opacity calc(.18s*var(--mo)) ease}
+.dock:hover .dk em{font-size:12px;max-width:80px;opacity:1;margin-left:7px}
+.dsep{width:1px;height:24px;background:var(--pane-b);margin:0 5px}
+.dstat{display:flex;align-items:center;gap:9px;padding-left:11px;margin-left:4px;border-left:1px solid var(--pane-b);
+  font-size:11px;color:var(--f3);font-family:var(--mono);white-space:nowrap}
+.dstat u{text-decoration:none;color:var(--f1)}
+.ring{width:20px;height:20px;border-radius:50%;background:conic-gradient(var(--acc) 62%,var(--sel) 0);
+  display:flex;align-items:center;justify-content:center;flex:none}
+.ring span{width:14px;height:14px;border-radius:50%;background:var(--pop);display:flex;align-items:center;justify-content:center;
+  font-size:8px;font-weight:700;color:var(--acc);font-family:var(--mono)}
+
+/* ==================== 右栏：批量转换页 ==================== */
+.insp{position:absolute;right:12px;top:66px;bottom:106px;width:286px;padding:12px;display:flex;flex-direction:column;
+  border-radius:var(--r-pane);background:var(--pane);border:1px solid var(--pane-b);box-shadow:var(--pane-sh)}
+.ptabs{display:flex;gap:2px;padding:2px;height:30px;border-radius:9px;background:var(--hov);margin-bottom:10px;flex:none}
+.ptab{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:7px;font-size:11px;color:var(--f3);cursor:pointer;
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease}
+.ptab:hover{color:var(--f1)}
+.ptab.on{background:var(--sel);color:var(--f1)}
+.phead{display:flex;align-items:center;gap:7px;height:24px;flex:none;margin-bottom:9px}
+.phead svg{width:15px;height:15px;color:var(--acc);flex:none}
+.phead b{font-size:12px;font-weight:600;color:var(--f1);white-space:nowrap}
+.phead s{margin-left:auto;text-decoration:none;font-family:var(--mono);font-size:9px;color:var(--f4);max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.psec{font-family:var(--disp);font-size:10px;letter-spacing:1.2px;color:var(--f4);font-weight:600;margin:13px 0 7px}
+.prule{height:1px;background:var(--hair);margin:0 -12px 0}
+.prow{display:flex;align-items:center;gap:9px;font-size:11px;color:var(--f3);margin-bottom:9px;white-space:nowrap}
+.prow>span:first-child{width:52px;flex:none;color:var(--f4)}
+.pseg{display:flex;gap:2px;flex:1;padding:2px;border-radius:var(--r-ctl);background:var(--hov)}
+.pseg span{flex:1;text-align:center;padding:5px 0;border-radius:6px;font-size:11px;color:var(--f3);cursor:pointer;
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease}
+.pseg span:hover{color:var(--f1)}
+.pseg span.on{background:var(--sel);color:var(--f1)}
+.psl{flex:1;height:3px;border-radius:2px;background:var(--sel);position:relative;cursor:pointer}
+.psl u{position:absolute;left:0;top:0;bottom:0;background:var(--acc);border-radius:2px}
+.psl b{position:absolute;top:-4px;width:11px;height:11px;margin-left:-5px;border-radius:50%;background:var(--f1);
+  box-shadow:0 2px 6px rgba(0,0,0,.9);transition:transform calc(.14s*var(--mo)) cubic-bezier(.34,1.56,.64,1)}
+.psl:hover b{transform:scale(1.18)}
+.pval{width:40px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--f1)}
+.pinput{flex:1;min-width:0;height:27px;border-radius:var(--r-ctl);border:1px solid var(--pane-b);background:var(--pop);
+  color:var(--f1);font-family:var(--mono);font-size:11px;padding:0 9px;outline:0;
+  transition:border-color calc(.16s*var(--mo)) ease,box-shadow calc(.16s*var(--mo)) ease}
+.pinput:focus{border-color:var(--acc);box-shadow:0 0 0 3px hsl(78 84% 63% / .14)}
+.pck{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--f2);margin:2px 0 9px;cursor:pointer}
+.ck2{width:14px;height:14px;border-radius:4px;border:1px solid var(--f4);display:flex;align-items:center;justify-content:center;
+  font-size:9px;color:var(--acc-ink);flex:none;transition:background calc(.14s*var(--mo)) ease,border-color calc(.14s*var(--mo)) ease}
+.pck:hover .ck2{border-color:var(--acc)}
+.ck2.on{background:var(--acc);border-color:var(--acc)}
+.ck2.pt{background:hsl(78 84% 63% / .35);border-color:hsl(78 84% 63% / .6)}
+.pgo{margin-top:auto;height:34px;border:0;border-radius:10px;background:var(--acc);color:var(--acc-ink);display:flex;align-items:center;
+  justify-content:center;font-size:12px;font-weight:700;font-family:var(--disp);letter-spacing:.5px;cursor:pointer;flex:none;
+  transition:background calc(.14s*var(--mo)) ease,transform calc(.14s*var(--mo)) cubic-bezier(.16,1,.3,1)}
+.pgo:hover{background:hsl(78 90% 70%)}
+.pgo:active{transform:translateY(1px) scale(.99)}
+.pprog{display:flex;align-items:center;gap:8px;margin-top:9px;font-family:var(--mono);font-size:10px;color:var(--f3)}
+.chips{display:flex;flex-wrap:wrap;gap:5px}
+.chip{font-size:11px;padding:4px 10px;border-radius:var(--r-pill);background:var(--hov);color:var(--f3);border:1px solid transparent;cursor:pointer;
+  transition:background calc(.14s*var(--mo)) ease,color calc(.14s*var(--mo)) ease,border-color calc(.14s*var(--mo)) ease}
+.chip:hover{color:var(--f1)}
+.chip.on{background:hsl(78 84% 63% / .18);color:hsl(78 60% 82%);border-color:hsl(78 84% 63% / .5)}
+
+/* 右键菜单 */
+.menu{position:absolute;left:520px;top:250px;min-width:186px;padding:5px 3px;flex-direction:column;border-radius:14px;
+  background:var(--pop);border:1px solid var(--pop-b);box-shadow:var(--pop-sh),inset 0 1px 0 hsl(0 0% 100% / .06);
+  display:flex;animation:popIn calc(.14s*var(--mo)) cubic-bezier(.16,1,.3,1)}
+.mi{height:28px;display:flex;align-items:center;gap:10px;padding:0 11px;border-radius:8px;font-size:12px;color:var(--f2);cursor:pointer;
+  transition:background calc(.12s*var(--mo)) ease,color calc(.12s*var(--mo)) ease}
+.mi:hover{background:var(--sel);color:var(--f1)}
+.mi s{margin-left:auto;text-decoration:none;font-family:var(--mono);font-size:10px;color:var(--f4)}
+.mi.d:hover{background:hsl(0 72% 51% / .2);color:hsl(0 88% 82%)}
+.msep{height:1px;background:var(--hair);margin:4px 8px}
+@keyframes popIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+@keyframes softIn{from{opacity:0}to{opacity:1}}
+@keyframes pageIn{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.page{animation:pageIn calc(.18s*var(--mo)) cubic-bezier(.16,1,.3,1)}
+
+/* 令牌表 */
+table{width:100%;border-collapse:collapse;font-size:12px;margin-top:18px}
+th,td{border-bottom:1px solid hsl(214 10% 16%);padding:8px 10px;text-align:left;vertical-align:top}
+th{font-family:var(--disp);color:var(--f1);font-weight:700;letter-spacing:.4px;background:hsl(214 12% 9%)}
+td{color:var(--f3)}td b{color:var(--f2)}td code{font-family:var(--mono);font-size:11px;color:var(--acc)}
+.sw{display:inline-block;width:13px;height:13px;border-radius:3px;vertical-align:-2px;margin-right:6px;border:1px solid hsl(0 0% 100% / .12)}
+</style>
+</head>
+<body data-v="a">
+<h1>Xsee 主界面 · 三版<em>分层机制</em>对比</h1>
+<p class="lead">
+  只摊开一个维度：<b>墙、浮片、浮层这三层靠什么分开</b>。强调色、字号、图标、布局几何三版完全相同，
+  所以你能一眼看出差别来自分层，不来自别的。布局数字照抄副本 <code>zones()</code>：一条缝、BAR_H 56、左栏静止 56、右栏 286、目录树浮片 236。
+  <b>网格里的图是 CSS 渐变占位，不是真实缩略图</b>——最终观感必须在真程序里拍图判。
+</p>
+
+<div class="bar">
+  <button class="ver on" data-v="a">A · 纯明度台阶</button>
+  <button class="ver" data-v="b">B · 边框 + 阴影</button>
+  <button class="ver" data-v="c">C · 磨砂 + 纱</button>
+  <span style="flex:1"></span>
+  <button class="ver" id="mo">动效 1×</button>
+</div>
+
+<p class="note" id="note"></p>
+
+<div class="stage">
+<div class="win">
+  <div class="wall">
+    <div class="ti cat"><div class="im" style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a 60%,#6d5a3a)"></div><div class="pin">3</div>
+      <div class="cap"><b>DSC_0417</b><s>6.2M</s></div></div>
+    <div class="ti sel"><div class="im" style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></div>
+      <div class="cap"><b>shot_test</b><s>800×800</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></div>
+      <div class="cap"><b>P1020338</b><s>4.1M</s></div></div>
+    <div class="ti"><div class="im" style="background:radial-gradient(120px 90px at 30% 25%,#5a6a86,#141a24 70%)"></div>
+      <div class="cap"><b>sim_tab</b><s>2250×1350</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></div>
+      <div class="cap"><b>render_02</b><s>12M</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></div>
+      <div class="cap"><b>IMG_2214</b><s>3.4M</s></div></div>
+    <div class="ti"><div class="im" style="background:radial-gradient(140px 80px at 70% 30%,#86643a,#181410 72%)"></div>
+      <div class="cap"><b>banner_final</b><s>800×360</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></div>
+      <div class="cap"><b>scan001</b><s>3508×2480</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></div>
+      <div class="cap"><b>photo_a7</b><s>2.9M</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(180deg,#6a4a52,#1a1216 68%)"></div>
+      <div class="cap"><b>cover</b><s>1000×1500</s></div></div>
+  </div>
+
+  <div class="pill">
+    <div class="bc"><b>G:</b><i>/</i>AI_World<i>/</i>我的项目<i>/</i>Xsee<i>/</i><b>图库</b></div>
+    <div class="sarc act"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:13px;height:13px"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+      <span style="font-family:var(--mono);font-size:11px">DSC_</span><span class="kbd">Ctrl+F</span></div>
+    <div class="vs">
+      <span class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:14px;height:14px"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
+      <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:14px;height:14px"><rect x="3" y="4" width="18" height="5" rx="1.5"/><rect x="3" y="14" width="18" height="5" rx="1.5"/></svg></span>
+      <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:14px;height:14px"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg></span>
+      <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:14px;height:14px"><path d="M4 6h16M4 12h10M4 18h16"/></svg></span>
+    </div>
+    <div class="zl"><b>−</b><span class="tk"><i></i></span><b>+</b></div>
+  </div>
+
+  <div class="wbtn">
+    <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:15px;height:15px"><path d="M4 6h16M4 12h16M4 18h16"/></svg></span>
+    <span class="sep"></span>
+    <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="width:13px;height:13px"><path d="M5 12h14"/></svg></span>
+    <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="width:13px;height:13px"><rect x="5" y="5" width="14" height="14" rx="2"/></svg></span>
+    <span class="x"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" style="width:13px;height:13px"><path d="M6 6l12 12M18 6L6 18"/></svg></span>
+  </div>
+
+  <div class="rail">
+    <div class="rk on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><em>文件夹</em></div>
+    <div class="rk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 20h16M6 16l6-9 6 9z"/></svg><em>分类</em></div>
+    <div class="rk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><em>搜图</em></div>
+    <div class="rk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M21 17l-5-5-4 4"/></svg><em>预览</em></div>
+    <div class="rk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v18M3 12h18"/></svg><em>整理</em></div>
+    <div class="rk end"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg><em>设置</em></div>
+  </div>
+  <div class="treefly">
+    <h5>目录树</h5>
+    <div class="tr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>AI_World<span class="n">128</span></div>
+    <div class="tr on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>图库<span class="n">1,024</span></div>
+    <div class="tr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>效果图<span class="n">86</span></div>
+    <div class="tr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>截图<span class="n">312</span></div>
+  </div>
+
+  <div class="insp">
+    <div class="ptabs"><div class="ptab">整理</div><div class="ptab on">转换</div><div class="ptab">预览</div><div class="ptab">搜图</div></div>
+    <div class="phead page">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h11l-3-3M20 17H9l3 3"/></svg>
+      <b>批量转换</b><s>18 张已选</s>
+    </div>
+    <div class="prule"></div>
+    <div class="psec">输出</div>
+    <div class="prow"><span>格式</span><div class="pseg"><span class="on">JPG</span><span>PNG</span><span>WebP</span><span>AVIF</span></div></div>
+    <div class="prow"><span>质量</span><span class="psl"><u style="width:82%"></u><b style="left:82%"></b></span><span class="pval">82</span></div>
+    <div class="prow"><span>到</span><input class="pinput" value="G:\AI_World\输出"></div>
+    <div class="prow"><span>同名</span><div class="pseg"><span>询问</span><span class="on">改名</span><span>覆盖</span></div></div>
+    <div class="psec">调整</div>
+    <div class="prow"><span>缩放</span><div class="pseg"><span class="on">等比</span><span>宽</span><span>高</span><span>长边</span><span>短边</span></div></div>
+    <div class="prow"><span>尺寸</span><input class="pinput" value="2560"><input class="pinput" value="1440"></div>
+    <div class="prow"><span>锐化</span><span class="psl"><u style="width:34%"></u><b style="left:34%"></b></span><span class="pval">0.34</span></div>
+    <label class="pck"><span class="ck2 on">✓</span>转换后删除源文件</label>
+    <div class="psec">标签</div>
+    <div class="chips"><span class="chip on">交付</span><span class="chip">阴天</span><span class="chip">待修</span><span class="chip">+ 新标签</span></div>
+    <div class="pprog"><span class="ring"><span>62</span></span>11 / 18 · 剩 00:41</div>
+    <button class="pgo">开始转换</button>
+  </div>
+
+  <div class="dock">
+    <div class="dk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 4h9l5 5v11H5z"/><path d="M14 4v5h5"/></svg><em>复制</em></div>
+    <div class="dk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7h11l-3-3M21 17H10l3 3"/></svg><em>移动</em></div>
+    <div class="dk d"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg><em>删除</em></div>
+    <div class="dsep"></div>
+    <div class="dk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15l5-4 4 3 3-2 6 4"/></svg><em>截屏</em></div>
+    <div class="dk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h16v12H4z"/><path d="M4 10h16"/></svg><em>信息</em></div>
+    <div class="dstat"><u>18</u> 张 · <u>242.8 MB</u><span class="ring"><span>62</span></span></div>
+  </div>
+
+  <div class="menu">
+    <div class="mi">打开<s>Enter</s></div>
+    <div class="mi">设为桌面壁纸</div>
+    <div class="msep"></div>
+    <div class="mi">复制到…<s>Ctrl+C</s></div>
+    <div class="mi">移动到…</div>
+    <div class="mi d">删除<s>Del</s></div>
+    <div class="msep"></div>
+    <div class="mi">批量转换…</div>
+    <div class="mi">重命名<s>F2</s></div>
+  </div>
+</div>
+</div>
+
+<h2 style="font-family:var(--disp);font-size:15px;margin:22px 0 0;color:#fff">三版的差别与代价</h2>
+<table>
+<tr><th>版</th><th>靠什么分层</th><th>数值来源</th><th>落地代价</th><th>风险</th></tr>
+<tr><td><b>A 纯明度台阶</b></td><td>色相 218、饱和 13% 钉死，只推明度：墙 7% → 浮片 12% → 浮层 14% → 悬停 18% → 选中 23%。边取 L+5，<b>零阴影、零磨砂</b></td>
+    <td>Lapce <code>dark-theme.toml</code>（L 14.9/18.0/20.0/23.7/28.0）与 Zed <code>one.json</code>（26.7/21.4/17.8）同一口径，Apache-2.0</td>
+    <td>只改 <code>pal()</code> 的六支色 + 关掉磨砂。<b>体积 0，性能反而变好</b>（不再糊底）</td>
+    <td>界面失去"玻璃"这个卖点，变成干净的深色工具</td></tr>
+<tr><td><b>B 边框 + 阴影</b></td><td>浮片与墙<b>同底色</b>，靠 <code>border hsl(0 0% 15%)</code> + 双层影（<code>0 12px 24px -4px</code> / <code>0 4px 8px -2px</code>，α .18）立层次；圆角收小到 8/12</td>
+    <td>gpui-kit <code>default-theme.json</code>（作者署名 shadcn neutral），Apache-2.0</td>
+    <td>阴影要烘 sprite（你已有 <code>drop_shadow_ring</code>），大 blur 走 <code>image::imageops::blur</code>。<b>体积 0</b>，每帧多一次贴图</td>
+    <td>纯黑底无彩，可能显得"素"；阴影面积大时要盯帧时间</td></tr>
+<tr><td><b>C 磨砂 + 纱</b></td><td>保留磨砂但<b>把雾压暗</b>（墙 6%、雾心只到 15%），浮片补一层 <code>α .72</code> 的纱 + 发丝边 <code>白 14%</code> + 落地影 <code>0 24px 50px -20px</code></td>
+    <td>你现有 <code>glass.rs</code> 通路，数值参考 tendedero 与 Fluent 深度档</td>
+    <td>要恢复被你 11-01 归零的 <code>a_strip/a_dock/a_insp/a_open</code>。<b>体积 0</b>，性能不变（底图仍只糊一次）</td>
+    <td>与你"不要加深也不要变浅"那句定论冲突，需你重新点头</td></tr>
+</table>
+
+<p class="lead" style="margin-top:14px">
+  三版共用的规格（都不花钱）：字号 <b>11 / 12 / 14</b>，间距阶梯 <b>4 / 8 / 12 / 16 / 24</b>，
+  动效 <b>fast 120ms · normal 180ms · slow 280ms</b>，进场曲线 <code>cubic-bezier(.16,1,.3,1)</code>、退场 <code>(.4,0,1,1)</code>、
+  微弹 <code>(.34,1.56,.64,1)</code>，位移只有 <b>3px 和 4px</b> 两档。这些取自 gpui-kit 的 <code>motion.rs</code>（Apache-2.0），
+  和你 <code>anim.rs</code> 现有的 .14/.16/.18/.22 落在同一区间，所以动效规格本身不用重定。
+</p>
+
+<script>
+const notes={
+ a:'<b>A 版</b>：把整屏的雾撤掉，墙压到明度 7%，浮片 12%、浮层 14%、悬停 18%、选中 23%——色相 218、饱和 13% 全程钉死，只推明度。'+
+   '这是 Lapce 和 Zed 两家共同的做法，也是<b>最耐看、最便宜</b>的一版：不糊底、不投影，性能比现在还省。代价是"玻璃"这个卖点没了。',
+ b:'<b>B 版</b>：浮片和墙用同一个底色，层次完全交给<b>边框 + 双层阴影</b>。这是 shadcn/gpui-kit 的路子，'+
+   '好处是背景干净统一、脏一点也看不出来；代价是阴影要烘成 sprite，大 blur 得走 <code>image::imageops::blur</code>（你已经在依赖里，零体积）。',
+ c:'<b>C 版</b>：磨砂留着但<b>把雾压暗</b>，再给浮片补一层 α .72 的纱 + 发丝边 + 落地影。'+
+   '这一版最像你现在想要的"玻璃感"，但它要恢复你在 2026-11-01 拍板归零的那四档纱——所以得你重新点头。'
+};
+const V=document.querySelectorAll('.ver[data-v]'),N=document.getElementById('note');
+function set(v){document.body.dataset.v=v;V.forEach(b=>b.classList.toggle('on',b.dataset.v===v));N.innerHTML=notes[v];}
+V.forEach(b=>b.onclick=()=>set(b.dataset.v));
+set('a');
+const mo=document.getElementById('mo');let m=1;
+mo.onclick=()=>{m=m===1?0:1;document.documentElement.style.setProperty('--mo',m);mo.textContent='动效 '+(m?'1×':'关');};
+</script>
+</body>
+</html>

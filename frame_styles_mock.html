@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>板块外框 · 实页对照</title>
+<style>
+:root{
+  --wall:#0b0d10;
+  --pane:#14181e;
+  --ink:#eef0f2;
+  --dim:#9aa3ad;
+  --off:#6f7c8a;
+  --acc:#c8f050;
+  --u:1px;            /* 边线单位，2× 开关把它改成 2px（只影响描边，不动布局） */
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:26px 28px 70px;background:#050609;color:var(--ink);
+  font:14px/1.6 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+}
+body.lw2{--u:2px}
+.wrap{max-width:1200px;margin:0 auto}
+
+h1{font-size:22px;margin:0;font-weight:600;letter-spacing:.02em}
+.lead{color:var(--dim);margin:8px 0 0;max-width:900px}
+.lead b{color:#cfd6de;font-weight:600}
+
+/* ---------- 工具条 ---------- */
+.bar{
+  position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  margin:18px 0 14px;padding:9px 0;background:linear-gradient(#050609 72%,rgba(5,6,9,0));
+}
+.seg{display:flex;gap:4px;padding:3px;border-radius:11px;background:#0c0f13;border:1px solid rgba(255,255,255,.08)}
+.seg button{
+  appearance:none;font:inherit;font-size:12.5px;color:#aeb7c1;cursor:pointer;white-space:nowrap;
+  padding:6px 11px;border-radius:8px;border:0;background:transparent;transition:all .14s ease;
+}
+.seg button:hover{color:#fff;background:rgba(255,255,255,.06)}
+.seg button.on{background:rgba(200,240,80,.14);color:var(--acc);box-shadow:inset 0 0 0 1px rgba(200,240,80,.35)}
+.seg button small{color:var(--off);font-size:11px;margin-left:4px}
+.seg button.on small{color:rgba(200,240,80,.65)}
+.tools{margin-left:auto;display:flex;gap:8px;align-items:center}
+.btn{
+  appearance:none;font:inherit;font-size:12.5px;color:#c7cfd8;cursor:pointer;
+  background:#0d1015;border:1px solid rgba(255,255,255,.12);border-radius:9px;padding:7px 12px;
+  transition:all .14s ease;
+}
+.btn:hover{border-color:rgba(255,255,255,.22);color:#fff}
+.btn.on{border-color:rgba(200,240,80,.45);background:rgba(200,240,80,.09);color:var(--acc)}
+.hint{font-size:12px;color:var(--off)}
+
+/* ---------- 整窗 ---------- */
+.viewer{position:relative}
+.win{
+  position:relative;width:1120px;height:630px;border-radius:12px;overflow:hidden;
+  background:
+    radial-gradient(60% 42% at 26% -6%,#171b23 0%,rgba(11,13,16,0) 70%),
+    radial-gradient(40% 30% at 78% 108%,#121620 0%,rgba(11,13,16,0) 70%),
+    #0b0d10;
+  box-shadow:0 22px 60px rgba(0,0,0,.6), inset 0 0 0 1px rgba(255,255,255,.03);
+}
+
+/* 面板：本体（磨砂）+ 落地影，描边在 ::after 上按方案替换 */
+.pane{
+  position:absolute;border-radius:20px;
+  -webkit-backdrop-filter:blur(18px);
+  backdrop-filter:blur(18px);
+  background:rgba(20,24,30,.06);
+  box-shadow:0 7px 22px rgba(0,0,0,.45);
+}
+.pane::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;z-index:3}
+
+.strip{left:20px;top:20px;height:56px;right:242px;display:flex;align-items:center;gap:12px;padding:0 14px}
+.rail{left:20px;top:88px;bottom:70px;width:56px;display:flex;flex-direction:column;align-items:center;gap:6px;padding-top:12px}
+.insp{right:20px;top:20px;bottom:70px;width:210px;padding:12px;background:rgba(16,19,24,.42)}
+.dock{
+  left:50%;transform:translateX(-50%);bottom:20px;height:56px;padding:0 12px;
+  display:flex;align-items:center;gap:4px;
+}
+</style>
+<style>
+/* ---------- 六种描边（都在 ::after 上，改一处全局同步） ---------- */
+.v0 .pane::after{
+  box-shadow:
+    0 0 0 var(--u) #000,
+    inset 0 0 0 var(--u) #000,
+    inset 0 0 0 calc(3 * var(--u)) #8d8f92;
+}
+.v1 .pane::after{ box-shadow: inset 0 0 0 var(--u) #55585d; }
+.v2 .pane::after{ box-shadow: 0 0 0 var(--u) #0b0d10, inset 0 0 0 var(--u) #4b5057; }
+.v3 .pane::after{
+  box-shadow:
+    0 0 0 var(--u) #0e1114,
+    inset 0 var(--u) 0 #7c838b,
+    inset 0 0 0 var(--u) #3a3e44;
+}
+.v4 .pane::after{
+  background:linear-gradient(to bottom,rgba(255,255,255,.055),rgba(255,255,255,0) 18%);
+  box-shadow: inset 0 var(--u) 0 rgba(255,255,255,.10);
+}
+.v5 .pane::after{ box-shadow: inset 0 0 0 var(--u) #05070a; }
+</style>
+<style>
+/* ---------- 窗口内的内容 ---------- */
+.brand{
+  width:26px;height:26px;border-radius:8px;flex:0 0 auto;display:grid;place-items:center;
+  background:#c8f050;color:#0d1014;font-size:8.5px;font-weight:700;letter-spacing:.02em;
+}
+.crumb{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#c2cad3;white-space:nowrap;overflow:hidden;min-width:0;flex:0 1 auto}
+.crumb span{color:#5d6875}
+.crumb i{font-style:normal;color:#8d97a2}
+.search{
+  margin-left:14px;width:250px;height:30px;border-radius:9px;flex:0 0 auto;
+  display:flex;align-items:center;gap:8px;padding:0 10px;
+  background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.07);
+  color:#7b8692;font-size:11.5px;
+}
+.search svg{flex:0 0 auto;opacity:.75}
+.vt{width:28px;height:28px;border-radius:8px;display:grid;place-items:center;color:#8b96a2;flex:0 0 auto}
+.vt.on{background:rgba(200,240,80,.14);color:var(--acc)}
+.slider{width:96px;height:3px;border-radius:3px;background:rgba(255,255,255,.14);position:relative;flex:0 0 auto}
+.slider b{position:absolute;left:0;top:0;width:34px;height:3px;border-radius:3px;background:var(--acc);display:block}
+.sp{flex:1}
+.wbtn{display:flex;gap:10px;align-items:center;color:#6d7885;padding-right:4px}
+.wbtn i{display:block;width:10px;height:10px;border:1px solid currentColor;border-radius:2px}
+.wbtn em{display:block;width:10px;height:1px;background:currentColor}
+.wbtn .wx{font-size:12px;line-height:1;color:inherit}
+
+/* 左栏 */
+.ric{width:36px;height:36px;border-radius:12px;display:grid;place-items:center;color:#a9b3be}
+.ric.on{background:rgba(200,240,80,.16);color:var(--acc)}
+.ric.last{margin-top:auto;margin-bottom:8px}
+
+/* 网格 */
+.grid{
+  position:absolute;left:88px;right:242px;top:88px;bottom:70px;
+  display:grid;grid-template-columns:repeat(8,1fr);gap:20px 10px;align-content:start;overflow:hidden;
+  padding-right:2px;
+}
+.tile{display:flex;flex-direction:column;align-items:center;gap:4px;min-width:0}
+.th{
+  width:100%;aspect-ratio:1.26;border-radius:9px;overflow:hidden;position:relative;
+  border:1px solid rgba(255,255,255,.10);
+  box-shadow:0 6px 14px rgba(0,0,0,.35);
+}
+.th::before{content:"";position:absolute;inset:0;border-radius:8px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+.cap{font-size:9px;color:#7d8794;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* 缩略图内容（模拟截图里的文件夹/窗口缩略图） */
+.t-a{background:linear-gradient(160deg,#e7ebef,#cfd6dd 60%,#b7c0c9)}
+.t-b{background:linear-gradient(160deg,#d9dee5,#c3cad2 60%,#a8b1bb)}
+.t-c{background:linear-gradient(160deg,#2b333d,#1d242c 60%,#161c23)}
+.t-d{background:linear-gradient(160deg,#232b35,#171d24 60%,#11151a)}
+.t-e{background:linear-gradient(160deg,#3a3f46,#262b31 60%,#1a1e23)}
+.fold{
+  position:absolute;left:18%;top:22%;width:44%;height:34%;border-radius:3px;
+  background:linear-gradient(160deg,#c9a34b,#a8832f);box-shadow:0 1px 2px rgba(0,0,0,.25);
+}
+.fold::before{
+  content:"";position:absolute;left:0;top:-14%;width:46%;height:18%;border-radius:2px 2px 0 0;
+  background:#d7b25a;
+}
+.fold.blue{background:linear-gradient(160deg,#4a7fb5,#35618c)}
+.fold.blue::before{background:#5b90c6}
+.fold.grey{background:linear-gradient(160deg,#8d949c,#6d747c)}
+.fold.grey::before{background:#9aa1a9}
+.miniwin{
+  position:absolute;left:12%;top:12%;width:60%;height:50%;border-radius:3px;
+  background:#f4f6f8;box-shadow:0 1px 3px rgba(0,0,0,.25);
+  display:flex;flex-direction:column;gap:2px;padding:3px;
+}
+.miniwin b{display:block;height:3px;border-radius:1px;background:#cfd6dd}
+.miniwin b.acc{background:#c8f050}
+.miniwin b.warm{background:#d98a5c}
+
+/* 右栏内容 */
+.tabs{display:flex;gap:2px;margin:0 0 12px}
+.tab{
+  font-size:10.5px;color:#95a0ac;padding:4px 8px;border-radius:7px;white-space:nowrap;flex:1;text-align:center;
+}
+.tab.on{background:rgba(255,255,255,.08);color:#e7ecf1}
+.sec{display:flex;align-items:center;gap:6px;margin:14px 2px 8px;font-size:11px;color:#8b96a2}
+.sec::after{content:"";flex:1;height:1px;background:rgba(255,255,255,.08)}
+.row{display:flex;align-items:center;gap:8px;height:28px;padding:0 8px;border-radius:8px;font-size:11px;color:#b4bdc7}
+.row.on{background:rgba(200,240,80,.12);color:#e9f2cf}
+.row i{width:14px;height:14px;border-radius:4px;background:rgba(255,255,255,.16);display:block}
+.row em{margin-left:auto;font-style:normal;color:#6f7c8a;font-size:10px}
+/* 底坞 */
+.dock svg{width:19px;height:19px}
+.dbtn{
+  width:40px;height:40px;border-radius:12px;display:grid;place-items:center;color:#c3ccd6;
+  transition:background .14s,color .14s;
+}
+.dbtn:hover{background:rgba(200,240,80,.16);color:#fff}
+.dbtn.go{background:rgba(200,240,80,.2);color:var(--acc);border-radius:50%}
+.dsep{width:1px;height:24px;background:rgba(255,255,255,.12);margin:0 6px}
+
+/* 3× 放大镜 */
+.under{display:grid;grid-template-columns:290px 1fr;gap:22px;margin-top:20px;align-items:start}
+.loupe{
+  position:relative;width:286px;height:196px;border-radius:12px;overflow:hidden;
+  background:#080a0d;border:1px solid rgba(255,255,255,.09);
+}
+.loupe .in{width:1120px;height:630px;transform:scale(3) translate(-10px,-58px);transform-origin:0 0}
+.loupe .tag{
+  position:absolute;left:10px;bottom:8px;z-index:5;font-size:10.5px;color:#98a3af;
+  background:rgba(8,10,13,.72);padding:2px 8px;border-radius:999px;
+}
+.read h2{font-size:16px;margin:0 0 6px;font-weight:600}
+.read p{margin:0 0 8px;color:var(--dim);font-size:13px}
+.rec{
+  font:12.5px/1.75 ui-monospace,Consolas,"Courier New",monospace;color:#bfc8d2;
+  background:#0a0c10;border:1px solid rgba(255,255,255,.07);border-radius:10px;padding:10px 12px;white-space:pre-wrap;
+}
+.meta{color:var(--off);font-size:12px;margin-top:8px}
+.chip{
+  display:inline-block;padding:1px 9px;border-radius:999px;font-size:11.5px;
+  border:1px solid rgba(255,255,255,.14);color:var(--dim);
+}
+.chip.now{color:#ffcf6b;border-color:rgba(255,207,107,.35);background:rgba(255,207,107,.08)}
+.chip.rec{color:var(--acc);border-color:rgba(200,240,80,.35);background:rgba(200,240,80,.08)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <h1>板块外框 · 实页对照</h1>
+  <p class="lead">
+    按现在这一版真实的窗口来做：顶条 / 左栏 / 右栏 / 底坞都在原位，只换描边。所有板块的边都由
+    <b>glass.rs::ring()</b> 一处画出来，现在是 <b>外 1px 纯黑 + 内 2px #8D8F92</b>。
+    点击下面的方案，整窗边线立刻变；右下角是 3× 放大，专门看“顶条下缘接左栏”这个角。
+  </p>
+
+  <div class="bar">
+    <div class="seg" id="seg">
+      <button data-v="v0">现状</button>
+      <button data-v="v1">A<small>一条发丝</small></button>
+      <button data-v="v2" class="on">B<small>暗描 + 细亮线</small></button>
+      <button data-v="v3">C<small>上亮下暗</small></button>
+      <button data-v="v4">D<small>无边框</small></button>
+      <button data-v="v5">E<small>纯暗描</small></button>
+    </div>
+    <div class="tools">
+      <span class="hint">1px 边线在整窗里太细，可开 2×</span>
+      <button class="btn" id="zoomBtn">边线 2×</button>
+      <button class="btn" id="copyBtn">复制配方</button>
+    </div>
+  </div>
+
+  <div class="viewer v2" id="viewer">
+    <div class="win" id="win"></div>
+  </div>
+
+  <div class="under">
+    <div class="loupe" id="loupe">
+      <div class="in" id="loupeIn"></div>
+      <span class="tag">3× 顶条下缘 · 左栏上缘</span>
+    </div>
+    <div class="read">
+      <h2 id="pickName">B · 暗描 + 细亮线 <span class="chip rec" id="pickChip">推荐</span></h2>
+      <p id="pickNote"></p>
+      <div class="rec" id="recipe"></div>
+      <div class="meta">改动位置：glass.rs::ring()。缩略图卡片也走这套 ring，所以换方案时卡片边会一起变；若只想动板块、卡片保持原样，就拆一个 ring_pane()。</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const RAIL_ICONS = [
+  'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  'M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z',
+  'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+  'M4 5h16v14H4zM8 9h8M8 13h5',
+  'M12 17v.01M9.1 9a3 3 0 1 1 4.7 2.5c-.9.6-1.8 1.2-1.8 2.5'
+];
+const DOCK_ICONS = [
+  'M8 5v14M18 6l-8 6 8 6',
+  'M6 5l9 7-9 7z',
+  'M12 19V6M6 12l6-7 6 7',
+  'M12 4v11M6 11l6 6 6-6M5 20h14',
+  'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16.5 16.5L21 21',
+  'M4 20h4L20 8l-4-4L4 16z',
+  'M4 8h16M4 16h16M9 8a2 2 0 1 0 0 .01M15 16a2 2 0 1 0 0 .01',
+  'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zM8.5 12.2l2.4 2.4 4.6-4.8'
+];
+
+const TH = [
+  {c:'t-a', f:'', s:0}, {c:'t-a', f:'fold', s:1}, {c:'t-b', f:'miniwin', s:2},
+  {c:'t-c', f:'fold', s:0}, {c:'t-e', f:'', s:0}, {c:'t-a', f:'miniwin', s:1},
+  {c:'t-b', f:'fold blue', s:2}, {c:'t-c', f:'miniwin', s:0},
+];
+const NAMES = ['g00_folder.png','z2_gradient.jpg','g64_ex2_1.png','g65_ex2_2.png','g66_ex2_3.png','g67_ex1_1.png',
+'g68_ex1_2.png','g69_ex1_3.png','g40_cap.png','g41_cap.png','g42_cap.png','g43_cap.png','g44_cap.png',
+'g45_cap.png','g46_cap.png','g47_cap.png','g48_cap.png','g49_cap.png','g50_cap.png','g51_cap.png',
+'g52_cap.png','g53_cap.png','g54_cap.png','g55_cap.png','g56_cap.png','g57_cap.png','g58_cap.png',
+'g59_cap.png','g60_cap.png','g61_cap.png','g62_cap.png','g63_cap.png'];
+
+function tile(i){
+  const t = TH[i % TH.length];
+  const f = t.f === 'fold' ? '<i class="fold"></i>'
+          : t.f === 'fold blue' ? '<i class="fold blue"></i>'
+          : t.f === 'fold grey' ? '<i class="fold grey"></i>'
+          : t.f === 'miniwin' ? '<div class="miniwin"><b class="acc"></b><b></b><b class="warm"></b><b></b></div>'
+          : '';
+  const name = NAMES[(i * 3 + 5) % NAMES.length];
+  return `<div class="tile"><div class="th ${t.c}">${f}</div><div class="cap">${name}</div></div>`;
+}
+
+function scene(){
+  const icons = (list, cls, extra='') => list.map((d, k) =>
+    `<div class="${cls}${extra && k===0 ? ' on' : ''}${k===list.length-1?' last':''}">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.5"
+        stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>
+    </div>`).join('');
+
+  return `
+  <div class="pane strip">
+    <span class="brand">GA</span>
+    <span class="crumb"><i>AI_World</i><span>/</span><i>我的项目</i><span>/</span><i>Xsee</i><span>/</span><i>work</i><span>/</span><i>qc</i><span>/</span><i>glassdemo</i></span>
+    <span class="search">
+      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16.5 16.5L21 21"/></svg>
+      查找 文件名 (ctrl+f)
+    </span>
+    <span class="sp"></span>
+    <div class="vt on"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg></div>
+    <div class="vt"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></div>
+    <div class="slider"><b></b></div>
+    <div class="wbtn"><em></em><i></i><span class="wx">×</span></div>
+  </div>
+
+  <div class="pane rail">${icons(RAIL_ICONS, 'ric', '1')}</div>
+
+  <div class="grid">${Array.from({length: 40}, (_, i) => tile(i)).join('')}</div>
+
+  <div class="pane insp">
+    <div class="tabs">
+      <div class="tab on">预览</div><div class="tab">图片分类</div><div class="tab">格式转换</div><div class="tab">以图搜图</div>
+    </div>
+    <div class="sec">类别</div>
+    <div class="row on"><i></i>已分类图片<em>6</em></div>
+    <div class="sec">信息</div>
+    <div class="row"><i></i>尺寸<em>3776 × 1570</em></div>
+    <div class="row"><i></i>文件大小<em>2.1 MB</em></div>
+    <div class="row"><i></i>修改时间<em>2026-10-31</em></div>
+  </div>
+
+  <div class="pane dock">
+    ${icons(DOCK_ICONS.slice(0, 4), 'dbtn')}
+    <div class="dsep"></div>
+    ${icons(DOCK_ICONS.slice(4, 7), 'dbtn')}
+    <div class="dbtn go"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${DOCK_ICONS[7]}"/></svg></div>
+  </div>`;
+}
+
+document.getElementById('win').innerHTML = scene();
+document.getElementById('loupeIn').innerHTML = '<div class="win">' + scene() + '</div>';
+
+const DATA = {
+  v0: {name:'现状 · 黑抠边 + 2px 亮灰线', chip:'对照', chipClass:'now',
+    note:'1px 纯黑 + 2px #8D8F92，一共 3px 宽的高对比带。整窗看就是每条板块边缘都镶了一圈白亮线，角落最明显。',
+    rec:'外描：1px #000000\n内描：2px #8D8F92\n合计：3px 高对比带'},
+  v1: {name:'A · 一条发丝', chip:'', chipClass:'',
+    note:'删掉黑圈，只留一条 1px 中灰线。最干净，边界交给落地影；亮照片贴到板块边上时会略弱。',
+    rec:'描边：1px #55585D\n成本：极低 · ring() 去掉外圈'},
+  v2: {name:'B · 暗描 + 细亮线', chip:'推荐', chipClass:'rec',
+    note:'保留“抠出来”的结构，把亮线从 2px 压到 1px、压暗两档，纯黑换成墙色。整窗看边界在，但不再像白胶带。',
+    rec:'外描：1px #0B0D10\n内描：1px #4B5057\n成本：极低 · ring() 两处取色'},
+  v3: {name:'C · 上亮下暗', chip:'', chipClass:'',
+    note:'上缘一条 1px 亮线、左右与底部弱一档，读起来像实体玻璃的受光边。整窗看质感最好，但左栏、右栏、底坞每条都有一条亮边，容易“花”。',
+    rec:'外描：1px #0E1114\n上缘：1px #7C838B\n其余：1px #3A3E44\n成本：低 · 圆角裁剪内补上横线'},
+  v4: {name:'D · 无边框', chip:'', chipClass:'',
+    note:'一条线都不画，只靠落地影 + 顶部极淡柔光。最轻，但顶条和网格之间基本没有分界，浅色照片上板块会糊在一起。',
+    rec:'描边：无\n柔光：顶部 1px 白 10%，向下 6px 渐隐\n成本：极低 · 不调 edge()'},
+  v5: {name:'E · 纯暗描', chip:'', chipClass:'',
+    note:'只留 1px 近黑线，不提亮。最冷静，照片颜色最干净；深色墙上这条线几乎看不见，等于只剩影。',
+    rec:'描边：1px #05070A\n成本：极低 · ring() 只画一圈'}
+};
+
+const viewer = document.getElementById('viewer');
+const seg = document.getElementById('seg');
+const buttons = Array.from(seg.querySelectorAll('button'));
+const nameEl = document.getElementById('pickName');
+const chipEl = document.getElementById('pickChip');
+const noteEl = document.getElementById('pickNote');
+const recipeEl = document.getElementById('recipe');
+let cur = 'v2';
+
+function pick(v){
+  cur = v;
+  viewer.className = 'viewer ' + v;
+  document.getElementById('loupe').className = 'loupe ' + v;
+  buttons.forEach(b => b.classList.toggle('on', b.dataset.v === v));
+  const d = DATA[v];
+  chipEl.textContent = d.chip;
+  chipEl.className = 'chip ' + (d.chipClass || '');
+  chipEl.style.display = d.chip ? 'inline-block' : 'none';
+  nameEl.firstChild.textContent = d.name + ' ';
+  noteEl.textContent = d.note;
+  recipeEl.textContent = d.rec;
+}
+buttons.forEach(b => b.addEventListener('click', () => pick(b.dataset.v)));
+pick('v2');
+
+const zoomBtn = document.getElementById('zoomBtn');
+zoomBtn.addEventListener('click', () => {
+  const on = document.body.classList.toggle('lw2');
+  zoomBtn.classList.toggle('on', on);
+  zoomBtn.textContent = on ? '边线 2×（开）' : '边线 2×';
+});
+
+const copyBtn = document.getElementById('copyBtn');
+copyBtn.addEventListener('click', async () => {
+  const text = DATA[cur].name + '\n' + DATA[cur].rec;
+  try { await navigator.clipboard.writeText(text); copyBtn.textContent = '已复制'; }
+  catch (e) { copyBtn.textContent = '复制失败'; }
+  setTimeout(() => { copyBtn.textContent = '复制配方'; }, 1400);
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,668 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+//! 从画布模式那根线上摘下来的图：一扇只装它自己的悬浮窗。
+//!
+//! 脸和绳上那张是同一套（`line::card_flat`：倒圆角 + 上亮下暗一圈灰边），只是没有夹子、
+//! 没有标题条。摘下来之后怎么动它，一律照旧画布（`refwin`）里那一张图的做法搬，不另发明：
+//! - 滚轮缩放：一格 1.1 倍，指针压着那一点缩完还压着，倍率 0.02~40（`refwin::zoom_all`）；
+//!   倍率按这张图自己的原图尺寸算，刚摘下来那一刻就是"卡片那一格对应的倍率"。
+//! - 按住图的边或角拖：改这一张的尺寸，对边（或对角）钉住不动，宽高按原图比例一起走，
+//!   感应宽 6 设计像素、压在边上换双向箭头 —— 全是 `refwin::apply_resize` 那一段。
+//! - Shift+滚轮转角度：画布那扇没有旋转，这一条是新加的，一格 3°。
+//! - 右键菜单：复制图像 / 粘贴剪贴板图片 / 删除这张（关掉这一扇），和画布那三项同名同序。
+//! - 右上角一颗 ✕：关掉这一张。
+//!
+//! 刚摘下来那一刻先用绳上那一档缩略图顶住（手一松就看见，不等解码），后台再取 1400 那一档
+//! 换上去 —— 不然放大到满屏就是 181 像素糊开的那张。
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::ui::tokens::Tokens;
+use crate::{appicon, clip, dec, job, line, refwin, scan, Rgba};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS: &str = "XseeRefFloat";
+/// 高清那一份回来了（lparam 是 `Box<Rgba>` 的指针，收到就收回所有权）
+const WM_BIG: u32 = WM_APP + 35;
+
+/// 摘下来之后升级到的那一档长边
+const BIG_TIER: u32 = 1400;
+// 下面这四个数不是我自己挑的，是旧画布 `refwin.rs` 里那一套
+/// 滚轮一格 1.1 倍
+const STEP: f64 = 1.1;
+/// 一张图的倍率区间（相对它自己的原图尺寸）
+const SCALE_MIN: f64 = 0.02;
+const SCALE_MAX: f64 = 40.0;
+/// Shift+滚轮一格转多少度（画布没有旋转，这条是新加的）
+const TURN_STEP: f64 = 3.0;
+/// 右上角关闭钮：半径、离卡片边的距离（设计像素）
+const X_R: f64 = 9.0;
+const X_PAD: f64 = 7.0;
+/// 滚轮消息的按键状态位（winuser.h 的 MK_SHIFT）
+const MK_SHIFT: u16 = 0x0004;
+/// 单边最长这么多像素：倍率上限按原图算，一张 8000 宽的图乘到 40 就是几十万像素宽，
+/// 那一面 DIB 根本节不出来，所以先把可见尺寸钉在这里，滚过头就当到顶了。
+const SIDE_MAX: f64 = 8192.0;
+
+/// 按住的是哪条边/哪个角（和画布 `refwin` 同一套八条，判据在 `ui::resize`）
+type Grip = crate::ui::resize::Edge;
+
+fn grip_cursor(g: Grip) -> PCWSTR {
+    crate::ui::resize::grip_cursor(g)
+}
+
+/// 正在拖边改尺寸。起始的框、倍率、中心和对边那个钉住的点全按按下那一刻记：
+/// 拖的过程中每一下都从这一份重算，不累加，所以再快的移动也不会漂。
+#[derive(Clone, Copy)]
+struct Rz {
+    grip: Grip,
+    w0: i32,
+    h0: i32,
+    scale0: f64,
+    /// 按下那一刻这扇窗的中心（屏幕坐标）：算指针在卡片里的位置要用它，
+    /// 用正在变的那个中心会一边拖一边漂。
+    c0: (i32, i32),
+    /// 拖的过程中钉住不动的那一点（屏幕坐标）
+    anchor: (f64, f64),
+}
+
+struct Float {
+    path: String,
+    /// 这块屏的缩放系数（96dpi = 1）
+    k: f64,
+    /// 原图尺寸：倍率就是按它算的，和画布那张图同一口径
+    nat: (i32, i32),
+    scale: f64,
+    angle: f64,
+    /// 绳上那一档，先顶着
+    thumb: Option<Rgba>,
+    /// 高清那一份，回来了就换它
+    big: Option<Rgba>,
+    /// 上一次烘出来的整张（连旋转一起）：命中测试按它
+    spr: Option<line::Sprite>,
+    /// 现在这一张的卡片边长（未旋转），关闭钮和四条边的命中都按它算
+    card: (i32, i32),
+    /// 关闭钮在卡片自己坐标里的圆心和半径
+    xbtn: (f64, f64),
+    xr: f64,
+    /// 按住挪动时：指针相对窗口左上角那一点
+    grab: Option<(i32, i32)>,
+    rz: Option<Rz>,
+    /// 窗口中心（屏幕坐标）：缩放、旋转、拖边都绕它算
+    center: (i32, i32),
+}
+
+fn map() -> &'static Mutex<HashMap<isize, Float>> {
+    static M: OnceLock<Mutex<HashMap<isize, Float>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn pw(s: &str) -> &'static [u16] {
+    Box::leak(s.encode_utf16().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
+}
+
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+unsafe fn register() {
+    if REGISTERED.load(Ordering::SeqCst) {
+        return;
+    }
+    REGISTERED.store(true, Ordering::SeqCst);
+    let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+    let (hicon, hicon_sm) = appicon::load();
+    let cls = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinst,
+        hIcon: hicon,
+        hIconSm: hicon_sm,
+        hCursor: LoadCursorW(None, IDC_SIZEALL).unwrap_or_default(),
+        lpszClassName: PCWSTR(pw(CLASS).as_ptr()),
+        ..Default::default()
+    };
+    if RegisterClassExW(&cls) == 0 {
+        REGISTERED.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 摘下来一张。`tl` = 卡片左上角落在屏幕上的哪一点，`bx` = 它此刻多大（照绳上那一格）：
+/// 松手在哪儿就在哪儿接着，不重排也不弹到别处。
+pub fn spawn(path: &str, thumb: Rgba, k: f64, tl: POINT, bx: (i32, i32)) {
+    let nat = job::open_size(path)
+        .map(|(w, h)| (w as i32, h as i32))
+        .unwrap_or((thumb.w as i32, thumb.h as i32));
+    spawn_at(path.to_string(), Some(thumb), nat, k, tl, bx, true);
+}
+
+/// 起一扇。`fetch` = 要不要后台再取 1400 那一档（剪贴板里那张位图没有文件，取不了）。
+fn spawn_at(path: String, thumb: Option<Rgba>, nat: (i32, i32), k: f64, tl: POINT, bx: (i32, i32), fetch: bool) {
+    let (nw, nh) = (nat.0.max(1), nat.1.max(1));
+    // 刚摘下来那一刻的倍率：卡片那一格宽 ÷ 原图宽（画布落一张图进去也是这个算法）
+    let scale = (bx.0.max(8) as f64 / nw as f64).clamp(SCALE_MIN, cap_scale(nw, nh));
+    let (dw, dh) = fit(nw, nh, scale);
+    unsafe {
+        register();
+        let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+            PCWSTR(pw(CLASS).as_ptr()),
+            // 没有标题条，但任务管理器、放大镜、辅助功能按标题认这张
+            PCWSTR(pw(&path).as_ptr()),
+            WS_POPUP,
+            tl.x,
+            tl.y,
+            dw,
+            dh,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+        map().lock().unwrap().insert(
+            hwnd.0 as isize,
+            Float {
+                path: path.clone(),
+                k,
+                nat: (nw, nh),
+                scale,
+                angle: 0.0,
+                thumb,
+                big: None,
+                spr: None,
+                card: (dw, dh),
+                xbtn: (0.0, 0.0),
+                xr: (X_R * k).max(5.0),
+                grab: None,
+                rz: None,
+                center: (tl.x + dw / 2, tl.y + dh / 2),
+            },
+        );
+        present(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if !fetch || path.is_empty() {
+            return;
+        }
+        // HWND 不是 Send：把句柄数字递过去，线程里再认一次窗口还在不在
+        let key = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            job::init_com();
+            let Ok(t) = job::make(&path, BIG_TIER, BIG_TIER) else { return };
+            let raw = Box::into_raw(Box::new(t.img));
+            let h = HWND(key as *mut core::ffi::c_void);
+            unsafe {
+                if IsWindow(Some(h)).as_bool() {
+                    let _ = PostMessageW(Some(h), WM_BIG, WPARAM(0), LPARAM(raw as isize));
+                } else {
+                    drop(Box::from_raw(raw));
+                }
+            }
+        });
+    }
+}
+
+/// 倍率上限：画布那档 40 倍是按原图算的，可一张大图的 40 倍是几十万像素宽，那一面 DIB
+/// 节不出来。所以取两者里小的那个 —— 小图仍然能到 40 倍，大图到 8192 宽为止。
+fn cap_scale(nw: i32, nh: i32) -> f64 {
+    SCALE_MAX
+        .min((SIDE_MAX / nw.max(1) as f64).min(SIDE_MAX / nh.max(1) as f64))
+        .max(SCALE_MIN)
+}
+
+/// 这个倍率下这张多大（宽高始终按原图比例一起走，和画布同一句）
+fn fit(nw: i32, nh: i32, scale: f64) -> (i32, i32) {
+    let cap = SIDE_MAX as i32;
+    (
+        ((nw as f64 * scale).round() as i32).clamp(8, cap),
+        ((nh as f64 * scale).round() as i32).clamp(8, cap),
+    )
+}
+
+/// 重烘一扇：按现在的 scale/angle 烘一张，连同摆位一起推上去
+unsafe fn present(hwnd: HWND) {
+    let Ok(mut g) = map().lock() else { return };
+    let Some(f) = g.get_mut(&(hwnd.0 as isize)) else { return };
+    let Some(src) = f.big.as_ref().or(f.thumb.as_ref()) else { return };
+    let (dw, dh) = fit(f.nat.0, f.nat.1, f.scale);
+    let Some(mut flat) = line::card_flat(src, dw, dh, f.k) else { return };
+    // 右上角那颗关闭钮：圆心离两条边都是 inset + r
+    let inset = (X_PAD * f.k).round() as i32;
+    let r = f.xr;
+    let (cx, cy) = ((dw - inset) as f64 - r, inset as f64 + r);
+    f.xbtn = (cx, cy);
+    draw_close(flat.as_mut_ptr(), dw, dh, cx, cy, r, f.k);
+    let sp = line::rotate(
+        line::Sprite {
+            w: dw,
+            h: dh,
+            ax: (dw as f64) / 2.0,
+            ay: (dh as f64) / 2.0,
+            px: flat,
+        },
+        f.angle,
+    );
+    f.card = (dw, dh);
+    let (x, y) = (f.center.0 - sp.ax.round() as i32, f.center.1 - sp.ay.round() as i32);
+    f.spr = Some(sp);
+    upload(hwnd, f.spr.as_ref().unwrap(), x, y);
+}
+
+/// 右上角那颗：深色圆 + 亮边 + 一道 ✕。暗图亮图上都得认得出这是个钮，
+/// 所以底盘压深、字描亮，不跟照片抢颜色。
+unsafe fn draw_close(px: *mut u32, w: i32, h: i32, cx: f64, cy: f64, r: f64, k: f64) {
+    let d = (r * 2.0).round() as i32;
+    let (left, top) = ((cx - r).round() as i32, (cy - r).round() as i32);
+    // 统一像素版：圆角取 `Tokens`（10 的 DPI 等比），盘 + 亮边 + 两笔 ✕ 都由 `ui::paint_px` 落。
+    // 压在照片上，常态也要一块深盘才看得清，所以走 `close_plate` 那一支。
+    let tk = Tokens::new(k);
+    let rect = RECT { left, top, right: left + d, bottom: top + d };
+    crate::ui::paint_px::close_plate(
+        px,
+        w,
+        h,
+        &rect,
+        &tk,
+        crate::ui::control::State::default(),
+        crate::ui::paint_px::CloseColors {
+            hover: line::gray8(0.16),
+            press: line::gray8(0.16),
+            ink: line::gray8(0.94),
+            dim: line::gray8(0.94),
+        },
+        line::gray8(0.16),
+        line::gray8(0.78),
+    );
+}
+
+/// 把烘好的那张推给这一扇：分层窗口，圆角外一律 alpha 0，那一片系统判点不着
+unsafe fn upload(hwnd: HWND, sp: &line::Sprite, x: i32, y: i32) {
+    let screen = GetDC(None);
+    let Some((bmp, bits)) = line::dib(screen, sp.w, sp.h) else {
+        let _ = ReleaseDC(None, screen);
+        return;
+    };
+    std::ptr::copy_nonoverlapping(sp.px.as_ptr(), bits as *mut u32, (sp.w as usize) * (sp.h as usize));
+    let mem = CreateCompatibleDC(Some(screen));
+    let _ = SelectObject(mem, HGDIOBJ(bmp.0));
+    let size = SIZE { cx: sp.w, cy: sp.h };
+    let pos = POINT { x, y };
+    let srcp = POINT { x: 0, y: 0 };
+    let bf = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        Some(screen),
+        Some(&pos),
+        Some(&size),
+        Some(mem),
+        Some(&srcp),
+        COLORREF(0),
+        Some(&bf),
+        ULW_ALPHA,
+    );
+    let _ = DeleteDC(mem);
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = ReleaseDC(None, screen);
+}
+
+/// 窗口客户区里那一点回到卡片自己坐标里（先把歪掉的角度转回来）。
+/// 关闭钮和四条边的命中判定都走这一条，所以图转到任何角度都还按得准。
+fn card_pt(f: &Float, x: i32, y: i32) -> Option<(f64, f64)> {
+    let sp = f.spr.as_ref()?;
+    let (s, c) = f.angle.to_radians().sin_cos();
+    let dx = x as f64 + 0.5 - sp.ax;
+    let dy = y as f64 + 0.5 - sp.ay;
+    Some((
+        c * dx + s * dy + (f.card.0 as f64) / 2.0,
+        -s * dx + c * dy + (f.card.1 as f64) / 2.0,
+    ))
+}
+
+fn hit_x(f: &Float, x: i32, y: i32) -> bool {
+    match card_pt(f, x, y) {
+        Some((ux, uy)) => (ux - f.xbtn.0).hypot(uy - f.xbtn.1) <= f.xr + 2.0,
+        None => false,
+    }
+}
+
+/// 指针压在图的哪条边/哪个角上（判据在 `ui::resize::edge_hit`，和画布同一份：靠边不到感应宽，
+/// 而且那个方向还得够宽，不然小图上四条边一起亮）。
+fn card_grip(f: &Float, x: i32, y: i32) -> Option<Grip> {
+    let (ux, uy) = card_pt(f, x, y)?;
+    let r = RECT { left: 0, top: 0, right: f.card.0, bottom: f.card.1 };
+    crate::ui::resize::edge_hit(
+        &r,
+        (ux.round() as i32, uy.round() as i32),
+        &Tokens::new(f.k),
+    )
+}
+
+/// 这个抓法里钉住不动的那一点，在卡片坐标里的哪儿（对边中点或对角）
+fn anchor_of(g: Grip, w: f64, h: f64) -> (f64, f64) {
+    crate::ui::resize::anchor(g, w, h)
+}
+
+/// 卡片坐标里那一点在屏幕上落在哪儿（绕这扇窗的中心转过去）
+fn to_screen(f: &Float, ux: f64, uy: f64) -> (f64, f64) {
+    let (s, c) = f.angle.to_radians().sin_cos();
+    let (dx, dy) = (ux - (f.card.0 as f64) / 2.0, uy - (f.card.1 as f64) / 2.0);
+    (
+        f.center.0 as f64 + c * dx - s * dy,
+        f.center.1 as f64 + s * dx + c * dy,
+    )
+}
+
+/// 指针在按下那一刻那份框里的坐标：用记下来的那个中心算，别用正在变的那个
+fn rz_card_pt(rz: &Rz, angle: f64, sx: i32, sy: i32) -> (f64, f64) {
+    let (s, c) = angle.to_radians().sin_cos();
+    let dx = sx as f64 - rz.c0.0 as f64;
+    let dy = sy as f64 - rz.c0.1 as f64;
+    (
+        c * dx + s * dy + (rz.w0 as f64) / 2.0,
+        -s * dx + c * dy + (rz.h0 as f64) / 2.0,
+    )
+}
+
+/// 拖边那一趟：按抓住的那条边算新倍率，对边（或对角）钉住不动，宽高按原图比例一起走。
+/// 每一步都从按下那一刻那份框重算，不累加。
+fn apply_resize(f: &mut Float, rz: Rz, ux: f64, uy: f64) -> bool {
+    let (w0, h0) = (rz.w0.max(1) as f64, rz.h0.max(1) as f64);
+    // 角上取两个方向里幅度大的那个，指针往哪个方向拉都跟手。
+    // 卡片坐标里按下那一刻那份框就是 l=0,t=0,r=w0,b=h0。
+    let k = crate::ui::resize::scale_from(rz.grip, ux, uy, w0, h0);
+    let ns = (rz.scale0 * k).clamp(SCALE_MIN, cap_scale(f.nat.0, f.nat.1));
+    let (dw, dh) = fit(f.nat.0, f.nat.1, ns);
+    if (dw, dh) == (f.card.0, f.card.1) {
+        return false;
+    }
+    // 让对边/对角那一点还压在按下那一刻的位置上：从锚点反解出新中心
+    let (s, c) = f.angle.to_radians().sin_cos();
+    let (ax, ay) = anchor_of(rz.grip, dw as f64, dh as f64);
+    let (dx, dy) = (ax - (dw as f64) / 2.0, ay - (dh as f64) / 2.0);
+    f.center = (
+        (rz.anchor.0 - (c * dx - s * dy)).round() as i32,
+        (rz.anchor.1 - (s * dx + c * dy)).round() as i32,
+    );
+    f.scale = ns;
+    true
+}
+
+/// 剪贴板此刻有没有能贴进来的东西：位图先算，文件列表也算（和画布 clip_ready 同一口径）
+fn clip_ready() -> bool {
+    refwin::clipboard_has_image() || clip::clipboard_paths().0.iter().any(|p| scan::is_image(p))
+}
+
+/// 把剪贴板里那张贴成新的一扇，落在这扇右边错开一格，别完全压住原来那张：
+/// 位图先试（截图工具给的走这条），再试文件列表 —— 从资源管理器复制一张图片文件，
+/// 系统剪贴板里给的是路径，那也是他要的"贴进来"（和画布那扇同一个顺序）。
+unsafe fn paste_clip(hwnd: HWND) {
+    let (k, tl, bx, nat) = {
+        let g = map().lock().unwrap();
+        let Some(f) = g.get(&(hwnd.0 as isize)) else { return };
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rc);
+        (
+            f.k,
+            POINT { x: rc.right + (24.0 * f.k).round() as i32, y: rc.top },
+            f.card,
+            f.nat,
+        )
+    };
+    if let Some(v) = refwin::clipboard_image() {
+        // View 里那一份是 GDI 直接能用的 BGRA，换成这套光栅要的 RGBA
+        let px = dec::bgra_to_rgba(&v.px, v.w * 4, v.w, v.h);
+        let img = Rgba { w: v.w, h: v.h, px };
+        spawn_at(String::new(), Some(img), (v.w as i32, v.h as i32), k, tl, bx, false);
+        return;
+    }
+    if let Some(p) = clip::clipboard_paths().0.iter().find(|p| scan::is_image(p)) {
+        let n = job::open_size(p).map(|(w, h)| (w as i32, h as i32)).unwrap_or(nat);
+        // 这一条手边没有现成的缩略图，先空着开一扇，后台那一档回来就亮
+        spawn_at(p.clone(), None, n, k, tl, bx, true);
+    }
+}
+
+/// 右键菜单：三项，和画布那三项同名同序（他 2026-11-03 定：菜单照之前的画布还原）。
+/// 用系统弹层：这扇只有图那么大，主窗口那套自己画的玻璃菜单塞不进来。
+unsafe fn show_menu(hwnd: HWND) {
+    const MI_COPY: usize = 1;
+    const MI_PASTE: usize = 2;
+    const MI_DEL: usize = 3;
+    let path = {
+        let g = map().lock().unwrap();
+        match g.get(&(hwnd.0 as isize)) {
+            Some(f) => f.path.clone(),
+            None => return,
+        }
+    };
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let rows: [(usize, &str, bool); 3] = [
+        (MI_COPY, "复制图像", !path.is_empty()),
+        (MI_PASTE, "粘贴剪贴板图片", clip_ready()),
+        (MI_DEL, "删除这张", true),
+    ];
+    let mut names: Vec<Vec<u16>> = Vec::new();
+    for (i, (id, label, on)) in rows.iter().enumerate() {
+        let t: Vec<u16> = label.encode_utf16().chain([0]).collect();
+        let flag = if *on { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(menu, flag, *id, PCWSTR(t.as_ptr()));
+        names.push(t);
+        // 删除这张上面那道分隔线，也照画布那一份
+        if i == 1 {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+    }
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        Some(0),
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    match cmd.0 as usize {
+        MI_COPY => {
+            let _ = clip::copy_image(&path);
+        }
+        MI_PASTE => paste_clip(hwnd),
+        MI_DEL => {
+            let _ = DestroyWindow(hwnd);
+        }
+        _ => {}
+    }
+}
+
+/// 按下那一下要开始干什么
+enum Act {
+    None,
+    Move((i32, i32)),
+    Size(Rz),
+    Close,
+}
+
+unsafe fn center_of(hwnd: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rc);
+    ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let key = hwnd.0 as isize;
+    let (x, y) = ((lp.0 & 0xffff) as u16 as i32, ((lp.0 >> 16) as u16) as i32);
+    match msg {
+        WM_LBUTTONDOWN => {
+            let mut act = Act::None;
+            if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                if hit_x(f, x, y) {
+                    act = Act::Close;
+                } else if let Some(g) = card_grip(f, x, y) {
+                    let (ax, ay) = anchor_of(g, f.card.0 as f64, f.card.1 as f64);
+                    act = Act::Size(Rz {
+                        grip: g,
+                        w0: f.card.0,
+                        h0: f.card.1,
+                        scale0: f.scale,
+                        c0: f.center,
+                        anchor: to_screen(f, ax, ay),
+                    });
+                } else {
+                    // 记下指针在卡片里的哪一点，拖的时候让那一点一直压在指针底下
+                    act = Act::Move((x, y));
+                }
+            }
+            match act {
+                Act::Close => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                Act::Size(rz) => {
+                    if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                        f.rz = Some(rz);
+                    }
+                    let _ = SetCapture(hwnd);
+                }
+                Act::Move(g) => {
+                    if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                        f.grab = Some(g);
+                    }
+                    let _ = SetCapture(hwnd);
+                }
+                Act::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut sized = false;
+            let mut to = None;
+            // 指针位置按消息里那两点算（客户区 → 屏幕），不去问系统：
+            // 这样探针发一条移动消息就能验拖边，也免得消息排队时按到别处的光标。
+            let mut pt = POINT { x, y };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                if let Some(r) = f.rz {
+                    let (ux, uy) = rz_card_pt(&r, f.angle, pt.x, pt.y);
+                    sized = apply_resize(f, r, ux, uy);
+                } else if let Some((gx, gy)) = f.grab {
+                    // 按下那一点还在指针底下：按客户区算位移，再叠到窗口现在的位置上
+                    to = Some((x - gx, y - gy));
+                }
+            }
+            if sized {
+                present(hwnd);
+                return LRESULT(0);
+            }
+            if let Some((dx, dy)) = to {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rc.left + dx,
+                    rc.top + dy,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let c = center_of(hwnd);
+                if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                    f.center = c;
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                f.grab = None;
+                f.rz = None;
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            // 指针压在图的边或角上换双向箭头（画布那扇同一句）；正在拖边时按抓住的那条算，
+            // 图变大后指针已经在图里头了，箭头也不该跳回默认。
+            if (lp.0 & 0xffff) as u32 == HTCLIENT {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let g = {
+                    let g = map().lock().unwrap();
+                    match g.get(&key) {
+                        Some(f) => f.rz.map(|r| r.grip).or_else(|| card_grip(f, pt.x, pt.y)),
+                        None => None,
+                    }
+                };
+                if let Some(g) = g {
+                    if let Ok(c) = LoadCursorW(None, grip_cursor(g)) {
+                        SetCursor(Some(c));
+                    }
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_RBUTTONUP => {
+            show_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let keys = (wp.0 & 0xffff) as u16;
+            // 格数在 wParam 高字（GET_WHEEL_DELTA_WPARAM），lparam 里那两点是光标位置
+            let up = ((wp.0 >> 16) as u16) as i16 > 0;
+            let mut redraw = false;
+            if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                if keys & MK_SHIFT != 0 {
+                    f.angle += if up { TURN_STEP } else { -TURN_STEP };
+                    redraw = true;
+                } else {
+                    let g = if up { STEP } else { 1.0 / STEP };
+                    let ns = (f.scale * g).clamp(SCALE_MIN, cap_scale(f.nat.0, f.nat.1));
+                    let k = ns / f.scale;
+                    if (k - 1.0).abs() > 1e-9 {
+                        // 指针压着那一点缩完还压着（和画布 zoom_all 同式）
+                        let px = ((lp.0 & 0xffff) as u16) as i16 as f64;
+                        let py = ((lp.0 >> 16) as u16) as i16 as f64;
+                        f.center = (
+                            (px + (f.center.0 as f64 - px) * k).round() as i32,
+                            (py + (f.center.1 as f64 - py) * k).round() as i32,
+                        );
+                        f.scale = ns;
+                        redraw = true;
+                    }
+                }
+            }
+            if redraw {
+                present(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_BIG => {
+            let big = Box::from_raw(lp.0 as *mut Rgba);
+            if let Some(f) = map().lock().unwrap().get_mut(&key) {
+                f.big = Some(*big);
+            }
+            present(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            map().lock().unwrap().remove(&key);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

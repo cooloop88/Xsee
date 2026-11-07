@@ -1,0 +1,247 @@
+# 案纸·赭橙 —— 规格取自《两版式_含动效.html》的「版式 B · 浅·案纸」（.B 作用域）
+# 设计意图：浅灰桌面上铺白色实底卡片，一切浮片都不磨砂、只留一条 1px 浅边和 2~10px 的轻投影；
+#           唯一的彩色是赭橙，像一张摊在桌上的暖色案纸，适合白天长时间挑选照片。
+#
+# 五色契约（整张脸只由这五个基色派生）：
+#   地面 #f4f5f7（--bg）  文字 #171b21（--ink）  主题色 #b4530f（--acc）
+#   主题色加深 #794013（同色相压暗一档）  主题色上的字 #ffffff（--accInk）
+# 蓝本只有一支主题色；第二档由主题色压暗 28% 得到。白色卡片不是第六支色，
+# 它是「主题色上的字」那支白按地面亮度抬出来的表面（见 from_bases 的亮底阶梯）。
+ver=2
+name=案纸·赭橙
+style=precision
+order=37
+face=Segoe UI
+# 字号只有两档：标准字（正文/控件/列表/页签/按钮/菜单/提示） / 标题字（板块、对话框、页面标题）
+font_std=12
+font_title=15
+
+# 几何：.top 52 / .rail 58 / .insp 360 / .dock 44 / 页签 44 / 棋盘内衬 20·24、缝 20
+# 圆角：版式 B 的卡片/按钮/页签统一 6px，全软件唯一圆角值取 6。
+# 面板级 radius 仍设 0（贴边后圆角看不到），控件/卡片/菜单都用 g.radius 6。
+g.radius=6
+g.field_h=34
+# 全软件统一控件高度（按钮 / 路径框 / 输入框 / 数值框）。不写就继承上面的 g.field_h。
+g.ctrl_h=34
+g.bar_h=52
+g.path_h=25
+g.path_h_loose=30
+g.tab_pad=6
+g.tab_gap=2
+g.check=18
+g.sb_w=8
+g.sb_min=24
+g.slider_track=3
+g.slider_thumb=7
+g.tree_row_h=26
+g.card_pad=20
+# 控件高：.ck 30 / .in 34 / .fmt 36 / .rk·.wbtn 40 / .go 44
+g.size_xs=28
+g.size_sm=30
+g.size_md=34
+g.size_lg=38
+g.size_xl=44
+g.icon=18
+# 图标：.segv 14 / 底坞 20~22
+# 间距：body 20·24 / 棋盘缝 20 / 菜单内衬 6 / 段内缝 6
+g.space_xs=4
+g.space_sm=8
+g.space_md=10
+g.space_lg=14
+g.space_xl=20
+g.space_xxl=24
+g.space_xxxl=32
+
+# 表面：这一版明确要求「零磨砂、实底卡片」。
+#   投影按 CSS 的 0 2px 6px -3px rgba(20,26,34,.22) 取，白卡上没有内圈高光。
+#   实底：`sf.opacity=1` + `sf.tint=0xffffff` 让四块板真的铺白（原来是全透，
+#   板与地面同色、只剩一圈描边，看着不像卡片）。
+#   `sf.frame=0` 关掉旧的 C/D 装饰边框；`sf.edge=0xe3e6eb` 是 HTML 的 --line 原值，
+#   相接处只画朝内那一条，不再有双线暗缝。
+#   sf.blur_radius 仍写成 44（现值）：磨砂能力留在文件里，将来玻璃版皮肤可以直接改这一行。
+sf.opacity=1.0
+sf.blur_sigma=6.0
+sf.blur_radius=44.0
+sf.tint=0xffffff
+sf.shadow_alpha=0.22
+sf.shadow_blur=6.0
+sf.shadow_dy=2.0
+sf.hi=0.0
+sf.stroke_w=1
+sf.frame=0
+sf.edge=0xe3e6eb
+# 底色：CSS `.B{--bg:#f4f5f7}` 是纯色，无噪点、无纹理、无渐变 —— 按值搬，不用图片。
+sf.bg=1
+sf.bg_angle=180
+sf.bg_from=0xf4f5f7
+sf.bg_to=0xf4f5f7
+# 第 6 / 7 色不设（0 = 按五基色派生，观感不变）：空白区跟原角色、四栏边框跟 edge_color。
+sf.blank=0x000000
+sf.blank_mode=0
+sf.hair=0x000000
+# 选中态那层底：1 = 主题色实底（保持现有观感）；0 = 不画，2 = 与栏同色。
+sf.sel_bg_mode=1
+
+# 悬停/按下：CSS 的 --segOn #e9edf1 压到 #f4f5f7 上约 6%，按下再浅一档
+st.hover_mix=0.06
+st.press_mix=0.04
+# 照抄 .B：--ink2 次文 / --ink3 弱化 / --bar·--card 白面 / --wash 网格底 /
+# --line 结构线 / --segOn 悬停面 / rgba(180,83,15,.1) 选中纱。
+dim=0x4c555f
+chrome=0xffffff
+chrome_hi=0xffffff
+menu=0xffffff
+popup=0xffffff
+pane=0xffffff
+pane_head=0xffffff
+canvas=0xf4f5f7
+grid=0xffffff
+line=0xe3e6eb
+line_soft=0xe3e6eb
+hov_bg=0xe9edf1
+prs_bg=0xdfe4ea
+sel_bg=0xf8eee7
+menu_hov_bg=0xe9edf1
+acc_soft=0xf8eee7
+field=0xf2f4f6
+line_ctl=0xe3e6eb
+line_ctl_hi=0xc9d0d8
+check_bg=0xffffff
+check_edge=0xc9d0d8
+slider_fill=0x171b21
+
+# ---- 弹层与进度：稿子 B 的 .menu / .prog 原值 ----
+# 右键 / 下拉菜单：实白底（popup）、8px 圆角、1px --line 细边；行高 26、四面内衬 6，
+# 行悬停取上面的 menu_hov_bg（--segOn #e9edf1）。menu.frost=1 是老磨砂，这里改 0 走实底。
+menu.frost=0
+menu.radius=8
+menu.edge=0xe3e6eb
+menu.row_h=26
+menu.inset=6
+# 批量转换页的进度条：.bar 高 4、r2（圆角走 g.radius 再按半高钳到 2），轨道 --line，
+# 左侧「完成/总数」与槽之间 gap 10。
+prog.h=4
+prog.gap=10
+
+# 功能语义色：白字就是五色里的第四支（b.inv）
+badge_ink=0xffffff
+ui_ink_off=0x8d9aa8
+
+# 五色基色（读取时只认这五行，其余槽位由 from_bases 派生）
+b.ground=0xf4f5f7
+b.ink=0x171b21
+b.accent=0xb4530f
+b.accent_deep=0x794013
+b.inv=0xffffff
+
+# ---- 版式参数：参数组 B（相接 / 直角）----
+# 数值按 design/两版式_含动效.html 的 CSS px 原值：.top 52、.rail 58、.insp 360、
+# .dock 44；壳子全贴窗（edge 0），板与板首尾相接（gap 0），圆角全 0（直角）。
+# .tabs 高 44 且与正文齐平（页内衬 0、页缝 0）。
+# 顶条、底坞都吃满窗口（`w` 大于窗口即被夹到可用宽）；顶条另把窗钮预留设为 0，
+# 所以 1280 宽下顶条是完整 1280，不再缩到 1120。
+L.top.w=4096
+L.top.h=52
+L.top.edge=0
+L.top.gap=0
+L.top.radius=0
+L.top.stroke=1
+L.top.float=false
+# 顶条吃满窗口：不留 160 的窗钮预留（窗钮直接坐在白条上，不画胶囊底）。
+L.top.reserve=0
+L.left.w=58
+L.left.edge=0
+L.left.gap=0
+L.left.radius=0
+L.left.stroke=1
+L.left.float=false
+L.right.w=360
+L.right.edge=0
+L.right.gap=0
+L.right.inner=0
+L.right.radius=0
+L.right.stroke=1
+L.right.float=false
+L.right.tabs_h=44
+L.right.page_gap=0
+L.bottom.w=4096
+L.bottom.h=44
+L.bottom.edge=0
+L.bottom.gap=0
+L.bottom.radius=0
+L.bottom.stroke=1
+L.bottom.float=false
+# —— 元素槽（稿子 B 逐项）：位置/尺寸/颜色角色全部按文件走 ——
+# 窗钮胶囊：稿子 `.wbtns` 四格 34×30、缝 2、右内衬 14、无竖线，总宽 142。
+# 右端三组（缩放 / 视图 / 查找）就是从这个 142 的胶囊左缘往回倒推，
+# 所以这里必须和稿子同宽，不然三组会被更宽的胶囊往左挤。
+L.top.wb=142
+L.slots.top.item.cap.cell=34
+L.slots.top.item.cap.h=30
+L.slots.top.item.cap.gap=2
+L.slots.top.item.cap.pad=0
+L.slots.top.item.cap.sep=0
+L.slots.top.gap=14
+L.slots.top.pad_l=22
+L.slots.top.pad_r=14
+L.slots.top.item.pill.x=0
+L.slots.top.item.pill.y=0
+L.slots.top.item.pill.align=fill
+L.slots.top.item.pill.h=52
+# 稿子 .srch：x=352.8 y=8.5 w=463 h=34 r8，浅底 + 1px 灰边；图标 .ic.s = 18。
+# 宽只当内容下限：稿子 `.srch{flex:1}`，实际右缘吃到视图组左边（1280 宽下正好 463）。
+L.slots.top.item.search.x=352.8
+L.slots.top.item.search.y=8.5
+L.slots.top.item.search.w=463
+L.slots.top.item.search.h=34
+L.slots.top.item.search.radius=8
+# 稿子 .segv：x=829.8 y=10.5、四格 34×30 r7、格间 1、组宽 139；1280 宽下起点
+# 由「缩放组左缘 − 14」倒推，和 DOM 的 829.8 一致，窗口变宽时整组跟着窗钮走。
+L.slots.top.item.view.y=10.5
+L.slots.top.item.view.w=139
+L.slots.top.item.view.cell=34
+L.slots.top.item.view.h=30
+L.slots.top.item.view.pad=0
+L.slots.top.item.view.gap=1
+L.slots.top.item.view.cell_radius=7
+L.slots.top.item.view.on_tone=ink
+L.slots.top.item.view.on_ink=white
+L.slots.top.item.view.in_l=0
+L.slots.top.item.view.in_r=0
+# 稿子 .zoom：982.8 起、总宽 127.2（− / + 是 12 号字，不是 18 的方钮）、刻度 96×3、
+# 缝 9；起点同样从「窗钮组左缘 − 14」倒推。
+L.slots.top.item.zoom.w=127.2
+L.slots.top.item.zoom.in_l=0
+L.slots.top.item.zoom.in_r=0
+L.slots.top.item.zoom.track=96
+L.slots.top.item.zoom.track_h=3
+L.slots.top.item.zoom.cell=7
+L.slots.top.item.zoom.gap=9
+L.slots.top.item.zoom.icon=12
+L.slots.right.item.insp.bottom=44
+L.slots.right.pad_r=20
+L.slots.right.item.tabs.x=0
+L.slots.right.item.tabs.y=0
+L.slots.right.item.tabs.w=360
+L.slots.right.item.tabs.h=44
+# 页签条左右内衬 18、相邻 14（稿子 .tabs）；等分的最小宽 56（两字 + ✕ 槽）。
+L.slots.right.item.tabs.pad=18
+L.slots.right.item.tabs.gap=14
+L.slots.right.item.tabs.min_w=56
+# 每枚页签右侧固定 ✕ 槽：槽宽 12、右内距 2、上下内距 6、叉的半对角 3.2；
+# 选中态只在底缘压一条 2px 主题色（`bar`），不铺实心色块。
+L.slots.right.item.tabs.close=12
+L.slots.right.item.tabs.in_r=2
+L.slots.right.item.tabs.close_pad=6
+L.slots.right.item.tabs.icon=3.2
+L.slots.right.item.tabs.bar=2
+# 左栏图标格 38×38 r8；底坞图标格 34×32 r7，整条左内衬 12。
+L.slots.left.item.rail.radius=8
+L.slots.bottom.pad_l=12
+L.slots.bottom.item.icon.cell=34
+L.slots.bottom.item.icon.h=32
+L.slots.bottom.item.icon.radius=7
+L.slots.right.item.body.x=20
+L.slots.right.item.body.y=62
+L.slots.right.item.body.align=stretch
+L.slots.right.item.body.bottom=18

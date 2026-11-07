@@ -1,0 +1,600 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Xsee 主界面 · 更大胆两版（含动效）</title>
+<style>
+/* 口径同上一份：窗口 2048×1152 设计像素 = 2560×1440 @125% 满屏，Edge 全屏 100% 缩放即一比一。
+   这一份只加了两条更狠的路线，五块功能（顶栏/左轨/网格/底坞/右栏批量转换）一列都没删。 */
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#0f1114;color:#c3ccd6;
+  font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+body{width:2048px;margin:0 auto}
+svg.ic{width:24px;height:24px;display:block;fill:none;stroke:currentColor;stroke-width:1.75;
+  stroke-linecap:round;stroke-linejoin:round}
+svg.ic.s{width:18px;height:18px}
+.disp{font-family:Bahnschrift,"Segoe UI Semibold",sans-serif;font-weight:700;letter-spacing:-.2px}
+.mono{font-family:Consolas,monospace}
+.cap{font-size:10px;letter-spacing:1.6px;text-transform:uppercase}
+
+.intro{padding:26px 32px 14px;max-width:1620px}
+.intro h1{font-family:Bahnschrift,"Segoe UI Semibold",sans-serif;font-size:25px;color:#fff;margin:0 0 10px}
+.intro p{font-size:13px;line-height:1.9;color:#8b98a6;margin:0 0 8px;max-width:1500px}
+.intro b{color:#dde5ec}
+.board{padding:0 0 8px}
+.bhead{display:flex;align-items:baseline;gap:14px;padding:28px 32px 14px;max-width:1620px}
+.bhead .tag{font-family:Bahnschrift,sans-serif;font-size:13px;font-weight:700;color:#0b0e12;background:#c8f050;border-radius:7px;padding:4px 11px}
+.bhead h2{font-family:Bahnschrift,"Segoe UI Semibold",sans-serif;font-size:21px;color:#fff;margin:0}
+.bhead .sub{font-size:12.5px;color:#7d8894;font-family:Consolas,monospace}
+
+:root{--loop:6s;
+  --t-fast:.12s;--t-norm:.18s;--t-slow:.28s;--t-morph:.32s;--t-roll:.22s;
+  --e-enter:cubic-bezier(.16,1,.3,1);--e-exit:cubic-bezier(.4,0,1,1);
+  --e-emph:cubic-bezier(.05,.7,.1,1);--e-spring:cubic-bezier(.34,1.56,.64,1)}
+@keyframes rowwipe{0%{opacity:0;transform:translateY(14px)}3%{opacity:1;transform:none}100%{opacity:1;transform:none}}
+@keyframes heromorph{0%{transform:scale(.30);opacity:.4}1.2%{transform:scale(.30);opacity:.4}
+  6%{transform:scale(1);opacity:1}100%{transform:scale(1);opacity:1}}
+@keyframes herotype{0%,4%{opacity:0;transform:translateY(10px)}7%{opacity:1;transform:none}100%{opacity:1;transform:none}}
+@keyframes tintfade{0%{background:rgba(200,240,80,.05)}5%{background:rgba(200,240,80,.13)}
+  40%{background:rgba(200,240,80,.13)}45%{background:rgba(90,160,220,.13)}100%{background:rgba(90,160,220,.13)}}
+@keyframes odom{0%{transform:translateY(0)}1%{transform:translateY(0)}3%{transform:translateY(-42px)}
+  40%{transform:translateY(-42px)}41%{transform:translateY(0)}100%{transform:translateY(0)}}
+@keyframes bar{0%,1%{width:0}12%{width:61%}100%{width:61%}}
+@keyframes flash{0%,11%{opacity:0}12.4%{opacity:.4}14%{opacity:0}100%{opacity:0}}
+@keyframes kenburns{0%,3%{transform:translate(0,0) scale(1.06)}6%{transform:translate(-6px,-4px) scale(1.09)}
+  13%{transform:translate(0,0) scale(1.06)}100%{transform:translate(0,0) scale(1.06)}}
+@keyframes rulern{0%{transform:scaleX(0)}2.4%{transform:scaleX(1)}100%{transform:scaleX(1)}}
+@keyframes curtain{0%{transform:translateX(100%)}4%{transform:translateX(0)}100%{transform:translateX(0)}}
+@keyframes chipwipe{0%{background-size:0% 100%}3%{background-size:0% 100%}5.4%{background-size:100% 100%}100%{background-size:100% 100%}}
+@keyframes tagpop{0%{transform:scale(0) rotate(-8deg)}2%{transform:scale(1.18) rotate(3deg)}
+  3.2%{transform:scale(1) rotate(0)}100%{transform:scale(1) rotate(0)}}
+@keyframes letters{0%{opacity:0;transform:translateY(12px)}2.6%{opacity:1;transform:none}100%{opacity:1;transform:none}}
+@keyframes menupop{0%{opacity:0;transform:translateY(8px) scale(.97)}2%{opacity:1;transform:none}
+  30%{opacity:1;transform:none}32%{opacity:0;transform:translateY(6px) scale(.98)}100%{opacity:0}}
+@keyframes rope{0%{transform:scaleX(0);opacity:0}4%{transform:scaleX(1);opacity:1}
+  50%{transform:scaleX(1);opacity:1}54%{transform:scaleX(0);opacity:0}100%{transform:scaleX(0);opacity:0}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+.win{position:relative;width:2048px;height:1152px;overflow:hidden;margin:0 auto;font-size:13px;line-height:1.4;user-select:none}
+
+/* ================= 版式 C 深 · 巨字索引 ================= */
+.C{--bg:#06080a;--lift:#0b0e12;--rule:#1b2028;--rule2:#2a313b;
+  --ink:#f2f5f8;--ink2:#93a0ad;--ink3:#5d6772;--acc:#c8f050;--accInk:#0a0d05;
+  background:var(--bg);color:var(--ink2)}
+.C .band{position:absolute;left:0;right:396px;top:0;height:64px;background:var(--lift);
+  border-bottom:1px solid var(--rule);display:flex;align-items:center;gap:20px;padding:0 20px 0 26px;z-index:6}
+.C .brand{font-size:13px;color:var(--ink3);letter-spacing:2.4px;text-transform:uppercase}
+.C .brand b{color:var(--ink);letter-spacing:2.4px}
+.C .title{font-size:26px;color:var(--ink);letter-spacing:-.3px}
+.C .title span{display:inline-block;animation:letters var(--loop) var(--e-enter) infinite both}
+.C .title span:nth-child(2){animation-delay:.02s}.C .title span:nth-child(3){animation-delay:.04s}
+.C .title span:nth-child(4){animation-delay:.06s}.C .title span:nth-child(5){animation-delay:.08s}
+.C .title span:nth-child(6){animation-delay:.1s}.C .title span:nth-child(7){animation-delay:.12s}
+.C .srch{margin-left:8px;display:flex;align-items:center;gap:10px;flex:1;max-width:520px;
+  border-bottom:1px solid var(--rule2);padding-bottom:6px;color:var(--ink3)}
+.C .srch input{flex:1;background:none;border:0;outline:0;color:var(--ink);font-size:14px}
+.C .srch:focus-within{border-bottom-color:var(--acc)}
+.C .meta{margin-left:auto;display:flex;align-items:center;gap:22px;color:var(--ink3);font-size:11px}
+.C .meta i{font-style:normal;color:var(--ink);font-size:15px}
+.C .wbtns{display:flex;gap:2px;margin-left:20px}
+.C .wb{display:grid;place-items:center;width:32px;height:32px;color:var(--ink3);
+  transition:color var(--t-fast) var(--e-enter),background var(--t-fast) var(--e-enter)}
+.C .wb:hover{color:var(--ink);background:var(--rule)}
+.C .wb.x:hover{color:#ff6b6b}
+.C .rail{position:absolute;left:0;top:64px;bottom:0;width:92px;background:var(--lift);
+  border-right:1px solid var(--rule);display:flex;flex-direction:column;align-items:center;padding:14px 0;z-index:5}
+.C .rk{position:relative;width:92px;display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 0;
+  color:var(--ink3);transition:color var(--t-norm) var(--e-enter)}
+.C .rk em{font-style:normal;font-size:9.5px;letter-spacing:1.4px;text-transform:uppercase}
+.C .rk:hover{color:var(--ink)}
+.C .rk.on{color:var(--acc)}
+.C .rk.on::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;background:var(--acc)}
+.C .rk.end{margin-top:auto}
+.C .grid{position:absolute;left:92px;right:396px;top:64px;bottom:52px;
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(236px,1fr));grid-auto-rows:178px;
+  gap:1px;background:var(--rule);overflow:hidden}
+.C .ti{position:relative;background:var(--bg);display:flex;flex-direction:column;overflow:hidden;
+  animation:rowwipe var(--loop) var(--e-enter) infinite both}
+.C .grid>*:nth-child(n+9):nth-child(-n+16){animation-delay:.03s}
+.C .grid>*:nth-child(n+17):nth-child(-n+24){animation-delay:.06s}
+.C .grid>*:nth-child(n+25){animation-delay:.09s}
+.C .ti .im{flex:1;min-height:0;overflow:hidden}
+.C .ti .im i{display:block;width:100%;height:100%}
+.C .ti .nm{height:30px;display:flex;align-items:center;gap:8px;padding:0 10px;
+  border-top:1px solid var(--rule);font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden}
+.C .ti .nm s{margin-left:auto;text-decoration:none;color:var(--ink3);font-size:10px}
+.C .ti:hover{background:var(--lift)}
+.C .ti:hover .nm{color:var(--ink)}
+.C .ti:hover .im i{animation:kenburns var(--loop) var(--e-std) infinite both}
+.C .ti:hover .im::after{content:"";position:absolute;left:0;right:0;bottom:31px;height:2px;background:var(--acc);
+  transform-origin:0 50%;animation:rulern var(--loop) var(--e-enter) infinite both}
+.C .ti.hero{grid-column:span 3;grid-row:span 2;background:#000}
+.C .ti.hero .im i{animation:heromorph var(--loop) var(--e-emph) infinite both;transform-origin:0 0}
+.C .ti.hero .big{position:absolute;left:22px;bottom:44px;right:22px;pointer-events:none}
+.C .ti.hero .big h3{margin:0;font-size:46px;line-height:1;color:var(--ink);letter-spacing:-1.2px}
+.C .ti.hero .big .row{display:flex;gap:0;margin-top:14px;border-top:1px solid rgba(255,255,255,.22)}
+.C .ti.hero .big .row div{padding:8px 18px 0 0;margin-right:18px;border-right:1px solid rgba(255,255,255,.14)}
+.C .ti.hero .big .row div:last-child{border-right:0}
+.C .ti.hero .big .row em{display:block;font-style:normal;font-size:9.5px;letter-spacing:1.5px;
+  text-transform:uppercase;color:rgba(255,255,255,.5)}
+.C .ti.hero .big .row b{display:block;font-size:15px;color:#fff;margin-top:3px;font-weight:600}
+.C .ti.hero .big{animation:herotype var(--loop) var(--e-enter) infinite both}
+.C .dock{position:absolute;left:92px;right:396px;bottom:0;height:52px;background:var(--lift);
+  border-top:1px solid var(--rule);display:flex;align-items:center;gap:4px;padding:0 20px;z-index:6}
+.C .dk{display:grid;place-items:center;width:36px;height:36px;color:var(--ink3);
+  transition:color var(--t-fast) var(--e-enter),transform var(--t-fast) var(--e-enter)}
+.C .dk:hover{color:var(--acc);transform:translateY(-2px)}
+.C .dsep{width:1px;height:20px;background:var(--rule2);margin:0 10px}
+.C .count{margin-left:auto;display:flex;align-items:baseline;gap:8px;color:var(--ink3);font-size:11px;letter-spacing:1.2px}
+.C .count b{font-size:22px;color:var(--ink);font-weight:700}
+.C .count i{font-style:normal;color:var(--acc)}
+.C .insp{position:absolute;right:0;top:0;bottom:0;width:396px;background:var(--lift);
+  border-left:1px solid var(--rule);display:flex;flex-direction:column;overflow:hidden;z-index:7}
+.C .insp .tint{position:absolute;inset:0;pointer-events:none;animation:tintfade var(--loop) linear infinite both}
+.C .tabs{position:relative;display:flex;border-bottom:1px solid var(--rule);height:52px;flex:0 0 52px}
+.C .tabs u{flex:1;display:grid;place-items:center;font-size:11px;letter-spacing:1.4px;text-transform:uppercase;
+  color:var(--ink3);border-right:1px solid var(--rule);position:relative;
+  transition:color var(--t-norm) var(--e-enter)}
+.C .tabs u:last-child{border-right:0}
+.C .tabs u.on{color:var(--ink)}
+.C .tabs u.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--acc)}
+.C .body{position:relative;flex:1;padding:22px 24px;overflow:hidden}
+.C .hd{font-size:11px;letter-spacing:1.6px;text-transform:uppercase;color:var(--ink3)}
+.C .num{font-size:44px;line-height:1;color:var(--ink);margin:6px 0 2px;letter-spacing:-1.6px;overflow:hidden;height:44px}
+.C .num span{display:block;animation:odom var(--loop) var(--e-enter) infinite both}
+.C .num s{text-decoration:none;font-size:18px;color:var(--ink3);letter-spacing:0}
+.C .lbl{font-size:9.5px;letter-spacing:1.6px;text-transform:uppercase;color:var(--ink3);margin:22px 0 8px}
+.C .fmt{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--rule);border:1px solid var(--rule)}
+.C .fmt u{display:grid;place-items:center;height:38px;background:var(--lift);color:var(--ink2);
+  font:600 11px/1 Consolas,monospace;letter-spacing:.6px;
+  transition:color var(--t-norm) var(--e-enter),background var(--t-norm) var(--e-enter)}
+.C .fmt u:hover{color:var(--ink);background:#101419}
+.C .fmt u.on{background:var(--acc);color:var(--accInk)}
+.C .row{display:flex;align-items:center;gap:14px;height:34px}
+.C .row>span:first-child{width:46px;font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:var(--ink3)}
+.C .sl{flex:1;height:2px;background:var(--rule2);position:relative}
+.C .sl i{position:absolute;left:0;top:0;bottom:0;background:var(--ink2)}
+.C .sl b{position:absolute;top:50%;width:12px;height:12px;background:var(--acc);transform:translate(-50%,-50%) rotate(45deg);
+  transition:transform var(--t-fast) var(--e-spring)}
+.C .row:hover .sl b{transform:translate(-50%,-50%) rotate(45deg) scale(1.35)}
+.C .vv{width:52px;text-align:right;font:600 14px/1 Consolas,monospace;color:var(--ink)}
+.C .in{flex:1;height:32px;background:var(--bg);border:1px solid var(--rule);color:var(--ink2);
+  display:flex;align-items:center;padding:0 10px;font:11px/1 Consolas,monospace;white-space:nowrap;overflow:hidden}
+.C .in:hover{border-color:var(--acc)}
+.C .seg3{display:flex;gap:1px;background:var(--rule);border:1px solid var(--rule);flex:1}
+.C .seg3 u{flex:1;display:grid;place-items:center;height:30px;background:var(--lift);font-size:11px;color:var(--ink3);
+  transition:color var(--t-norm) var(--e-enter)}
+.C .seg3 u.on{color:var(--accInk);background:var(--ink2)}
+.C .ck{display:flex;align-items:center;gap:12px;height:28px;font-size:12px;color:var(--ink2)}
+.C .ck i{width:14px;height:14px;border:1px solid var(--rule2);display:grid;place-items:center;color:transparent;font-size:11px;
+  transition:background var(--t-norm) var(--e-enter),border-color var(--t-norm) var(--e-enter),color var(--t-norm) var(--e-enter)}
+.C .ck:hover i{border-color:var(--acc)}
+.C .ck i.on{background:var(--acc);border-color:var(--acc);color:var(--accInk)}
+.C .prog{margin-top:26px}
+.C .prog .bar{height:3px;background:var(--rule2);position:relative;overflow:hidden}
+.C .prog .bar i{position:absolute;left:0;top:0;bottom:0;background:var(--acc);animation:bar var(--loop) linear infinite both}
+.C .prog .bar::after{content:"";position:absolute;inset:0;background:#fff;opacity:0;animation:flash var(--loop) var(--e-exit) infinite both}
+.C .prog .t{display:flex;justify-content:space-between;margin-top:8px;font:10px/1 Consolas,monospace;
+  letter-spacing:1.2px;color:var(--ink3)}
+.C .go{margin-top:22px;height:56px;background:var(--acc);color:var(--accInk);display:grid;place-items:center;
+  font:700 13px/1 "Segoe UI";letter-spacing:2.6px;text-transform:uppercase;
+  transition:transform var(--t-fast) var(--e-enter),filter var(--t-fast) var(--e-enter)}
+.C .go:hover{filter:brightness(1.07);transform:translateY(-2px)}
+.C .go:active{transform:translateY(0)}
+.C .menu{position:absolute;left:560px;top:300px;width:250px;background:#0d1116;border:1px solid var(--rule2);
+  padding:5px;z-index:9;animation:menupop var(--loop) var(--e-emph) infinite both;transform-origin:8% 0;
+  box-shadow:0 26px 54px -22px #000}
+.C .mi{display:flex;align-items:center;gap:12px;height:34px;padding:0 12px;font-size:12px;color:var(--ink);
+  transition:background var(--t-fast) var(--e-enter),padding-left var(--t-fast) var(--e-enter)}
+.C .mi s{margin-left:auto;text-decoration:none;font:10px/1 Consolas,monospace;color:var(--ink3)}
+.C .mi:hover{background:var(--rule);padding-left:18px}
+.C .msp{height:1px;background:var(--rule);margin:5px 0}
+.C .rope{position:absolute;left:92px;right:396px;top:63px;height:3px;background:var(--acc);z-index:8;
+  transform-origin:0 50%;animation:rope var(--loop) var(--e-emph) infinite both;box-shadow:0 8px 22px -6px rgba(200,240,80,.8)}
+
+/* ================= 版式 D 亮 · 三色海报 ================= */
+.D{--paper:#f1f0ec;--card:#fff;--blk:#101214;--rule:#c9c7bf;
+  --ink:#101214;--ink2:#4a4c50;--ink3:#8a8880;--acc:#c8f050;--accInk:#101214;
+  background:var(--paper);color:var(--ink2)}
+.D .band{position:absolute;left:0;right:404px;top:0;height:74px;background:var(--blk);
+  display:flex;align-items:center;gap:22px;padding:0 22px 0 26px;z-index:6}
+.D .brand{font-size:12px;color:#fff;letter-spacing:3px;text-transform:uppercase;opacity:.6}
+.D .brand b{color:var(--acc);opacity:1;letter-spacing:3px}
+.D .title{font-size:27px;color:#fff;letter-spacing:-.4px}
+.D .title span{display:inline-block;animation:letters var(--loop) var(--e-enter) infinite both}
+.D .title span:nth-child(2){animation-delay:.02s}.D .title span:nth-child(3){animation-delay:.04s}
+.D .title span:nth-child(4){animation-delay:.06s}.D .title span:nth-child(5){animation-delay:.08s}
+.D .title span:nth-child(6){animation-delay:.1s}
+.D .srch{margin-left:auto;display:flex;align-items:center;gap:10px;width:340px;
+  border-bottom:1px solid rgba(255,255,255,.35);padding-bottom:7px;color:rgba(255,255,255,.55)}
+.D .srch input{flex:1;background:none;border:0;outline:0;color:#fff;font-size:14px}
+.D .srch:focus-within{border-bottom-color:var(--acc)}
+.D .wbtns{display:flex;gap:2px;margin-left:22px}
+.D .wb{display:grid;place-items:center;width:32px;height:32px;color:rgba(255,255,255,.7);
+  transition:color var(--t-fast) var(--e-enter),background var(--t-fast) var(--e-enter)}
+.D .wb:hover{color:var(--acc);background:rgba(255,255,255,.1)}
+.D .rail{position:absolute;left:0;top:74px;bottom:56px;width:104px;background:var(--card);
+  border-right:1px solid var(--blk);display:flex;flex-direction:column;padding:0;z-index:5}
+.D .rk{position:relative;display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px 0;
+  border-bottom:1px solid var(--rule);color:var(--ink2);transition:background var(--t-norm) var(--e-enter)}
+.D .rk em{font-style:normal;font-size:9px;letter-spacing:1.4px;text-transform:uppercase}
+.D .rk:hover{background:#f6f5f1}
+.D .rk.on{background:var(--acc);color:var(--accInk)}
+.D .rk.on::after{content:"";position:absolute;right:0;top:0;bottom:0;width:1px;background:var(--blk)}
+.D .rk.end{margin-top:auto;border-bottom:0}
+.D .grid{position:absolute;left:104px;right:404px;top:74px;bottom:56px;padding:26px;overflow:hidden;
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(226px,1fr));grid-auto-rows:216px;gap:24px 22px}
+.D .ti{position:relative;height:216px;background:var(--card);border:1px solid var(--blk);overflow:hidden;
+  box-shadow:5px 5px 0 rgba(16,18,20,.14);
+  animation:rowwipe var(--loop) var(--e-enter) infinite both;
+  transition:transform var(--t-norm) var(--e-enter),box-shadow var(--t-norm) var(--e-enter)}
+.D .grid>*:nth-child(n+8):nth-child(-n+14){animation-delay:.04s}
+.D .grid>*:nth-child(n+15):nth-child(-n+21){animation-delay:.08s}
+.D .grid>*:nth-child(n+22){animation-delay:.12s}
+.D .ti .im{height:158px;overflow:hidden}
+.D .ti .im i{display:block;width:100%;height:100%;transition:transform var(--t-slow) var(--e-enter)}
+.D .ti:hover{transform:translate(-2px,-3px);box-shadow:9px 12px 0 rgba(16,18,20,.18)}
+.D .ti:hover .im i{transform:scale(1.05)}
+.D .ti .nm{display:flex;align-items:center;gap:8px;height:56px;padding:0 12px;border-top:1px solid var(--rule)}
+.D .ti .nm b{font-size:12.5px;color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.D .ti .nm s{margin-left:auto;text-decoration:none;font:10px/1 Consolas,monospace;color:var(--ink3)}
+.D .ti.sel{border-width:3px;box-shadow:9px 9px 0 var(--acc)}
+.D .ti.sel .tag{position:absolute;right:-1px;top:-1px;background:var(--blk);color:var(--acc);
+  font:700 10px/1 Consolas,monospace;letter-spacing:1px;padding:6px 8px;
+  animation:tagpop var(--loop) var(--e-spring) infinite both}
+.D .dock{position:absolute;left:104px;right:404px;bottom:0;height:56px;background:var(--blk);
+  display:flex;align-items:center;gap:4px;padding:0 20px;z-index:6}
+.D .dk{display:grid;place-items:center;width:36px;height:36px;color:rgba(255,255,255,.72);
+  transition:color var(--t-fast) var(--e-enter),transform var(--t-fast) var(--e-enter)}
+.D .dk:hover{color:var(--acc);transform:translateY(-2px)}
+.D .dsep{width:1px;height:22px;background:rgba(255,255,255,.2);margin:0 10px}
+.D .dpath{color:rgba(255,255,255,.5);font:11px/1 Consolas,monospace;letter-spacing:.6px}
+.D .count{margin-left:auto;display:flex;align-items:baseline;gap:9px;color:rgba(255,255,255,.5);
+  font-size:10px;letter-spacing:1.6px;text-transform:uppercase}
+.D .count b{font-size:20px;color:var(--acc);font-weight:700}
+.D .insp{position:absolute;right:0;top:0;bottom:0;width:404px;background:var(--blk);color:#fff;
+  display:flex;flex-direction:column;overflow:hidden;z-index:7}
+.D .curtain{position:absolute;inset:0;background:var(--acc);transform-origin:100% 50%;
+  animation:curtain var(--loop) var(--e-emph) infinite both;pointer-events:none;opacity:.0}
+.D .tabs{display:flex;height:56px;flex:0 0 56px;border-bottom:1px solid rgba(255,255,255,.16)}
+.D .tabs u{flex:1;display:grid;place-items:center;font-size:10.5px;letter-spacing:1.8px;text-transform:uppercase;
+  color:rgba(255,255,255,.42);border-right:1px solid rgba(255,255,255,.16);position:relative;
+  transition:color var(--t-norm) var(--e-enter)}
+.D .tabs u:last-child{border-right:0}
+.D .tabs u.on{color:var(--acc)}
+.D .tabs u.on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--acc)}
+.D .body{flex:1;padding:24px 26px;overflow:hidden}
+.D .hd{font-size:10px;letter-spacing:1.8px;text-transform:uppercase;color:rgba(255,255,255,.45)}
+.D .num{font-size:46px;line-height:1;color:#fff;margin:6px 0 2px;letter-spacing:-1.8px;height:46px;overflow:hidden}
+.D .num span{display:block;animation:odom var(--loop) var(--e-enter) infinite both}
+.D .num s{text-decoration:none;font-size:19px;color:rgba(255,255,255,.4);letter-spacing:0}
+.D .lbl{font-size:9.5px;letter-spacing:1.8px;text-transform:uppercase;color:rgba(255,255,255,.42);margin:24px 0 9px}
+.D .fmt{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.D .fmt u{display:grid;place-items:center;height:40px;border:1px solid rgba(255,255,255,.28);
+  color:rgba(255,255,255,.72);font:600 11px/1 Consolas,monospace;letter-spacing:.8px;position:relative;overflow:hidden;
+  transition:color var(--t-norm) var(--e-enter),border-color var(--t-norm) var(--e-enter)}
+.D .fmt u:hover{border-color:var(--acc);color:#fff}
+.D .fmt u.on{color:var(--accInk);border-color:var(--acc);
+  background:var(--acc) no-repeat left center/100% 100%;animation:chipwipe var(--loop) var(--e-enter) infinite both}
+.D .row{display:flex;align-items:center;gap:14px;height:36px}
+.D .row>span:first-child{width:48px;font-size:10px;letter-spacing:1.4px;text-transform:uppercase;color:rgba(255,255,255,.45)}
+.D .sl{flex:1;height:2px;background:rgba(255,255,255,.22);position:relative}
+.D .sl i{position:absolute;left:0;top:0;bottom:0;background:#fff}
+.D .sl b{position:absolute;top:50%;width:13px;height:13px;background:var(--acc);transform:translate(-50%,-50%);
+  transition:transform var(--t-fast) var(--e-spring)}
+.D .row:hover .sl b{transform:translate(-50%,-50%) scale(1.4)}
+.D .vv{width:52px;text-align:right;font:600 14px/1 Consolas,monospace;color:#fff}
+.D .in{flex:1;height:34px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.22);
+  display:flex;align-items:center;padding:0 10px;font:11px/1 Consolas,monospace;color:rgba(255,255,255,.8);
+  white-space:nowrap;overflow:hidden}
+.D .in:hover{border-color:var(--acc)}
+.D .seg3{display:flex;gap:6px;flex:1}
+.D .seg3 u{flex:1;display:grid;place-items:center;height:30px;border:1px solid rgba(255,255,255,.22);
+  font-size:11px;color:rgba(255,255,255,.55);transition:all var(--t-norm) var(--e-enter)}
+.D .seg3 u.on{background:var(--acc);border-color:var(--acc);color:var(--accInk);font-weight:600}
+.D .ck{display:flex;align-items:center;gap:12px;height:30px;font-size:12px;color:rgba(255,255,255,.72)}
+.D .ck i{width:15px;height:15px;border:1px solid rgba(255,255,255,.4);display:grid;place-items:center;
+  color:transparent;font-size:11px;transition:all var(--t-norm) var(--e-enter)}
+.D .ck:hover i{border-color:var(--acc)}
+.D .ck i.on{background:var(--acc);border-color:var(--acc);color:var(--accInk)}
+.D .prog{margin-top:28px}
+.D .prog .bar{height:3px;background:rgba(255,255,255,.2);position:relative;overflow:hidden}
+.D .prog .bar i{position:absolute;left:0;top:0;bottom:0;background:var(--acc);animation:bar var(--loop) linear infinite both}
+.D .prog .bar::after{content:"";position:absolute;inset:0;background:#fff;opacity:0;animation:flash var(--loop) var(--e-exit) infinite both}
+.D .prog .t{display:flex;justify-content:space-between;margin-top:9px;font:10px/1 Consolas,monospace;
+  letter-spacing:1.4px;color:rgba(255,255,255,.42)}
+.D .go{margin-top:24px;height:58px;background:var(--acc);color:var(--accInk);display:grid;place-items:center;
+  font:700 13px/1 "Segoe UI";letter-spacing:3px;text-transform:uppercase;
+  transition:transform var(--t-fast) var(--e-enter),box-shadow var(--t-fast) var(--e-enter)}
+.D .go:hover{transform:translate(-2px,-3px);box-shadow:7px 8px 0 rgba(200,240,80,.28)}
+.D .go:active{transform:translate(0,0)}
+.D .menu{position:absolute;left:520px;top:330px;width:254px;background:#fff;border:1px solid var(--blk);
+  box-shadow:8px 9px 0 rgba(16,18,20,.18);padding:5px;z-index:9;
+  animation:menupop var(--loop) var(--e-emph) infinite both;transform-origin:8% 0}
+.D .mi{display:flex;align-items:center;gap:12px;height:34px;padding:0 12px;font-size:12.5px;color:var(--ink);
+  transition:background var(--t-fast) var(--e-enter),padding-left var(--t-fast) var(--e-enter)}
+.D .mi s{margin-left:auto;text-decoration:none;font:10px/1 Consolas,monospace;color:var(--ink3)}
+.D .mi:hover{background:var(--acc);padding-left:18px}
+.D .msp{height:1px;background:var(--rule);margin:5px 0}
+.D .rope{position:absolute;left:104px;right:404px;top:74px;height:4px;background:var(--acc);z-index:8;
+  border-bottom:1px solid var(--blk);transform-origin:0 50%;animation:rope var(--loop) var(--e-emph) infinite both}
+
+.mt{margin:16px 32px 0;border:1px solid #262b32;border-radius:12px;overflow:hidden;max-width:1984px}
+.mt table{width:100%;border-collapse:collapse;font-size:12.5px}
+.mt th,.mt td{padding:9px 14px;text-align:left;border-bottom:1px solid #1d2228;vertical-align:top}
+.mt th{background:#15191e;color:#dbe3ea;font-weight:600;font-size:12px;letter-spacing:.3px}
+.mt td{color:#93a0ad;background:#0d1116}
+.mt td b{color:#cfe8a8;font-family:Consolas,monospace;font-weight:600}
+.mt tr:last-child td{border-bottom:0}
+.mt .k{color:#e6ecf2}
+</style>
+</head>
+<body>
+
+<svg style="display:none">
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-rows" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+  <symbol id="i-cols" viewBox="0 0 24 24"><rect x="3" y="3" width="5" height="18" rx="1"/><rect x="10" y="3" width="5" height="18" rx="1"/><rect x="17" y="3" width="4" height="18" rx="1"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+  <symbol id="i-square" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></symbol>
+  <symbol id="i-max" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></symbol>
+  <symbol id="i-scissor" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.8 9.8 0 0 0-6.7 2.7L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.8 9.8 0 0 0 6.7-2.7L21 16M21 21v-5h-5"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M10 11v6M14 11v6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="i-wall" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 15 5-5 4 4 3-3 6 6"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-rot" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.8 9.8 0 0 0-6.7 2.7L3 8M3 3v5h5"/></symbol>
+</svg>
+
+<div class="intro">
+  <h1>Xsee 主界面 · 更大胆两版（含动效）</h1>
+  <p>上一份的 A/B 是"安全牌"。这两版把保守的东西全推了：<b>不要浮胶囊、不要小圆角、不要均匀留白、不要克制的字号</b>。五块功能一列都没删，但每一块的表现方式都换了。</p>
+  <p><b>C 深 · 巨字索引</b>：网格零缝全幅铺满、1px 线分格；<b>选中的那张直接变成三格宽两格高的主角</b>，文件名用 46px 巨字压在图上，参数排成带分隔线的栏目；右栏底色由选中图的<b>主色</b>决定（一支色，不花）；进度写成 44px 大数字。<br>
+     <b>D 亮 · 三色海报</b>：整界面只有三种颜色——纸白、纯黑、酸绿。顶栏和底坞是<b>实心黑带</b>，右栏是<b>整块黑底控制台</b>，卡片直角、1px 实黑框、<b>5px 偏移硬影</b>；选中=3px 黑框＋酸绿硬影＋右上角黑色编号牌。</p>
+  <p>动效每 6 秒一轮：主角形变、巨字错峰入场、右栏换色、大数字滚过、进度推进、完成闪一下、悬停图内缓推、屏顶线伸出收回、菜单弹出。鼠标真悬上去同样有实时反应。</p>
+</div>
+
+<!-- ================= C ================= -->
+<div class="board">
+  <div class="bhead"><span class="tag">版式 C</span><h2>深 · 巨字索引</h2>
+    <span class="sub">零缝全幅网格 1px 分格 · 选中即主角 3×2 · 46px 巨字 · 右栏跟图主色 · 直角</span></div>
+  <div class="win C">
+    <div class="band">
+      <span class="brand">Xsee <b>/</b> 04</span>
+      <span class="title disp"><span>图</span><span>库</span><span> </span><span>·</span><span>交</span><span>付</span></span>
+      <span class="srch"><svg class="ic s"><use href="#i-search"/></svg><input value="DSC_"></span>
+      <span class="meta mono"><span>视图 <i>▦ 7</i></span><span>缩放 <i>150</i></span><span>排序 <i>时间↓</i></span></span>
+      <span class="wbtns"><span class="wb"><svg class="ic s"><use href="#i-menu"/></svg></span><span class="wb"><svg class="ic s"><use href="#i-minus"/></svg></span><span class="wb"><svg class="ic s"><use href="#i-square"/></svg></span><span class="wb x"><svg class="ic s"><use href="#i-x"/></svg></span></span>
+    </div>
+    <div class="rail">
+      <span class="rk on"><svg class="ic"><use href="#i-folder"/></svg><em>图库</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-image"/></svg><em>最近</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-search"/></svg><em>相似</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-wall"/></svg><em>壁纸</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-pencil"/></svg><em>编辑</em></span>
+      <span class="rk end"><svg class="ic"><use href="#i-gear"/></svg><em>设置</em></span>
+    </div>
+    <div class="grid">
+      <div class="ti hero">
+        <div class="im"><i style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a 55%,#6d5a3a)"></i></div>
+        <div class="big">
+          <h3 class="disp">DSC_0417</h3>
+          <div class="row">
+            <div><em>尺寸</em><b class="mono">6000 × 4000</b></div>
+            <div><em>大小</em><b class="mono">6.2 MB</b></div>
+            <div><em>格式</em><b class="mono">NEF → JPG</b></div>
+            <div><em>色彩</em><b class="mono">sRGB IEC</b></div>
+            <div><em>拍摄</em><b class="mono">2026-11-02</b></div>
+          </div>
+        </div>
+      </div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></i></div><div class="nm">shot_test<s>800×800</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></i></div><div class="nm">P1020338<s>4.1M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(140px 90px at 30% 25%,#5a6a86,#141a24 70%)"></i></div><div class="nm">sim_tab<s>2250×1350</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></i></div><div class="nm">render_02<s>12M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></i></div><div class="nm">IMG_2214<s>3.4M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(150px 90px at 70% 30%,#86643a,#181410 72%)"></i></div><div class="nm">banner_final<s>800×360</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></i></div><div class="nm">scan001<s>3508×2480</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></i></div><div class="nm">photo_a7<s>2.9M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(180deg,#6a4a52,#1a1216 68%)"></i></div><div class="nm">cover<s>1000×1500</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#3a4a6a,#10141f 66%)"></i></div><div class="nm">loop_02<s>1.1M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(120px 100px at 40% 60%,#4a6a5a,#0f1512 72%)"></i></div><div class="nm">leaf_macro<s>5.4M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a 60%,#6d5a3a)"></i></div><div class="nm">DSC_0418<s>6.0M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></i></div><div class="nm">studio_b<s>800×800</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></i></div><div class="nm">P1020339<s>4.3M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(140px 90px at 30% 25%,#5a6a86,#141a24 70%)"></i></div><div class="nm">sim_tab2<s>2250×1350</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></i></div><div class="nm">render_03<s>11M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></i></div><div class="nm">IMG_2215<s>3.1M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(150px 90px at 70% 30%,#86643a,#181410 72%)"></i></div><div class="nm">banner_v2<s>800×360</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></i></div><div class="nm">scan002<s>3508×2480</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></i></div><div class="nm">photo_a8<s>2.7M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(180deg,#6a4a52,#1a1216 68%)"></i></div><div class="nm">cover_w<s>1000×1500</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#3a4a6a,#10141f 66%)"></i></div><div class="nm">loop_03<s>1.4M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(120px 100px at 40% 60%,#4a6a5a,#0f1512 72%)"></i></div><div class="nm">leaf_far<s>5.1M</s></div></div>
+    </div>
+    <div class="rope"></div>
+    <div class="dock">
+      <span class="dk"><svg class="ic s"><use href="#i-copy"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-arrow"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-x"/></svg></span>
+      <span class="dsep"></span>
+      <span class="dk"><svg class="ic s"><use href="#i-scissor"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-refresh"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-trash"/></svg></span>
+      <span class="dsep"></span>
+      <span class="dpath mono">G:\AI_World\我的项目\Xsee\交付</span>
+      <span class="count"><b class="disp">18</b> 张 <i>·</i> <b class="disp">242.8</b> MB</span>
+    </div>
+    <div class="insp">
+      <div class="tint"></div>
+      <div class="tabs"><u>整理</u><u class="on">转换</u><u>预览</u><u>搜图</u></div>
+      <div class="body">
+        <div class="hd">批量转换 · 18 张已选</div>
+        <div class="num disp"><span>11<s> / 18</s></span></div>
+        <div class="lbl">输出格式</div>
+        <div class="fmt"><u class="on">JPG</u><u>PNG</u><u>WEBP</u><u>AVIF</u></div>
+        <div class="lbl">参数</div>
+        <div class="row"><span>质量</span><span class="sl"><i style="left:0;right:18%"></i><b style="left:82%"></b></span><span class="vv">82</span></div>
+        <div class="row"><span>长边</span><span class="sl"><i style="left:0;right:54%"></i><b style="left:46%"></b></span><span class="vv">2560</span></div>
+        <div class="row"><span>输出</span><span class="in">G:\输出\交付</span></div>
+        <div class="row"><span>同名</span><span class="seg3"><u>询问</u><u class="on">改名</u><u>覆盖</u></span></div>
+        <div class="ck"><i class="on"><svg class="ic s" style="width:11px;height:11px"><use href="#i-check"/></svg></i>嵌入颜色配置文件</div>
+        <div class="ck"><i></i>转换后删除源文件</div>
+        <div class="prog"><div class="bar"><i></i></div><div class="t"><span>已用 00:41</span><span>剩 00:26</span></div></div>
+        <div class="go">开始转换</div>
+      </div>
+    </div>
+    <div class="menu">
+      <div class="mi"><svg class="ic s"><use href="#i-eye"/></svg>打开<s>Enter</s></div>
+      <div class="mi"><svg class="ic s"><use href="#i-wall"/></svg>设为壁纸</div>
+      <div class="msp"></div>
+      <div class="mi"><svg class="ic s"><use href="#i-copy"/></svg>复制到…<s>Ctrl C</s></div>
+      <div class="mi"><svg class="ic s"><use href="#i-refresh"/></svg>批量转换…</div>
+      <div class="mi"><svg class="ic s"><use href="#i-pencil"/></svg>重命名<s>F2</s></div>
+      <div class="mi"><svg class="ic s"><use href="#i-rot"/></svg>旋转<s>R</s></div>
+    </div>
+  </div>
+  <div class="mt"><table>
+    <tr><th style="width:220px">动作</th><th style="width:170px">时长 / 曲线</th><th style="width:250px">数值</th><th>搬进 GDI 要写什么</th></tr>
+    <tr><td class="k">点一张图 → 变成主角</td><td><b>320ms</b> emphasized (.05,.7,.1,1)</td><td>矩形从 <b>236×178</b> 插值到 <b>708×356</b>，图跟着拉伸；巨字延迟 <b>120ms</b> 淡入上移 10px</td><td>只有这一张在动：每帧一次 StretchBlt(HALFTONE) 到新矩形，其余格子不重画。<b>零新依赖</b></td></tr>
+    <tr><td class="k">右栏底色跟图走</td><td><b>400ms</b> 线性</td><td>主色叠 <b>13%</b> 到 #0b0e12 上；换选中图就换色</td><td>解码时顺手 <code>image::imageops::resize</code> 到 8×8 取均值，存进缩略图缓存；<code>theme::mix</code> 现算，<b>零新依赖</b></td></tr>
+    <tr><td class="k">大数字滚过</td><td><b>220ms</b> enter</td><td>数字块 Y 位移一整行（<b>42px</b>）后停住</td><td>裁剪一个 44px 高的框，在里面画两行字，框的 y 插值——就是滚动</td></tr>
+    <tr><td class="k">进目录逐行擦入</td><td><b>180ms</b> enter</td><td>每行延迟 <b>30ms</b>，Y +14→0</td><td>anim.rs 的 step_t + bezier，行号当延迟索引</td></tr>
+    <tr><td class="k">悬停格子</td><td><b>280ms</b></td><td>图在框内缓推到 <b>1.06→1.09</b> 并偏移 6/4px；底边 2px 酸线从左擦出</td><td>源矩形按插值挪动再 StretchBlt；酸线是一条 hline 换宽度</td></tr>
+    <tr><td class="k">格式格切换</td><td><b>220ms</b> enter</td><td>酸绿块从左擦到右（宽 0→100%）</td><td>一个 RoundRgn 换宽度，纯几何</td></tr>
+    <tr><td class="k">菜单弹出</td><td><b>180ms</b> emphasized</td><td>整块 Y +8→0 + scale .97→1；悬停条目左内衬 12→18px</td><td>整块重绘传 k×0.97→1；内衬是文字 x 插值</td></tr>
+    <tr><td class="k">进度 + 完成闪</td><td>线性 <b>660ms</b> 到 61% + <b>260ms</b> exit</td><td>3px 条宽 0→61%，完成白闪 <b>α .40→0</b></td><td>条=矩形宽度百分比；闪=一次 AlphaBlend 全宽</td></tr>
+    <tr><td class="k">屏顶线</td><td>伸出 <b>240ms</b> / 收回 <b>240ms</b></td><td>scaleX 0→1（原点左），3px + 22px 辉光</td><td>line.rs 的绳本来就是逐像素 alpha</td></tr>
+    <tr><td class="k">滑块拇指</td><td><b>120ms</b> spring (.34,1.56,.64,1)</td><td>12px 菱形旋 45°，悬停放大 <b>1.35×</b> 带一点过冲</td><td>过冲用两段插值（1→1.1→1）或已核实的 Flutter 闭式弹簧；画的是 Polygon</td></tr>
+  </table></div>
+</div>
+
+<!-- ================= D ================= -->
+<div class="board">
+  <div class="bhead"><span class="tag">版式 D</span><h2>亮 · 三色海报</h2>
+    <span class="sub">纸白 + 纯黑 + 酸绿，只有三支 · 直角 1px 实黑框 · 5px 偏移硬影 · 黑带顶栏与黑底右栏</span></div>
+  <div class="win D">
+    <div class="band">
+      <span class="brand">Xsee <b>·</b> 交付</span>
+      <span class="title disp"><span>图</span><span>库</span><span> </span><span>·</span><span>交</span><span>付</span></span>
+      <span class="srch"><svg class="ic s"><use href="#i-search"/></svg><input value="DSC_"></span>
+      <span class="wbtns"><span class="wb"><svg class="ic s"><use href="#i-menu"/></svg></span><span class="wb"><svg class="ic s"><use href="#i-minus"/></svg></span><span class="wb"><svg class="ic s"><use href="#i-max"/></svg></span><span class="wb"><svg class="ic s"><use href="#i-x"/></svg></span></span>
+    </div>
+    <div class="rail">
+      <span class="rk on"><svg class="ic"><use href="#i-folder"/></svg><em>图库</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-image"/></svg><em>最近</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-search"/></svg><em>相似</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-wall"/></svg><em>壁纸</em></span>
+      <span class="rk"><svg class="ic"><use href="#i-pencil"/></svg><em>编辑</em></span>
+      <span class="rk end"><svg class="ic"><use href="#i-gear"/></svg><em>设置</em></span>
+    </div>
+    <div class="grid">
+      <div class="ti"><div class="im"><i style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a 60%,#6d5a3a)"></i></div><div class="nm"><b>DSC_0417</b><s>6.2M</s></div></div>
+      <div class="ti sel"><span class="tag">01</span><div class="im"><i style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></i></div><div class="nm"><b>shot_test</b><s>800×800</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></i></div><div class="nm"><b>P1020338</b><s>4.1M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(140px 90px at 30% 25%,#5a6a86,#141a24 70%)"></i></div><div class="nm"><b>sim_tab</b><s>2250×1350</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></i></div><div class="nm"><b>render_02</b><s>12M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></i></div><div class="nm"><b>IMG_2214</b><s>3.4M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(150px 90px at 70% 30%,#86643a,#181410 72%)"></i></div><div class="nm"><b>banner_final</b><s>800×360</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></i></div><div class="nm"><b>scan001</b><s>3508×</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></i></div><div class="nm"><b>photo_a7</b><s>2.9M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(180deg,#6a4a52,#1a1216 68%)"></i></div><div class="nm"><b>cover</b><s>1000×1500</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#3a4a6a,#10141f 66%)"></i></div><div class="nm"><b>loop_02</b><s>1.1M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(120px 100px at 40% 60%,#4a6a5a,#0f1512 72%)"></i></div><div class="nm"><b>leaf_macro</b><s>5.4M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a 60%,#6d5a3a)"></i></div><div class="nm"><b>DSC_0418</b><s>6.0M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></i></div><div class="nm"><b>studio_b</b><s>800×800</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></i></div><div class="nm"><b>P1020339</b><s>4.3M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(140px 90px at 30% 25%,#5a6a86,#141a24 70%)"></i></div><div class="nm"><b>sim_tab2</b><s>2250×1350</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></i></div><div class="nm"><b>render_03</b><s>11M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></i></div><div class="nm"><b>IMG_2215</b><s>3.1M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(150px 90px at 70% 30%,#86643a,#181410 72%)"></i></div><div class="nm"><b>banner_v2</b><s>800×360</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></i></div><div class="nm"><b>scan002</b><s>3508×</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></i></div><div class="nm"><b>photo_a8</b><s>2.7M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(180deg,#6a4a52,#1a1216 68%)"></i></div><div class="nm"><b>cover_w</b><s>1000×1500</s></div></div>
+      <div class="ti"><div class="im"><i style="background:linear-gradient(120deg,#3a4a6a,#10141f 66%)"></i></div><div class="nm"><b>loop_03</b><s>1.4M</s></div></div>
+      <div class="ti"><div class="im"><i style="background:radial-gradient(120px 100px at 40% 60%,#4a6a5a,#0f1512 72%)"></i></div><div class="nm"><b>leaf_far</b><s>5.1M</s></div></div>
+    </div>
+    <div class="rope"></div>
+    <div class="dock">
+      <span class="dk"><svg class="ic s"><use href="#i-copy"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-arrow"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-x"/></svg></span>
+      <span class="dsep"></span>
+      <span class="dk"><svg class="ic s"><use href="#i-scissor"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-refresh"/></svg></span>
+      <span class="dk"><svg class="ic s"><use href="#i-trash"/></svg></span>
+      <span class="dsep"></span>
+      <span class="dpath">G:\AI_World\我的项目\Xsee\交付</span>
+      <span class="count"><b class="disp">18</b> 张 <b class="disp">242.8</b> MB</span>
+    </div>
+    <div class="insp">
+      <div class="curtain"></div>
+      <div class="tabs"><u>整理</u><u class="on">转换</u><u>预览</u><u>搜图</u></div>
+      <div class="body">
+        <div class="hd">批量转换 · 18 张已选</div>
+        <div class="num disp"><span>11<s> / 18</s></span></div>
+        <div class="lbl">输出格式</div>
+        <div class="fmt"><u class="on">JPG</u><u>PNG</u><u>WEBP</u><u>AVIF</u></div>
+        <div class="lbl">参数</div>
+        <div class="row"><span>质量</span><span class="sl"><i style="left:0;right:18%"></i><b style="left:82%"></b></span><span class="vv">82</span></div>
+        <div class="row"><span>长边</span><span class="sl"><i style="left:0;right:54%"></i><b style="left:46%"></b></span><span class="vv">2560</span></div>
+        <div class="row"><span>输出</span><span class="in">G:\输出\交付</span></div>
+        <div class="row"><span>同名</span><span class="seg3"><u>询问</u><u class="on">改名</u><u>覆盖</u></span></div>
+        <div class="ck"><i class="on"><svg class="ic s" style="width:11px;height:11px"><use href="#i-check"/></svg></i>嵌入颜色配置文件</div>
+        <div class="ck"><i></i>转换后删除源文件</div>
+        <div class="prog"><div class="bar"><i></i></div><div class="t"><span>已用 00:41</span><span>剩 00:26</span></div></div>
+        <div class="go">开始转换</div>
+      </div>
+    </div>
+    <div class="menu">
+      <div class="mi"><svg class="ic s"><use href="#i-eye"/></svg>打开<s>Enter</s></div>
+      <div class="mi"><svg class="ic s"><use href="#i-wall"/></svg>设为壁纸</div>
+      <div class="msp"></div>
+      <div class="mi"><svg class="ic s"><use href="#i-copy"/></svg>复制到…<s>Ctrl C</s></div>
+      <div class="mi"><svg class="ic s"><use href="#i-refresh"/></svg>批量转换…</div>
+      <div class="mi"><svg class="ic s"><use href="#i-pencil"/></svg>重命名<s>F2</s></div>
+      <div class="mi"><svg class="ic s"><use href="#i-rot"/></svg>旋转<s>R</s></div>
+    </div>
+  </div>
+  <div class="mt"><table>
+    <tr><th style="width:220px">动作</th><th style="width:170px">时长 / 曲线</th><th style="width:250px">数值</th><th>搬进 GDI 要写什么</th></tr>
+    <tr><td class="k">开始转换 → 幕布拉过</td><td><b>240ms</b> emphasized</td><td>整块酸绿从右推到左（X 404→0），退场 <b>200ms</b> exit</td><td>一个矩形换 x 和宽，纯几何，一次 FillRgn</td></tr>
+    <tr><td class="k">选中卡片</td><td><b>200ms</b> spring (.34,1.56,.64,1)</td><td>3px 黑框立刻到位；右上角编号牌 <b>scale 0→1.18→1</b> 带过冲并回正 −8°→0°</td><td>框=边线宽度换值；牌=一个矩形 + 一段字，尺寸两段插值（1→1.18→1）</td></tr>
+    <tr><td class="k">悬停卡片</td><td><b>180ms</b> enter</td><td>整卡左上挪 <b>−2/−3</b>，硬影 5px→9/12px；图内缓推 1.05</td><td>偏移是坐标加法；硬影=偏移矩形填一次色（不是模糊，比 A 的投影还便宜）</td></tr>
+    <tr><td class="k">顶栏标题错峰</td><td><b>156ms</b> enter</td><td>逐字 Y +12→0，每字延迟 <b>20ms</b>（换目录时演）</td><td>DrawTextW 逐字带 y 偏移，一次一字符</td></tr>
+    <tr><td class="k">格式格擦入</td><td><b>144ms</b> enter</td><td>酸绿从左擦到右（宽 0→100%）</td><td>矩形宽度插值</td></tr>
+    <tr><td class="k">大数字滚过</td><td><b>220ms</b> enter</td><td>整行 Y 位移 <b>44px</b></td><td>裁剪框 + 两行字，y 插值</td></tr>
+    <tr><td class="k">进目录逐行擦入</td><td><b>180ms</b> enter</td><td>每行延迟 <b>40ms</b>，Y +14→0</td><td>同 anim.rs</td></tr>
+    <tr><td class="k">菜单</td><td><b>180ms</b> emphasized</td><td>Y +8→0 + scale .97→1；悬停条目整行变酸绿、左内衬 12→18px</td><td>整块重绘传 k；内衬是文字 x 插值</td></tr>
+    <tr><td class="k">进度 + 完成闪</td><td>线性 + <b>260ms</b></td><td>3px 条宽 0→61%，完成白闪 α .40→0</td><td>同 C</td></tr>
+    <tr><td class="k">屏顶线</td><td><b>240ms</b></td><td>scaleX 0→1（原点左），4px 酸绿 + 1px 黑下沿</td><td>两条 hline</td></tr>
+  </table></div>
+</div>
+
+<div class="mt" style="margin:26px 32px 60px"><table>
+  <tr><th style="width:250px">这两版新用的手法</th><th style="width:210px">你已有的通道</th><th>代价</th></tr>
+  <tr><td class="k">零缝网格 + 1px 分格线</td><td>容器底色当线，格子铺满；或逐格 hline/vline</td><td><b>0</b>，反而少画了圆角和间隙</td></tr>
+  <tr><td class="k">46px 巨字 / 10px 字距 1.8 的小标签</td><td>DrawTextW 两种字号，字距用逐字排版（你编辑窗已有）</td><td><b>0</b>，只是字号差</td></tr>
+  <tr><td class="k">选中图变主角（矩形插值）</td><td>StretchBlt + HALFTONE 到新矩形</td><td>只有动的那一张重拉伸一帧，<b>其余格子不重画</b>；比整屏重绘便宜</td></tr>
+  <tr><td class="k">右栏底色取图主色</td><td><code>image::imageops::resize(img,8,8)</code> 取均值 → theme::mix</td><td><b>0 依赖</b>，解码时顺手算，存进现有缓存</td></tr>
+  <tr><td class="k">5px 偏移硬影</td><td>一个偏移矩形 FillRgn 一次</td><td><b>0</b>，比模糊投影便宜得多</td></tr>
+  <tr><td class="k">幕布 / 擦入 / 滚动数字</td><td>矩形宽高、坐标插值 + 裁剪框</td><td><b>0</b>，SetClipRgn 你已经在用</td></tr>
+  <tr><td class="k">过冲（1.18→1）</td><td>anim.rs 里两段插值，或已核实的 Flutter 闭式弹簧</td><td><b>0</b>，纯数学</td></tr>
+  <tr><td class="k">图内缓推（悬停）</td><td>源矩形按插值挪动再 StretchBlt</td><td>只对悬停那一张，<b>0 增量</b></td></tr>
+  <tr><td class="k">菱形滑块拇指（旋 45°）</td><td>Polygon 四个点</td><td><b>0</b>，不用位图旋转</td></tr>
+  <tr><td class="k">C 的酸绿辉光屏顶线</td><td>line.rs 分层窗口逐像素 alpha</td><td><b>0</b>，绳本来就是这个通路</td></tr>
+</table></div>
+
+</body>
+</html>

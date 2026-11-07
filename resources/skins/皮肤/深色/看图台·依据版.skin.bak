@@ -1,0 +1,91 @@
+# 看图台·依据版 —— 规格取自《看图台_依据版.html》的 CSS 变量与控件段
+# 设计意图：把整面墙压成一块最暗的底板，只靠 1px 结构线和一支亮柠檬主题色分层；
+#           缩略图不带圆角、不带投影，像一块依据板，看图时画面不被界面抢注意力。
+#
+# 五色契约（整张脸只由这五个基色派生）：
+#   地面 #0d1014（--wall）  文字 #eef1f4（--ink）  主题色 #c8f050（--acc）
+#   主题色加深 #86a136（同色相压暗一档）  主题色上的字 #0d1206（--accInk）
+# 蓝本只有一支主题色，第二档由主题色压暗 18% 得到，不引入第二支色相。
+ver=2
+name=看图台·依据版
+style=precision
+order=35
+face=Segoe UI
+# 字号只有两档：标准字（正文/控件/列表/页签/按钮/菜单/提示） / 标题字（板块、对话框、页面标题）
+font_std=12
+font_title=15
+
+# 几何：#band 50 / #rail 62 / #insp 342 / #dock 46 / #tabs 44 / 格子缝 3
+# 控件圆角：sortb·nav·dens 8 / fmt 9 / menu 12 / wb 7 / go 12 → 统一取 8 那一档
+g.radius=8
+g.field_h=32
+# 全软件统一控件高度（按钮 / 路径框 / 输入框 / 数值框）。不写就继承上面的 g.field_h。
+g.ctrl_h=32
+g.bar_h=50
+g.path_h=25
+g.path_h_loose=30
+g.tab_pad=4
+g.tab_gap=3
+g.check=18
+g.sb_w=6
+g.sb_min=24
+g.slider_track=3
+g.slider_thumb=5
+g.tree_row_h=26
+g.card_pad=3
+# 控件高：iin 32 / nav 34 / fmt 36 / wb 30 / go 48
+g.size_xs=30
+g.size_sm=34
+g.size_md=36
+g.size_lg=40
+g.size_xl=48
+# 图标：栏头 18 / 底坞 22 / 小标签 14
+g.icon_xs=14
+g.icon_sm=16
+g.icon_md=18
+g.icon_lg=22
+# 间距：格子缝 3 / 栏内衬 12~14 / 分区 18
+g.space_xs=4
+g.space_sm=8
+g.space_md=12
+g.space_lg=14
+g.space_xl=18
+g.space_xxl=24
+g.space_xxxl=32
+
+# 表面：这一版是平底 + 1px 结构线，没有玻璃浮片、没有内圈高光；
+# 只有弹出菜单有投影（CSS 0 24px 50px -22px #000），这里按保守值记一档。
+sf.opacity=0.0
+sf.blur_sigma=11.0
+sf.blur_radius=44.0
+sf.tint=0x000000
+sf.shadow_alpha=0.60
+sf.shadow_blur=26.0
+sf.shadow_dy=12.0
+sf.hi=0.0
+sf.stroke_w=1
+
+# 悬停/按下：CSS 里 hover 只把底抬到 #1c222a（约 10%），按下再深一点
+st.hover_mix=0.10
+st.press_mix=0.16
+
+# 功能语义色：取五色连线上的现成档，不再另起色相
+badge_ink=0xeef1f4
+
+# 五色基色（读取时只认这五行，其余槽位由 from_bases 派生）
+b.ground=0x0d1014
+b.ink=0xeef1f4
+b.accent=0xc8f050
+b.accent_deep=0x86a136
+b.inv=0x0d1206
+sf.bg=0
+sf.bg_angle=180
+sf.bg_from=0x000000
+sf.bg_to=0x000000
+sf.frame=1
+sf.edge=0x000000
+sf.blank=0x000000
+sf.blank_mode=0
+sf.hair=0x000000
+# 选中态那层底：1 = 主题色实底（保持现有观感）；0 = 不画，2 = 与栏同色。
+sf.sel_bg_mode=1

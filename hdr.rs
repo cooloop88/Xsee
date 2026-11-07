@@ -1,0 +1,413 @@
+//! Radiance HDR（.hdr / .pic）的抽样解码。
+//!
+//! 这类文件是环境贴图，缩略图和大图预览只需要"看出这是什么"，不需要原始分辨率：
+//! 解全图要展开一亿个像素成浮点（1.2 GB 内存、一秒多），而只解目标高度那几十上百条
+//! 扫描线，像素量只剩百分之一二，画质在缩略图这一档肉眼没有区别。
+//!
+//! 格式：文字头 + 空行 + 分辨率行 + 像素流。像素流有四种写法，这里都认：
+//! 新式 RLE（每行 4 字节头 2,2,hi,lo）、旧式 RLE（1,1,hi,lo）、平面 RGBE、以及
+//! 逐行压缩但头不规范的宽容写法。跳过的行也必须把 RLE 流走一遍才能找到下一行，
+//! 但只做字节跳读，不做像素转换。
+//!
+//! 整个文件一次读进内存再扫：RLE 跳读走的是字节而不是像素，30 MB 的文件要跨过
+//! 一亿多个 count 字节，逐字节 read 会让 0.1 秒的活变成 0.6 秒。
+
+use std::fs::File;
+use std::io::{BufReader, ErrorKind, Read};
+
+use crate::Rgba;
+
+/// 只读头拿原始尺寸，不解像素（也不读整文件）。
+pub fn size(path: &str) -> Option<(u32, u32)> {
+    let f = File::open(path).ok()?;
+    let mut r = BufReader::with_capacity(4096, f);
+    let head = read_header(&mut r)?;
+    Some((head.w, head.h))
+}
+
+/// 解码结果：目标尺寸的紧凑 RGBA（已经过色调映射）。
+pub fn decode(path: &str, bw: u32, bh: u32) -> Option<Rgba> {
+    let data = std::fs::read(path).ok()?;
+    let (head, mut p) = read_header_slice(&data)?;
+    let (tw, th) = crate::dec::fit(head.w, head.h, bw, bh);
+    let (tw, th) = (tw.max(1), th.max(1));
+    let (wu, hu) = (head.w as usize, head.h as usize);
+    let (tuw, tuh) = (tw as usize, th as usize);
+
+    // 每个目标行只解代表扫描线，按列分桶累加。
+    // 档高越大抽得越多：太阳那几十行必须至少被抓到一次，否则判不出
+    // 这是"带太阳的天空"，曝光会按普通场景给，天空整片白掉。
+    // 表里直接记目标行号，不能用源行号反算归属：档高只有一两行时，
+    // 代表行反算会落进相邻桶，被抢走的桶一个像素都没有，输出成整行 0。
+    let mut special = vec![-1i32; hu];
+    for ty in 0..tuh {
+        let y0 = ty * hu / tuh;
+        let y1 = ((ty + 1) * hu / tuh).max(y0 + 1).min(hu);
+        let band = y1 - y0;
+        let n = (band / 16).clamp(1, 8);
+        for j in 0..n {
+            let rep = (y0 + ((j * 2 + 1) * band) / (2 * n)).min(y1 - 1);
+            // 扫描线 k 对应源行 y：-Y 自上而下，+Y 自下而上。
+            let k = if head.flip_y { hu - 1 - rep } else { rep };
+            special[k] = ty as i32;
+        }
+    }
+
+    // RLE 流只能顺着走，先串行过一遍记下每条扫描线的起点，第二遍才能分线程解。
+    let mut starts = vec![usize::MAX; hu];
+    {
+        let mut row = vec![0u8; wu * 4];
+        for k in 0..hu {
+            starts[k] = p;
+            if read_scanline(&data, &mut p, wu, &mut row, false).is_none() {
+                break;
+            }
+        }
+    }
+    // 目标行 → 属于它的代表行。同一条目标行可能有多条代表行，必须落在同一个线程里。
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for k in 0..hu {
+        let ty = special[k];
+        if ty < 0 || starts[k] == usize::MAX {
+            continue;
+        }
+        let ty = ty as usize;
+        match groups.last_mut() {
+            Some(g) if g.0 == ty => g.1.push(k),
+            _ => groups.push((ty, vec![k])),
+        }
+    }
+    groups.sort_unstable_by_key(|g| g.0);
+    // 一条扫描线都没解出来：文件是坏的，交给上层当"解不开"，别给一张全黑。
+    if groups.is_empty() {
+        return None;
+    }
+
+    let mut acc = vec![0f32; tuw * tuh * 3];
+    let mut cnt = vec![0u32; tuw * tuh];
+    let mut samp: Vec<f32> = Vec::with_capacity(wu / 64 + 1);
+    // 十几万像素以下分线程的开销比算的还贵，格子里那种小图就一条线做完。
+    let total_px: usize = groups.iter().map(|g| g.1.len() * wu).sum();
+    let nthreads = if total_px >= 2_000_000 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(32)
+            .min(groups.len().max(1))
+    } else {
+        1
+    };
+
+    if nthreads <= 1 {
+        let mut row = vec![0u8; wu * 4];
+        for (ty, ks) in &groups {
+            for &k in ks {
+                add_row(
+                    &data, starts[k], wu, tuw, *ty, head.flip_x, head.exposure,
+                    &mut acc, &mut cnt, &mut row, &mut samp,
+                );
+            }
+        }
+    } else {
+        // 按目标行切块：各块写的 acc/cnt 行互不重叠，切片借出去就没有共享写。
+        let per = groups.len().div_ceil(nthreads).max(1);
+        let mut acc_rest: &mut [f32] = &mut acc[..];
+        let mut cnt_rest: &mut [u32] = &mut cnt[..];
+        let mut cur = 0usize;
+        let mut parts = Vec::new();
+        for ch in groups.chunks(per) {
+            let lo = ch[0].0;
+            let hi = ch[ch.len() - 1].0;
+            let (_, r) = acc_rest.split_at_mut((lo - cur) * tuw * 3);
+            let (ap, r2) = r.split_at_mut((hi - lo + 1) * tuw * 3);
+            acc_rest = r2;
+            let (_, c) = cnt_rest.split_at_mut((lo - cur) * tuw);
+            let (cp, c2) = c.split_at_mut((hi - lo + 1) * tuw);
+            cnt_rest = c2;
+            parts.push((lo, ap, cp, ch));
+            cur = hi + 1;
+        }
+        let local: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let data: &[u8] = &data;
+            let starts: &[usize] = &starts;
+            let hs: Vec<_> = parts
+                .into_iter()
+                .map(|(lo, ap, cp, ch)| {
+                    s.spawn(move || {
+                        let mut row = vec![0u8; wu * 4];
+                        let mut sp: Vec<f32> = Vec::with_capacity(wu / 64 + 1);
+                        for &(ty, ref ks) in ch {
+                            for &k in ks {
+                                add_row(
+                                    data, starts[k], wu, tuw, ty - lo, head.flip_x,
+                                    head.exposure, ap, cp, &mut row, &mut sp,
+                                );
+                            }
+                        }
+                        sp
+                    })
+                })
+                .collect();
+            hs.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for mut v in local {
+            samp.append(&mut v);
+        }
+    }
+    for i in 0..acc.len() {
+        let c = cnt[i / 3].max(1) as f32;
+        acc[i] /= c;
+    }
+    samp.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    let p50 = samp
+        .get(samp.len() / 2)
+        .or(samp.last())
+        .copied()
+        .unwrap_or(f32::INFINITY);
+    let guide = crate::job::ToneGuide {
+        p50,
+        over1: if samp.is_empty() {
+            0.0
+        } else {
+            samp.iter().filter(|&&v| v > 1.0).count() as f32 / samp.len() as f32
+        },
+    };
+    let px = crate::job::tone_map(&acc, tuw * tuh, false, Some(guide));
+    Some(Rgba { w: tw, h: th, px })
+}
+
+/// 把一条扫描线解进第 ty 个目标行：整行按列分桶累加，顺带收曝光统计样本。
+#[allow(clippy::too_many_arguments)]
+fn add_row(
+    data: &[u8],
+    start: usize,
+    wu: usize,
+    tuw: usize,
+    ty: usize,
+    flip_x: bool,
+    exposure: f32,
+    acc: &mut [f32],
+    cnt: &mut [u32],
+    row: &mut [u8],
+    samp: &mut Vec<f32>,
+) {
+    let mut q = start;
+    let got = read_scanline(data, &mut q, wu, row, true);
+    if !matches!(got, Some(true)) {
+        return;
+    }
+    let base = ty * tuw;
+    for i in 0..wu {
+        let x = if flip_x { wu - 1 - i } else { i };
+        let tx = (x * tuw / wu).min(tuw - 1);
+        let o = i * 4;
+        let (cr, cg, cb) = rgbe(&row[o..o + 4]);
+        let d = (base + tx) * 3;
+        let (vr, vg, vb) = (cr * exposure, cg * exposure, cb * exposure);
+        acc[d] += vr;
+        acc[d + 1] += vg;
+        acc[d + 2] += vb;
+        cnt[base + tx] += 1;
+        let l = 0.2126 * vr + 0.7152 * vg + 0.0722 * vb;
+        if i & 63 == 0 {
+            samp.push(l.max(0.0));
+        }
+    }
+}
+
+struct Head {
+    w: u32,
+    h: u32,
+    flip_y: bool,
+    flip_x: bool,
+    exposure: f32,
+}
+
+fn read_line(r: &mut impl Read) -> Option<String> {
+    let mut v = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                if v.len() > 4096 {
+                    return None;
+                }
+                v.push(b[0]);
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if v.is_empty() && b[0] != b'\n' {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&v).trim_end_matches('\r').to_string())
+}
+
+fn read_header(r: &mut impl Read) -> Option<Head> {
+    let first = read_line(r)?;
+    if !(first.starts_with("#?RADIANCE") || first.starts_with("#?RGBE")) {
+        return None;
+    }
+    let mut exposure = 1.0f32;
+    loop {
+        let line = read_line(r)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("EXPOSURE=") {
+            // 多个 EXPOSURE 行按格式说明相乘。
+            let x: f32 = v.trim().parse().ok()?;
+            if x.is_finite() && x > 0.0 {
+                exposure *= x;
+            }
+        }
+    }
+    let res = read_line(r)?;
+    parse_res(&res, exposure)
+}
+
+fn read_line_slice(data: &[u8], p: &mut usize) -> Option<String> {
+    let start = *p;
+    let mut i = start;
+    while i < data.len() && data[i] != b'\n' {
+        i += 1;
+        if i - start > 4096 {
+            return None;
+        }
+    }
+    if i >= data.len() {
+        return None;
+    }
+    *p = i + 1;
+    Some(String::from_utf8_lossy(&data[start..i]).trim_end_matches('\r').to_string())
+}
+
+fn read_header_slice(data: &[u8]) -> Option<(Head, usize)> {
+    let mut p = 0usize;
+    let first = read_line_slice(data, &mut p)?;
+    if !(first.starts_with("#?RADIANCE") || first.starts_with("#?RGBE")) {
+        return None;
+    }
+    let mut exposure = 1.0f32;
+    loop {
+        let line = read_line_slice(data, &mut p)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some(v) = line.strip_prefix("EXPOSURE=") {
+            let x: f32 = v.trim().parse().ok()?;
+            if x.is_finite() && x > 0.0 {
+                exposure *= x;
+            }
+        }
+    }
+    let res = read_line_slice(data, &mut p)?;
+    Some((parse_res(&res, exposure)?, p))
+}
+
+fn parse_res(res: &str, exposure: f32) -> Option<Head> {
+    let mut parts = res.split_whitespace();
+    let a = parts.next()?;
+    let av: u32 = parts.next()?.parse().ok()?;
+    let b = parts.next()?;
+    let bv: u32 = parts.next()?.parse().ok()?;
+    // 标准写法是 "-Y h +X w"：-Y 自上而下、+X 自左向右。
+    let (w, h, flip_y, flip_x) = match (a.get(0..2)?, b.get(0..2)?) {
+        ("-Y", "+X") => (bv, av, false, false),
+        ("-Y", "-X") => (bv, av, false, true),
+        ("+Y", "+X") => (bv, av, true, false),
+        ("+Y", "-X") => (bv, av, true, true),
+        ("+X", "-Y") => (av, bv, false, false),
+        ("+X", "+Y") => (av, bv, true, false),
+        ("-X", "-Y") => (av, bv, false, true),
+        ("-X", "+Y") => (av, bv, true, true),
+        _ => return None,
+    };
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(Head {
+        w,
+        h,
+        flip_y,
+        flip_x,
+        exposure,
+    })
+}
+
+/// 读一条扫描线。want=false 时只把 RLE 流走一遍、不写像素（跳过不用的行）。
+/// 返回 true 表示这一行的像素被解出来了。
+fn read_scanline(
+    data: &[u8],
+    p: &mut usize,
+    w: usize,
+    row: &mut [u8],
+    want: bool,
+) -> Option<bool> {
+    let head = data.get(*p..*p + 4)?;
+    *p += 4;
+    let new_rle =
+        head[0] == 2 && head[1] == 2 && (((head[2] as usize) << 8) | head[3] as usize) == w;
+    if new_rle || (head[0] == 1 && head[1] == 1) {
+        for c in 0..4 {
+            let mut x = 0usize;
+            while x < w {
+                let count = *data.get(*p)? as usize;
+                *p += 1;
+                if count == 0 {
+                    return None;
+                }
+                if count > 128 {
+                    let n = (count - 128).min(w - x);
+                    let v = *data.get(*p)?;
+                    *p += 1;
+                    if want {
+                        for _ in 0..n {
+                            row[x * 4 + c] = v;
+                            x += 1;
+                        }
+                    } else {
+                        x += n;
+                    }
+                } else {
+                    let n = count.min(w - x);
+                    if want {
+                        let s = data.get(*p..*p + n)?;
+                        for j in 0..n {
+                            row[(x + j) * 4 + c] = s[j];
+                        }
+                    }
+                    *p += n;
+                    x += n;
+                }
+            }
+        }
+        return Some(want);
+    }
+    // 平面 RGBE：头 4 字节其实就是第一个像素。
+    let rest = w * 4 - 4;
+    if *p + rest > data.len() {
+        return None;
+    }
+    if want {
+        row[0..4].copy_from_slice(head);
+        row[4..4 + rest].copy_from_slice(&data[*p..*p + rest]);
+    }
+    *p += rest;
+    Some(want)
+}
+
+/// RGBE → 线性 RGB。指数 0 表示黑色。
+fn rgbe(p: &[u8]) -> (f32, f32, f32) {
+    let e = p[3] as i32;
+    if e == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let f = (2.0f32).powi(e - 136);
+    (p[0] as f32 * f, p[1] as f32 * f, p[2] as f32 * f)
+}

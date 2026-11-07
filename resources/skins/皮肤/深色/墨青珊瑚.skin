@@ -1,0 +1,36 @@
+# 皮肤设置窗写出：24 个槽位全写死，读回来就是当时看到的那张脸。
+name=墨青珊瑚
+style=precision
+order=12
+default=0
+base=0x23272c
+chrome=0x2b3036
+chrome_hi=0x343a41
+menu=0x3a4149
+popup=0x292e34
+canvas=0x1a1d21
+pane=0x1f2327
+pane_head=0x2f353c
+grid=0x2a2f35
+line=0x454c55
+line_soft=0x3a4048
+ink=0xdfe4ea
+dim=0x98a2ad
+inv=0x12151a
+hov=0x39414a
+prs=0x48525d
+sel=0x3d6a86
+accent=0x5fa8cf
+acc_soft=0x2c4453
+mark=0xd4635a
+flash=0x2c4453
+focus=0x69aed3
+surface=0x2b3036
+border=0x454c55
+# 几何：全软件统一控件高度（按钮 / 路径框 / 输入框 / 数值框）。默认 28，与旧观感一致。
+g.ctrl_h=28
+# 字体与字号（只有两档：标准字 / 标题字）
+face=微软雅黑 Light
+font_std=12
+font_title=15
+

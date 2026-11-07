@@ -1,0 +1,171 @@
+[package]
+# 悬浮玻璃那一套版式的分叉。库名沿用 xsee_host：三个入口的 use 一行不用改。
+# 产物一律带 _glass 后缀，和 src/ 编出来的那几个 exe 不同名，两版可以并排放着比。
+name = "xsee_glass"
+version = "0.1.0"
+edition = "2024"
+
+# 发布版体积优先：strip 去符号，LTO + 单 codegen unit 合并代码段（全量重编约 3 分半）。
+# 不用 panic="abort"：线程 panic 时让它死线程不杀进程，别的线程还能收尾。
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+# 增量编译：改一个模块后重建（lib + 1 个 bin）实测 75s → 10s，cgu=1 时几乎不损优化质量。
+# 代价是 target/release/incremental 多占几百 MB，首次冷编略慢。
+incremental = true
+
+# 以前还有一个 [profile.fast]（opt-level 1、无 LTO、16 个 cgu）用来快速看界面，
+# 产物落在 target/fast，和 release 完全隔离。问题是两份 exe 各自更新，
+# 改完一看没反应、其实是开错了那份 —— 已经删掉，日常就用 `--release`。
+
+[lib]
+name = "xsee_host"
+path = "lib.rs"
+
+[[bin]]
+name = "probe"
+path = "main.rs"
+
+[[bin]]
+name = "tokens_probe"
+path = "bin/tokens_probe.rs"
+
+[[bin]]
+name = "wic"
+path = "wic.rs"
+
+[[bin]]
+name = "bench"
+path = "bin/bench.rs"
+
+[[bin]]
+name = "fmt"
+path = "bin/fmt.rs"
+
+[[bin]]
+name = "mkicons"
+path = "bin/mkicons.rs"
+
+[[bin]]
+name = "view_glass"
+path = "bin/view.rs"
+
+[[bin]]
+name = "line_probe"
+path = "bin/line_probe.rs"
+
+[dependencies]
+# 认的格式是这七种起步，avif/exr/tga 等默认格式段也要保留（用户点名要支持）——
+# 不关 default，多链的解码器是格式支持不是肥肉。其余格式（heic/psd/raw）走 WIC/自写解码。
+image = { version = "0.25.10", features = ["png", "jpeg", "bmp", "gif", "tiff", "ico", "webp"] }
+jpeg-decoder = "0.3.2"
+crossbeam-channel = "0.5.17"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Imaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Memory",
+    "Win32_System_DataExchange",
+    "Win32_System_SystemServices",
+    "Win32_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Time",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+] }
+jpeg-encoder = "0.7.0"
+
+[[bin]]
+name = "sc"
+path = "bin/sc.rs"
+
+[[bin]]
+name = "xsee_glass"
+path = "bin/browse.rs"
+
+[[bin]]
+name = "tm"
+path = "bin/tm.rs"
+
+[[bin]]
+name = "hdrshot"
+path = "bin/hdrshot.rs"
+
+[[bin]]
+name = "reg"
+path = "bin/reg.rs"
+
+[[bin]]
+name = "cprobe"
+path = "bin/cprobe.rs"
+
+[[bin]]
+name = "verify"
+path = "bin/verify.rs"
+
+[[bin]]
+name = "exsort"
+path = "bin/exsort.rs"
+
+[[bin]]
+name = "dur"
+path = "bin/dur.rs"
+
+[[bin]]
+name = "cav"
+path = "bin/cav.rs"
+
+[[bin]]
+name = "lookprobe"
+path = "bin/lookprobe.rs"
+
+# 边框 C / D 单独烘成透明底 PNG，和浏览器真值逐像素对拍
+[[bin]]
+name = "frame_probe"
+path = "bin/frame_probe.rs"
+
+# 把正在跑的窗口从屏幕上抄成 PNG（GDI 画的界面没法用无头浏览器截）
+[[bin]]
+name = "winshot"
+path = "bin/winshot.rs"
+
+# 把全部图标摊成一张 PNG（菜单那一套 + 47 套版式），逐枚看图形对不对
+[[bin]]
+name = "glyphgrid"
+path = "bin/glyphgrid.rs"
+
+# 三套新版面皮肤：主窗 / 转换窗 / 关键区 4×，和默认皮肤同图对照（离屏合成，不是窗口截图）
+[[bin]]
+name = "skin_probe"
+path = "bin/skin_probe.rs"
+
+# 阶段 1：默认 layout 与老式子逐像素比对，并画出「浮起 / 相接」两组参数
+[[bin]]
+name = "layout_probe"
+path = "bin/layout_probe.rs"
+
+# 把 glyphs::all() 重新写成 skins\图标\*.icons（改了内置那套或加了新槽时用）
+[[bin]]
+name = "mkglyphs"
+path = "bin/mkglyphs.rs"
+

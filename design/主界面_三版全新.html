@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Xsee 主界面 · 三版全新设计（推翻重来）</title>
+<style>
+/* 三版互不共用布局：每版一个完整的 .win，DOM 结构各自独立。
+   落地代价标在每版标题下：全部只靠「改颜色 + 改坐标 + 逐像素 alpha」，不引运行时、不破单文件。 */
+:root{
+  --ui:"Segoe UI","Microsoft YaHei UI",sans-serif;
+  --disp:"Bahnschrift","Segoe UI Semibold",sans-serif;
+  --mono:"Consolas","Cascadia Mono",monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:#04060a;font-family:var(--ui)}
+body{padding:26px 30px 90px;color:#c7cfd8}
+h1{font-family:var(--disp);font-size:24px;color:#fff;letter-spacing:.3px}
+.lead{font-size:12.5px;line-height:1.85;color:#7f8b98;max-width:1240px;margin:8px 0 26px}
+.lead b{color:#c7cfd8}
+.vh{display:flex;align-items:baseline;gap:12px;margin:34px 0 6px;padding-top:26px;border-top:1px solid #161b22}
+.vh .no{font-family:var(--disp);font-size:13px;font-weight:700;letter-spacing:1.4px;padding:4px 11px;border-radius:7px}
+.vh h2{font-family:var(--disp);font-size:19px;color:#fff;letter-spacing:.3px}
+.vh .tag{font-size:11.5px;color:#6d7986;font-family:var(--mono)}
+.why{font-size:12.5px;line-height:1.85;color:#8592a0;max-width:1240px;margin:0 0 14px}
+.why b{color:#dbe3ea}.why code{font-family:var(--mono);font-size:11px;color:#c8f050}
+.cost{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}
+.cost span{font-size:11px;font-family:var(--mono);padding:4px 10px;border-radius:999px;background:#10161d;border:1px solid #1d2630;color:#7f8b98}
+.cost span.ok{border-color:#26402f;color:#8fdca8}
+.stage{border:1px solid #161b22;border-radius:16px;padding:14px;overflow:auto;background:#02040700}
+.win{position:relative;width:1500px;height:846px;overflow:hidden;transform-origin:0 0;transform:scale(var(--z,.82));font-size:12px}
+
+/* ================= 版 1 · VIVID RAIL 彩轨 ================= */
+body .w1{--bg:#080a0f;--glass:#0e1219;--line:#1c232d;--t1:#eaf0f6;--t2:#a6b2bf;--t3:#66727f;
+  --amber:#f0a742;--cyan:#4ad6e0;--violet:#a78bfa;--pink:#f472a6;--mint:#6ee7a8;--lime:#c8f050}
+.w1{background:var(--bg);color:var(--t2)}
+.w1 .top{position:absolute;left:0;right:0;top:0;height:62px;display:flex;align-items:center;gap:14px;padding:0 18px 0 108px;
+  background:linear-gradient(180deg,#0e1219f2,#0e1219b8);border-bottom:1px solid var(--line);backdrop-filter:blur(20px)}
+.w1 .brand{font-family:var(--disp);font-size:13px;font-weight:700;letter-spacing:1.6px;color:var(--lime)}
+.w1 .crumb{display:flex;align-items:center;gap:9px;font-size:15px;color:var(--t2);font-family:var(--disp);letter-spacing:.2px}
+.w1 .crumb b{color:var(--t1);font-weight:700;font-size:17px}
+.w1 .crumb i{color:#39424d;font-style:normal;font-size:13px}
+.w1 .cnt{font-family:var(--mono);font-size:11px;color:var(--t3);padding:3px 8px;border-radius:6px;background:#141a22}
+.w1 .search{margin-left:auto;display:flex;align-items:center;gap:9px;width:300px;height:32px;padding:0 12px;border-radius:9px;
+  background:#121821;border:1px solid var(--line);color:var(--t3);font-size:12px;transition:border-color .16s,box-shadow .16s}
+.w1 .search:focus-within{border-color:var(--cyan);box-shadow:0 0 0 3px #4ad6e01f}
+.w1 .search input{flex:1;min-width:0;background:none;border:0;outline:0;color:var(--t1);font-family:var(--mono);font-size:12px}
+.w1 .seg{display:flex;gap:3px;padding:3px;border-radius:10px;background:#121821;border:1px solid var(--line)}
+.w1 .seg b{width:30px;height:24px;border-radius:7px;display:flex;align-items:center;justify-content:center;color:var(--t3);font-weight:400;transition:background .14s,color .14s}
+.w1 .seg b:hover{color:var(--t1)}
+.w1 .seg b.on{background:#1b2530;color:var(--t1)}
+.w1 .wb{display:flex;gap:2px;margin-left:6px}
+.w1 .wb u{width:30px;height:30px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--t3);text-decoration:none;transition:background .14s,color .14s}
+.w1 .wb u:hover{background:#1b2530;color:var(--t1)}
+.w1 .wb u.x:hover{background:#f472a633;color:#f472a6}
+/* 彩轨 */
+.w1 .rail{position:absolute;left:14px;top:78px;bottom:14px;width:80px;border-radius:22px;padding:14px 0;display:flex;flex-direction:column;
+  align-items:center;gap:8px;background:var(--glass);border:1px solid var(--line);box-shadow:0 24px 60px -24px #000}
+.w1 .ri{width:56px;height:56px;border-radius:16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;cursor:pointer;
+  color:var(--c);background:color-mix(in srgb,var(--c) 12%,transparent);border:1px solid color-mix(in srgb,var(--c) 22%,transparent);
+  transition:transform .18s cubic-bezier(.16,1,.3,1),background .18s,box-shadow .18s}
+.w1 .ri svg{width:22px;height:22px}
+.w1 .ri s{text-decoration:none;font-size:9px;letter-spacing:.4px;color:color-mix(in srgb,var(--c) 78%,white)}
+.w1 .ri:hover{transform:translateY(-2px);background:color-mix(in srgb,var(--c) 20%,transparent);box-shadow:0 8px 22px -8px var(--c)}
+.w1 .ri.on{background:var(--c);color:#0a0d12;box-shadow:0 10px 28px -8px var(--c)}
+.w1 .ri.on s{color:#0a0d12;font-weight:700}
+.w1 .rgrow{margin-top:auto}
+/* 网格 */
+.w1 .wall{position:absolute;left:108px;right:14px;top:78px;bottom:14px;overflow:hidden;
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:16px;align-content:start}
+.w1 .ti{position:relative;height:170px;border-radius:16px;overflow:hidden;background:#0d1118;border:1px solid var(--line);
+  transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s,border-color .2s}
+.w1 .ti .im{height:126px;width:100%;display:block}
+.w1 .ti .nm{position:absolute;left:0;right:0;bottom:0;height:44px;display:flex;align-items:center;gap:8px;padding:0 12px}
+.w1 .ti .nm b{font-size:12px;font-weight:600;color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w1 .ti .nm s{margin-left:auto;text-decoration:none;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w1 .fm{font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.6px;padding:2px 6px;border-radius:5px;color:#0a0d12}
+.w1 .ti:hover{transform:translateY(-4px);border-color:color-mix(in srgb,var(--lime) 45%,transparent);
+  box-shadow:0 0 0 1px color-mix(in srgb,var(--lime) 30%,transparent),0 26px 46px -18px #000,0 0 34px -14px var(--lime)}
+/* 卡内浮出的动作（取代底坞） */
+.w1 .acts{position:absolute;left:8px;right:8px;top:8px;display:flex;gap:6px;opacity:0;transform:translateY(-6px);
+  transition:opacity .16s ease,transform .2s cubic-bezier(.16,1,.3,1)}
+.w1 .ti:hover .acts{opacity:1;transform:none}
+.w1 .acts b{width:28px;height:28px;border-radius:9px;display:flex;align-items:center;justify-content:center;color:#eaf0f6;
+  background:#0a0d12b8;border:1px solid #ffffff1f;backdrop-filter:blur(10px);font-weight:400;cursor:pointer;transition:background .14s,color .14s}
+.w1 .acts b:hover{background:var(--lime);color:#0a0d12}
+.w1 .acts b.d:hover{background:#f472a6;color:#0a0d12}
+.w1 .acts .sp{margin-left:auto}
+.w1 .ti.sel{border-color:var(--lime);box-shadow:0 0 0 2px var(--lime),0 26px 46px -18px #000}
+.w1 .ti.sel::after{content:'';position:absolute;right:10px;bottom:52px;width:20px;height:20px;border-radius:7px;background:var(--lime);color:#0a0d12}
+/* 右栏：批量转换 */
+.w1 .insp{position:absolute;right:14px;top:78px;bottom:14px;width:330px;border-radius:22px;padding:16px;display:flex;flex-direction:column;
+  background:var(--glass);border:1px solid var(--line);box-shadow:0 30px 70px -30px #000}
+.w1 .hd{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+.w1 .hd .ic{width:30px;height:30px;border-radius:10px;background:var(--amber);color:#0a0d12;display:flex;align-items:center;justify-content:center}
+.w1 .hd b{font-family:var(--disp);font-size:15px;color:var(--t1);letter-spacing:.3px}
+.w1 .hd s{margin-left:auto;text-decoration:none;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w1 .tabs{display:flex;gap:4px;margin:12px 0 14px;padding:4px;border-radius:11px;background:#121821;border:1px solid var(--line)}
+.w1 .tabs u{flex:1;text-align:center;padding:6px 0;border-radius:8px;font-size:11px;color:var(--t3);text-decoration:none;transition:background .14s,color .14s}
+.w1 .tabs u.on{background:#1b2530;color:var(--t1)}
+.w1 .lb{font-family:var(--disp);font-size:10px;letter-spacing:1.3px;color:var(--t3);margin:14px 0 7px;font-weight:600}
+.w1 .fmt{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+.w1 .fmt b{height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;gap:6px;font-family:var(--mono);
+  font-size:11px;font-weight:700;letter-spacing:.4px;color:var(--t3);background:#121821;border:1px solid var(--line);cursor:pointer;
+  transition:transform .16s cubic-bezier(.34,1.56,.64,1),border-color .16s,color .16s,background .16s}
+.w1 .fmt b:hover{color:var(--t1);border-color:#2b3644}
+.w1 .fmt b.on{color:#0a0d12;background:var(--c);border-color:var(--c);transform:translateY(-2px);box-shadow:0 8px 18px -8px var(--c)}
+.w1 .row{display:flex;align-items:center;gap:10px;margin-bottom:11px;font-size:11px;color:var(--t3)}
+.w1 .row>span:first-child{width:46px;flex:none}
+.w1 .sl{flex:1;height:4px;border-radius:3px;background:#1b2530;position:relative}
+.w1 .sl u{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:linear-gradient(90deg,var(--cyan),var(--lime))}
+.w1 .sl b{position:absolute;top:-5px;width:14px;height:14px;margin-left:-7px;border-radius:50%;background:#fff;box-shadow:0 2px 8px #000c;
+  transition:transform .14s cubic-bezier(.34,1.56,.64,1)}
+.w1 .sl:hover b{transform:scale(1.2)}
+.w1 .vv{width:38px;text-align:right;font-family:var(--mono);font-size:11px;color:var(--t1)}
+.w1 .in{flex:1;min-width:0;height:30px;border-radius:9px;border:1px solid var(--line);background:#121821;color:var(--t1);
+  font-family:var(--mono);font-size:11px;padding:0 10px;outline:0;transition:border-color .16s,box-shadow .16s}
+.w1 .in:focus{border-color:var(--cyan);box-shadow:0 0 0 3px #4ad6e01f}
+.w1 .q{display:flex;flex-direction:column;gap:6px;margin-top:2px}
+.w1 .qi{display:flex;align-items:center;gap:9px;font-size:11px;color:var(--t2)}
+.w1 .qi .bx{width:15px;height:15px;border-radius:5px;border:1px solid #3a4553;flex:none;display:flex;align-items:center;justify-content:center;font-size:9px;color:#0a0d12}
+.w1 .qi .bx.on{background:var(--lime);border-color:var(--lime)}
+.w1 .go{margin-top:auto;height:44px;border:0;border-radius:14px;cursor:pointer;color:#0a0d12;font-family:var(--disp);font-size:14px;font-weight:700;
+  letter-spacing:.6px;background:linear-gradient(100deg,var(--lime),var(--mint));
+  box-shadow:0 14px 34px -12px var(--lime);transition:transform .16s cubic-bezier(.16,1,.3,1),box-shadow .16s}
+.w1 .go:hover{transform:translateY(-2px);box-shadow:0 20px 40px -12px var(--lime)}
+.w1 .go:active{transform:translateY(0) scale(.99)}
+.w1 .bar{display:flex;align-items:center;gap:10px;margin-top:11px;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w1 .prog{flex:1;height:5px;border-radius:3px;background:#1b2530;overflow:hidden}
+.w1 .prog i{display:block;height:100%;width:62%;border-radius:3px;background:linear-gradient(90deg,var(--cyan),var(--lime))}
+
+/* ================= 版 2 · CANVAS 画布 ================= */
+.w2{--bg:#06080b;--t1:#f2f5f8;--t2:#9aa7b4;--t3:#5b6672;--lime:#c8f050;--line:#ffffff12}
+.w2{background:var(--bg);color:var(--t2)}
+.w2 .canvas{position:absolute;inset:0;padding:52px 20px 300px 20px;overflow:hidden;
+  background:radial-gradient(1100px 620px at 78% -6%,#111a24,transparent 68%),radial-gradient(700px 420px at 8% 100%,#131018,transparent 70%),var(--bg)}
+.w2 .canvas::after{content:'';position:absolute;inset:0;pointer-events:none;opacity:.035;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/></filter><rect width='140' height='140' filter='url(%23n)'/></svg>")}
+.w2 .strip{position:absolute;left:0;right:0;top:0;height:44px;display:flex;align-items:center;gap:12px;padding:0 18px;z-index:20;
+  background:linear-gradient(180deg,#06080bf0,#06080b00)}
+.w2 .strip .k{font-family:var(--disp);font-size:11px;letter-spacing:1.4px;color:var(--lime);font-weight:700}
+.w2 .strip .p{font-size:12px;color:var(--t3)}
+.w2 .strip .p b{color:var(--t1);font-weight:600;font-size:13px}
+.w2 .strip .r{margin-left:auto;display:flex;align-items:center;gap:10px}
+.w2 .ib{width:28px;height:28px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--t3);cursor:pointer;
+  transition:background .14s,color .14s,transform .14s cubic-bezier(.16,1,.3,1)}
+.w2 .ib:hover{background:#ffffff14;color:var(--t1)}
+.w2 .ib.on{color:var(--lime);background:#c8f05017}
+.w2 .sheet{position:absolute;left:20px;right:20px;bottom:0;height:274px;border-radius:26px 26px 0 0;z-index:22;display:flex;
+  background:#0c1016e6;border:1px solid var(--line);border-bottom:0;box-shadow:0 -30px 70px -30px #000;backdrop-filter:blur(34px) saturate(170%);
+  transform:translateY(var(--sy,0));transition:transform .28s cubic-bezier(.16,1,.3,1)}
+.w2 .sheet.min{--sy:238px}
+.w2 .grip{position:absolute;left:50%;top:9px;transform:translateX(-50%);width:44px;height:4px;border-radius:3px;background:#ffffff2b}
+.w2 .col{padding:24px 20px 18px;display:flex;flex-direction:column;min-width:0}
+.w2 .col+.col{border-left:1px solid var(--line)}
+.w2 .c1{width:330px}.w2 .c2{flex:1}.w2 .c3{width:300px}
+.w2 .ct{display:flex;align-items:center;gap:9px;margin-bottom:14px}
+.w2 .ct b{font-family:var(--disp);font-size:13px;letter-spacing:.5px;color:var(--t1);font-weight:700}
+.w2 .ct s{margin-left:auto;text-decoration:none;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w2 .queue{display:flex;gap:10px;overflow:auto;flex:1;align-items:flex-start;padding-bottom:6px}
+.w2 .qi{flex:none;width:132px;border-radius:14px;overflow:hidden;background:#11161d;border:1px solid var(--line);
+  transition:transform .18s cubic-bezier(.16,1,.3,1),border-color .18s}
+.w2 .qi:hover{transform:translateY(-3px);border-color:#ffffff2e}
+.w2 .qi .im{height:74px;width:100%;display:block}
+.w2 .qi .tx{padding:8px 10px}
+.w2 .qi .tx b{display:block;font-size:11px;font-weight:600;color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w2 .qi .pb{height:3px;border-radius:2px;background:#ffffff1a;margin-top:7px;overflow:hidden}
+.w2 .qi .pb i{display:block;height:100%;background:var(--lime)}
+.w2 .qi.done .pb i{background:#6ee7a8}
+.w2 .qi.wait{opacity:.5}
+.w2 .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:9px 14px}
+.w2 .fld{display:flex;align-items:center;gap:9px;font-size:11px;color:var(--t3)}
+.w2 .fld>span:first-child{width:44px;flex:none}
+.w2 .sg{display:flex;gap:2px;padding:2px;border-radius:9px;background:#ffffff0f;flex:1}
+.w2 .sg u{flex:1;text-align:center;padding:5px 0;border-radius:7px;font-size:11px;color:var(--t2);text-decoration:none;cursor:pointer;
+  transition:background .14s,color .14s}
+.w2 .sg u.on{background:#ffffff24;color:#fff}
+.w2 .sl{flex:1;height:3px;border-radius:2px;background:#ffffff24;position:relative}
+.w2 .sl u{position:absolute;inset:0 auto 0 0;background:var(--lime);border-radius:2px}
+.w2 .sl b{position:absolute;top:-4px;width:11px;height:11px;margin-left:-5px;border-radius:50%;background:#fff;box-shadow:0 2px 6px #000}
+.w2 .vv{width:34px;text-align:right;font-family:var(--mono);font-size:10px;color:var(--t1)}
+.w2 .big{margin-top:auto;height:52px;border:0;border-radius:16px;cursor:pointer;color:#0a0d12;font-family:var(--disp);font-size:15px;font-weight:700;
+  letter-spacing:.8px;background:var(--lime);box-shadow:0 16px 40px -14px #c8f05099;transition:transform .16s cubic-bezier(.16,1,.3,1)}
+.w2 .big:hover{transform:translateY(-2px)}
+.w2 .pv{flex:1;border-radius:14px;overflow:hidden;background:#11161d;border:1px solid var(--line);position:relative;min-height:0}
+.w2 .pv .im{width:100%;height:100%;display:block;object-fit:cover}
+.w2 .pv .ov{position:absolute;left:0;right:0;bottom:0;padding:10px 12px;display:flex;gap:10px;align-items:baseline;
+  background:linear-gradient(transparent,#05070ae6);font-family:var(--mono);font-size:10px;color:var(--t2)}
+.w2 .pv .ov b{color:#fff;font-size:12px;font-family:var(--ui);font-weight:600}
+/* 瀑布流 + 首图超大 */
+.w2 .masonry{position:relative;display:grid;grid-template-columns:repeat(6,1fr);grid-auto-rows:118px;gap:14px}
+.w2 .cd{position:relative;border-radius:14px;overflow:hidden;background:#0f141b;border:1px solid var(--line);
+  transition:transform .2s cubic-bezier(.16,1,.3,1),box-shadow .2s,border-color .2s}
+.w2 .cd .im{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.w2 .cd .cap{position:absolute;left:0;right:0;bottom:0;padding:26px 11px 9px;font-size:11px;color:#e8eef4;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;background:linear-gradient(transparent,#05070ae0)}
+.w2 .cd .cap s{float:right;text-decoration:none;font-family:var(--mono);font-size:10px;color:#aeb9c4}
+.w2 .cd:hover{transform:translateY(-4px) scale(1.012);border-color:#ffffff33;box-shadow:0 30px 54px -20px #000}
+.w2 .cd.hero{grid-column:span 3;grid-row:span 2;border-radius:20px}
+.w2 .cd.tall{grid-row:span 2}
+.w2 .cd.wide{grid-column:span 2}
+.w2 .cd.sel{border-color:var(--lime);box-shadow:0 0 0 2px var(--lime),0 30px 54px -20px #000}
+.w2 .cd .star{position:absolute;left:10px;top:10px;width:22px;height:22px;border-radius:8px;background:#05070ab0;border:1px solid #ffffff26;
+  display:flex;align-items:center;justify-content:center;color:#fff;opacity:0;transition:opacity .16s}
+.w2 .cd:hover .star{opacity:1}
+
+/* ================= 版 3 · CONSOLE 仪表盘 ================= */
+.w3{--bg:#0a0c0e;--row:#0e1114;--line:#171b1f;--t1:#e6ebf0;--t2:#8b96a1;--t3:#55606a;
+  --jpg:#f0a742;--png:#5aa9ff;--webp:#4ad6a0;--avif:#a78bfa;--gif:#f472a6;--lime:#c8f050}
+.w3{background:var(--bg);color:var(--t2);font-size:12px}
+.w3 .head{position:absolute;left:0;right:0;top:0;height:88px;padding:14px 20px 0;display:flex;flex-direction:column;gap:10px;
+  background:linear-gradient(180deg,#0e1114,#0a0c0e);border-bottom:1px solid var(--line)}
+.w3 .l1{display:flex;align-items:center;gap:14px}
+.w3 .ttl{font-family:var(--disp);font-size:22px;font-weight:700;letter-spacing:.3px;color:var(--t1)}
+.w3 .ttl em{font-style:normal;color:var(--lime)}
+.w3 .meta{display:flex;gap:16px;font-family:var(--mono);font-size:11px;color:var(--t3)}
+.w3 .meta b{color:var(--t1);font-weight:400}
+.w3 .l1 .r{margin-left:auto;display:flex;gap:6px;align-items:center}
+.w3 .btn{height:28px;padding:0 12px;border-radius:8px;display:flex;align-items:center;gap:7px;font-size:11px;color:var(--t2);
+  background:#12161a;border:1px solid var(--line);cursor:pointer;transition:border-color .14s,color .14s,transform .14s cubic-bezier(.34,1.56,.64,1)}
+.w3 .btn:hover{color:var(--t1);border-color:#2a3239}
+.w3 .btn:active{transform:scale(.97)}
+.w3 .btn.pri{background:var(--lime);border-color:var(--lime);color:#0a0c0e;font-weight:700}
+.w3 .l2{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t3);font-family:var(--mono)}
+.w3 .l2 b{color:var(--t2);font-weight:400}
+.w3 .body{position:absolute;left:0;right:0;top:88px;bottom:0;display:flex}
+.w3 .nav{width:216px;flex:none;border-right:1px solid var(--line);padding:12px 8px;display:flex;flex-direction:column;gap:2px;background:#0b0e11}
+.w3 .nl{height:30px;display:flex;align-items:center;gap:9px;padding:0 10px;border-radius:8px;font-size:12px;color:var(--t2);cursor:pointer;
+  transition:background .14s,color .14s}
+.w3 .nl:hover{background:#12161a;color:var(--t1)}
+.w3 .nl.on{background:#141a1f;color:var(--t1)}
+.w3 .dot{width:7px;height:7px;border-radius:50%;background:var(--c);box-shadow:0 0 10px -1px var(--c);flex:none}
+.w3 .nl .n{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w3 .nl.on .n{color:var(--t2)}
+.w3 .nh{font-family:var(--disp);font-size:9px;letter-spacing:1.4px;color:var(--t3);padding:12px 10px 5px;font-weight:600}
+.w3 .list{flex:1;min-width:0;overflow:auto;border-right:1px solid var(--line)}
+.w3 .hr2{position:sticky;top:0;height:30px;display:flex;align-items:center;gap:12px;padding:0 16px;font-family:var(--mono);font-size:10px;
+  letter-spacing:.6px;color:var(--t3);background:#0b0e11;border-bottom:1px solid var(--line);text-transform:uppercase}
+.w3 .r{height:56px;display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px solid #101418;cursor:pointer;
+  transition:background .12s}
+.w3 .r:hover{background:#101418}
+.w3 .r.on{background:#131a15}
+.w3 .r .th{width:44px;height:34px;border-radius:6px;object-fit:cover;flex:none;background:#12161a;border:1px solid var(--line)}
+.w3 .r .nm{flex:1;min-width:0;font-size:12px;color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.w3 .r .nm s{display:block;text-decoration:none;font-family:var(--mono);font-size:10px;color:var(--t3);margin-top:2px}
+.w3 .badge{font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.5px;padding:3px 7px;border-radius:5px;flex:none;
+  color:#0a0c0e;background:var(--c)}
+.w3 .badge.o{background:none;border:1px solid var(--c);color:var(--c)}
+.w3 .r .sz{width:74px;text-align:right;font-family:var(--mono);font-size:11px;color:var(--t2);flex:none}
+.w3 .r .q{width:88px;flex:none;display:flex;align-items:center;gap:7px;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w3 .qbar{flex:1;height:4px;border-radius:2px;background:#171b1f;overflow:hidden}
+.w3 .qbar i{display:block;height:100%;background:var(--c);border-radius:2px}
+.w3 .side{width:336px;flex:none;padding:16px 14px;display:flex;flex-direction:column;gap:12px;background:#0b0e11;overflow:auto}
+.w3 .sh{display:flex;align-items:center;gap:9px}
+.w3 .sh b{font-family:var(--disp);font-size:13px;color:var(--t1);letter-spacing:.4px;font-weight:700}
+.w3 .sh s{margin-left:auto;text-decoration:none;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w3 .pipe{display:flex;flex-direction:column;gap:7px}
+.w3 .pi{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:10px;background:#0f1317;border:1px solid var(--line)}
+.w3 .pi .nm2{font-size:11px;color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.w3 .pi .st{font-family:var(--mono);font-size:9px;letter-spacing:.5px;color:var(--t3)}
+.w3 .pi.run{border-color:#1f2b24}
+.w3 .pi.run .st{color:var(--lime)}
+.w3 .pi.done .st{color:#4ad6a0}
+.w3 .spinsm{width:12px;height:12px;border-radius:50%;border:2px solid #242b33;border-top-color:var(--lime);flex:none;animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.w3 .kv{display:flex;justify-content:space-between;font-size:11px;padding:6px 0;border-bottom:1px solid #101418;color:var(--t3)}
+.w3 .kv b{color:var(--t1);font-weight:400;font-family:var(--mono)}
+.w3 .sum{margin-top:auto;padding-top:12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:9px}
+.w3 .sumrow{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:10px;color:var(--t3)}
+.w3 .sumrow u{text-decoration:none;color:var(--t1);width:52px}
+.w3 .stack{flex:1;height:6px;border-radius:3px;overflow:hidden;display:flex;background:#171b1f}
+.w3 .stack i{display:block;height:100%}
+</style>
+</head>
+<body>
+<h1>Xsee 主界面 · 三版全新设计</h1>
+<p class="lead">
+  这三版<b>布局、色彩策略、图标用法、右栏形态全都不同</b>，不是同一套骨架换色。每版下面标了"赌的是什么"和落地代价。
+  全部只用<b>改颜色 + 改坐标 + 逐像素 alpha</b>，不引运行时、不破单文件；需要新写的那几样我都单独标出来了。
+  网格里的图仍是 CSS 渐变占位，真观感要在程序里拍。
+</p>
+
+<!-- ==================== 版 1 ==================== -->
+<div class="vh"><span class="no" style="background:#f0a742;color:#0a0d12">版 1</span>
+  <h2>VIVID RAIL · 彩轨</h2><span class="tag">每枚图标有自己的身份色</span></div>
+<p class="why">赌的是<b>色彩密度</b>。左栏不再是五枚一模一样的白线图标，而是五块彩色胶囊：文件夹=琥珀、分类=青、搜图=紫、预览=粉、整理=薄荷，
+  当前那枚<b>整块实心</b>并向下投影。卡片悬停时<b>卡内浮出四枚动作</b>（旋转/裁剪/转换/删除），<b>底坞整个废掉</b>——你原来那条"悬停展开文字标签"的形态我不再用。
+  格式也上色：JPG 琥珀、PNG 蓝、WebP 绿、AVIF 紫，转换页的格式格按这个色点亮。顶栏改成通宽一条玻璃带，面包屑用 17px 大字。</p>
+<div class="cost"><span class="ok">彩色图标：fill path + 色，直接可落</span><span class="ok">卡内浮出动作：坐标+alpha 动画</span>
+  <span class="ok">外发光：烘 sprite，一次 AlphaBlend</span><span>渐变按钮底：逐像素算，44×330 面积</span><span class="ok">体积 0</span></div>
+<div class="stage"><div class="win w1" style="--z:.82">
+  <div class="top">
+    <span class="brand">XSEE</span>
+    <div class="crumb"><b>图库</b><i>/</i>效果图<i>/</i>2026<i>/</i><b>交付</b></div>
+    <span class="cnt">1,024 张 · 8.6 GB</span>
+    <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+      <input value="DSC_"><span style="font-family:var(--mono);font-size:9px;color:#39424d">Ctrl F</span></div>
+    <div class="seg"><b class="on">▦</b><b>▤</b><b>≣</b><b>▥</b></div>
+    <div class="wb"><u>≡</u><u>−</u><u>□</u><u class="x">✕</u></div>
+  </div>
+  <div class="rail">
+    <div class="ri on" style="--c:var(--amber)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><s>文件夹</s></div>
+    <div class="ri" style="--c:var(--cyan)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 20h16M6 16l6-9 6 9z"/></svg><s>分类</s></div>
+    <div class="ri" style="--c:var(--violet)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><s>搜图</s></div>
+    <div class="ri" style="--c:var(--pink)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm4 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm14 5l-5-5-4 4-3-2-5 5z"/></svg><s>预览</s></div>
+    <div class="ri" style="--c:var(--mint)"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg><s>收藏</s></div>
+    <div class="ri rgrow" style="--c:#7f8b98"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg><s>设置</s></div>
+  </div>
+  <div class="wall">
+    <div class="ti"><div class="acts"><b>↺</b><b>✂</b><b>⇄</b><span class="sp"></span><b class="d">✕</b></div>
+      <div class="im" style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a 60%,#6d5a3a)"></div>
+      <div class="nm"><span class="fm" style="background:var(--amber)">JPG</span><b>DSC_0417</b><s>6.2M</s></div></div>
+    <div class="ti sel"><div class="acts"><b>↺</b><b>✂</b><b>⇄</b><span class="sp"></span><b class="d">✕</b></div>
+      <div class="im" style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--png)">PNG</span><b>shot_test</b><s>800×800</s></div></div>
+    <div class="ti"><div class="acts"><b>↺</b><b>✂</b><b>⇄</b><span class="sp"></span><b class="d">✕</b></div>
+      <div class="im" style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></div>
+      <div class="nm"><span class="fm" style="background:var(--webp)">WEBP</span><b>P1020338</b><s>4.1M</s></div></div>
+    <div class="ti"><div class="acts"><b>↺</b><b>✂</b><b>⇄</b><span class="sp"></span><b class="d">✕</b></div>
+      <div class="im" style="background:radial-gradient(140px 90px at 30% 25%,#5a6a86,#141a24 70%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--avif)">AVIF</span><b>sim_tab</b><s>2250×1350</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--amber)">JPG</span><b>render_02</b><s>12M</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></div>
+      <div class="nm"><span class="fm" style="background:var(--gif)">GIF</span><b>IMG_2214</b><s>3.4M</s></div></div>
+    <div class="ti"><div class="im" style="background:radial-gradient(150px 90px at 70% 30%,#86643a,#181410 72%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--webp)">WEBP</span><b>banner_final</b><s>800×360</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--png)">PNG</span><b>scan001</b><s>3508×2480</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></div>
+      <div class="nm"><span class="fm" style="background:var(--avif)">AVIF</span><b>photo_a7</b><s>2.9M</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(180deg,#6a4a52,#1a1216 68%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--amber)">JPG</span><b>cover</b><s>1000×1500</s></div></div>
+    <div class="ti"><div class="im" style="background:linear-gradient(120deg,#3a4a6a,#10141f 66%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--gif)">GIF</span><b>loop_02</b><s>1.1M</s></div></div>
+    <div class="ti"><div class="im" style="background:radial-gradient(120px 100px at 40% 60%,#4a6a5a,#0f1512 72%)"></div>
+      <div class="nm"><span class="fm" style="background:var(--webp)">WEBP</span><b>leaf_macro</b><s>5.4M</s></div></div>
+  </div>
+  <div class="insp">
+    <div class="hd"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="width:16px;height:16px"><path d="M4 7h11l-3-3M20 17H9l3 3"/></svg></span>
+      <b>批量转换</b><s>18 张已选</s></div>
+    <div class="tabs"><u>整理</u><u class="on">转换</u><u>预览</u><u>搜图</u></div>
+    <div class="lb">输出格式</div>
+    <div class="fmt">
+      <b class="on" style="--c:var(--amber)">JPG</b><b style="--c:var(--png)">PNG</b><b style="--c:var(--webp)">WEBP</b>
+      <b style="--c:var(--avif)">AVIF</b><b style="--c:var(--gif)">GIF</b><b style="--c:#7f8b98">TIFF</b>
+    </div>
+    <div class="lb">质量 · 尺寸 · 选项</div>
+    <div class="row"><span>质量</span><span class="sl"><u style="width:82%"></u><b style="left:82%"></b></span><span class="vv">82</span></div>
+    <div class="row"><span>长边</span><span class="sl"><u style="width:46%"></u><b style="left:46%"></b></span><span class="vv">2560</span></div>
+    <div class="row"><span>到</span><input class="in" value="G:\输出\交付"></div>
+    <div class="row"><span>同名</span><div class="sg" style="display:flex;gap:2px;padding:2px;border-radius:9px;background:#121821;border:1px solid var(--line);flex:1">
+      <u style="flex:1;text-align:center;padding:5px 0;border-radius:7px;font-size:11px;color:var(--t3)">询问</u>
+      <u class="on" style="flex:1;text-align:center;padding:5px 0;border-radius:7px;font-size:11px;background:#1b2530;color:var(--t1)">改名</u>
+      <u style="flex:1;text-align:center;padding:5px 0;border-radius:7px;font-size:11px;color:var(--t3)">覆盖</u></div></div>
+    <div class="q">
+      <div class="qi"><span class="bx on">✓</span>嵌入颜色配置文件</div>
+      <div class="qi"><span class="bx"></span>转换后删除源文件</div>
+    </div>
+    <div class="bar"><span>11 / 18</span><span class="prog"><i></i></span><span>剩 00:41</span></div>
+    <button class="go">开始转换</button>
+  </div>
+</div></div>
+
+<!-- ==================== 版 2 ==================== -->
+<div class="vh"><span class="no" style="background:#4ad6e0;color:#0a0d12">版 2</span>
+  <h2>CANVAS · 画布</h2><span class="tag">图是主角，工具从底部升起</span></div>
+<p class="why">赌的是<b>版面</b>。没有左栏、没有底坞、没有常驻右栏——整屏就是一张画布：顶上一条 44px 的极窄工具带，
+  下面是<b>不等高瀑布流，第一张图占 3×2 大格</b>（像 Are.na / PureRef 那种摆法，而不是文件管理器的方阵）。
+  批量转换不再是挤在 286 宽里的一竖条，而是<b>从屏幕底部升起的一块 274px 高的工作台</b>，横向三列：<b>队列（缩略图横排，每张自带进度）· 参数 · 当前大图</b>。
+  它还能只留一条把手缩在底部（点标题才升起来）。整屏压暗到 #06080b，再叠一层 3.5% 噪点，让黑底有质感而不是死黑。</p>
+<div class="cost"><span class="ok">瀑布流：网格尺寸算法，你已有分带布局</span><span class="ok">底部升起面板：坐标动画</span>
+  <span>噪点层：预烘一张 140×140 tile 平铺，一次 AlphaBlend</span><span class="ok">体积 +约 20 KB（噪点 tile）</span></div>
+<div class="stage"><div class="win w2">
+  <div class="canvas">
+    <div class="masonry">
+      <div class="cd hero sel"><div class="im" style="background:linear-gradient(150deg,#3a5f7a 0%,#1b2c3a 45%,#6d5a3a 100%)"></div>
+        <div class="star">★</div><div class="cap"><b>DSC_0417_交付.jpg</b><s>4000×2667</s></div></div>
+      <div class="cd tall"><div class="im" style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a 70%)"></div><div class="cap"><b>shot_test</b><s>800×800</s></div></div>
+      <div class="cd"><div class="im" style="background:linear-gradient(120deg,#2f4a3a,#101a14 65%,#4a6a52)"></div><div class="cap"><b>P1020338</b><s>4.1M</s></div></div>
+      <div class="cd wide"><div class="im" style="background:radial-gradient(200px 90px at 30% 25%,#5a6a86,#141a24 70%)"></div><div class="cap"><b>sim_tab</b><s>2250×1350</s></div></div>
+      <div class="cd"><div class="im" style="background:linear-gradient(160deg,#6a5a7a,#1a1622 70%)"></div><div class="cap"><b>render_02</b><s>12M</s></div></div>
+      <div class="cd tall"><div class="im" style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a 60%,#7a8a6a)"></div><div class="cap"><b>IMG_2214</b><s>3.4M</s></div></div>
+      <div class="cd"><div class="im" style="background:radial-gradient(160px 90px at 70% 30%,#86643a,#181410 72%)"></div><div class="cap"><b>banner_final</b><s>800×360</s></div></div>
+      <div class="cd wide"><div class="im" style="background:linear-gradient(210deg,#4a4f6a,#12141f 65%)"></div><div class="cap"><b>scan001</b><s>3508×2480</s></div></div>
+      <div class="cd"><div class="im" style="background:linear-gradient(140deg,#2a4a3f,#0d1a16 70%,#5a7a6a)"></div><div class="cap"><b>photo_a7</b><s>2.9M</s></div></div>
+    </div>
+  </div>
+  <div class="strip">
+    <span class="k">XSEE</span>
+    <span class="p">G: / AI_World / 我的项目 / Xsee / <b>图库 · 交付</b></span>
+    <div class="r">
+      <span class="ib on">▦</span><span class="ib">▤</span><span class="ib">≣</span>
+      <span style="width:1px;height:18px;background:#ffffff1a"></span>
+      <span class="ib"></span><span class="ib">−</span><span class="ib">□</span><span class="ib">✕</span>
+    </div>
+  </div>
+  <div class="sheet">
+    <div class="grip"></div>
+    <div class="col c1">
+      <div class="ct"><b>队列</b><s>11 / 18 · 剩 00:41</s></div>
+      <div class="queue">
+        <div class="qi done"><div class="im" style="height:74px;background:linear-gradient(150deg,#3a5f7a,#1b2c3a)"></div><div class="tx"><b>DSC_0417</b><div class="pb"><i style="width:100%"></i></div></div></div>
+        <div class="qi done"><div class="im" style="height:74px;background:linear-gradient(200deg,#7a4f3a,#2a1f1a)"></div><div class="tx"><b>shot_test</b><div class="pb"><i style="width:100%"></i></div></div></div>
+        <div class="qi"><div class="im" style="height:74px;background:linear-gradient(120deg,#2f4a3a,#101a14)"></div><div class="tx"><b>P1020338</b><div class="pb"><i style="width:46%"></i></div></div></div>
+        <div class="qi wait"><div class="im" style="height:74px;background:radial-gradient(120px 60px at 30% 25%,#5a6a86,#141a24)"></div><div class="tx"><b>sim_tab</b><div class="pb"><i style="width:0"></i></div></div></div>
+        <div class="qi wait"><div class="im" style="height:74px;background:linear-gradient(160deg,#6a5a7a,#1a1622)"></div><div class="tx"><b>render_02</b><div class="pb"><i style="width:0"></i></div></div></div>
+      </div>
+    </div>
+    <div class="col c2">
+      <div class="ct"><b>参数</b><s>18 张 · 约省 62%</s></div>
+      <div class="grid2">
+        <div class="fld"><span>格式</span><div class="sg"><u class="on">JPG</u><u>PNG</u><u>WebP</u><u>AVIF</u></div></div>
+        <div class="fld"><span>质量</span><span class="sl"><u style="width:82%"></u><b style="left:82%"></b></span><span class="vv">82</span></div>
+        <div class="fld"><span>缩放</span><div class="sg"><u class="on">等比</u><u>宽</u><u>高</u><u>长边</u><u>短边</u></div></div>
+        <div class="fld"><span>尺寸</span><span class="sl"><u style="width:46%"></u><b style="left:46%"></b></span><span class="vv">2560</span></div>
+        <div class="fld"><span>锐化</span><span class="sl"><u style="width:34%"></u><b style="left:34%"></b></span><span class="vv">0.34</span></div>
+        <div class="fld"><span>同名</span><div class="sg"><u>询问</u><u class="on">改名</u><u>覆盖</u></div></div>
+      </div>
+      <button class="big">开始转换</button>
+    </div>
+    <div class="col c3">
+      <div class="ct"><b>当前</b><s>DSC_0417_交付.jpg</s></div>
+      <div class="pv"><div class="im" style="background:linear-gradient(150deg,#3a5f7a 0%,#1b2c3a 45%,#6d5a3a 100%)"></div>
+        <div class="ov"><b>4000 × 2667</b><span>→ 2560 × 1707</span><span style="margin-left:auto;color:#c8f050">→ 1.9 MB</span></div></div>
+    </div>
+  </div>
+</div></div>
+
+<!-- ==================== 版 3 ==================== -->
+<div class="vh"><span class="no" style="background:#a78bfa;color:#0a0c0e">版 3</span>
+  <h2>CONSOLE · 仪表盘</h2><span class="tag">格式色编码 + 转换流水线</span></div>
+<p class="why">赌的是<b>信息密度</b>。这一版把"我手上这 1000 张是什么状态"当成主视觉：<b>格式色编码</b>贯穿全界面——JPG 琥珀、PNG 蓝、WebP 绿、AVIF 紫、GIF 粉，
+  徽标、进度段、导航点、底部汇总的堆叠条全用同一套色，一眼就数得出哪种格式多少张。
+  中间不是方阵卡片，而是<b>紧凑列表行</b>（44px 缩略图 + 名字 + 格式徽标 + 尺寸 + 质量条），一屏看得下 14 张的真实信息。
+  左栏换成<b>带彩色状态点的导航行</b>加计数。右栏是一条<b>转换流水线</b>：每个文件一行，转完的绿、正在转的带 spinner、排队的灰，
+  底下堆叠条直接显示这批将省多少。整体等宽字体主导、色相压到最低、只有格式色是彩的。</p>
+<div class="cost"><span class="ok">格式色编码：一套常量，全界面复用</span><span class="ok">列表行：你已有列表视图</span>
+  <span class="ok">堆叠汇总条：几段矩形</span><span>spinner：4 档旋转预烘图（不是每帧转）</span><span class="ok">体积 0</span></div>
+<div class="stage"><div class="win w3">
+  <div class="head">
+    <div class="l1">
+      <span class="ttl">图库 <em>/</em> 交付</span>
+      <span class="meta"><span>共 <b>1,024</b> 张</span><span><b>8.6 GB</b></span><span>已选 <b>18</b></span><span>待转 <b>11</b></span></span>
+      <div class="r">
+        <div class="btn">▦ 网格</div><div class="btn">◇ 列表</div><div class="btn">⇄ 批量转换</div><div class="btn pri">开始</div>
+        <span style="width:1px;height:20px;background:#171b1f;margin:0 4px"></span>
+        <div class="btn" style="padding:0 8px">≡</div><div class="btn" style="padding:0 8px">−</div><div class="btn" style="padding:0 8px">□</div><div class="btn" style="padding:0 8px">✕</div>
+      </div>
+    </div>
+    <div class="l2"><b>G:</b> / AI_World / 我的项目 / Xsee / <b>图库</b> / <b>交付</b><span style="margin-left:auto">筛选 <b>全部格式</b> · 排序 <b>按修改时间</b></span></div>
+  </div>
+  <div class="body">
+    <div class="nav">
+      <div class="nh">位置</div>
+      <div class="nl"><span class="dot" style="--c:#f0a742"></span>全部图片<span class="n">1024</span></div>
+      <div class="nl on"><span class="dot" style="--c:#c8f050"></span>交付<span class="n">18</span></div>
+      <div class="nl"><span class="dot" style="--c:#5aa9ff"></span>效果图<span class="n">86</span></div>
+      <div class="nl"><span class="dot" style="--c:#4ad6a0"></span>截图<span class="n">312</span></div>
+      <div class="nh">格式</div>
+      <div class="nl"><span class="dot" style="--c:#f0a742"></span>JPG<span class="n">612</span></div>
+      <div class="nl"><span class="dot" style="--c:#5aa9ff"></span>PNG<span class="n">208</span></div>
+      <div class="nl"><span class="dot" style="--c:#4ad6a0"></span>WebP<span class="n">141</span></div>
+      <div class="nl"><span class="dot" style="--c:#a78bfa"></span>AVIF<span class="n">47</span></div>
+      <div class="nl"><span class="dot" style="--c:#f472a6"></span>GIF<span class="n">16</span></div>
+      <div class="nh">状态</div>
+      <div class="nl"><span class="dot" style="--c:#c8f050"></span>待转换<span class="n">11</span></div>
+      <div class="nl"><span class="dot" style="--c:#4ad6a0"></span>已完成<span class="n">7</span></div>
+      <div class="nl"><span class="dot" style="--c:#55606a"></span>未分类<span class="n">240</span></div>
+    </div>
+    <div class="list">
+      <div class="hr2"><span style="width:44px"></span><span style="flex:1">名称</span><span style="width:52px">格式</span><span style="width:74px;text-align:right">尺寸</span><span style="width:88px">质量</span></div>
+      <div class="r on"><div class="th" style="background:linear-gradient(150deg,#3a5f7a,#1b2c3a)"></div>
+        <div class="nm">DSC_0417_交付.jpg<s>2026-11-03 22:41 · 4000×2667</s></div><span class="badge" style="--c:#f0a742">JPG</span>
+        <span class="sz">6.2 MB</span><span class="q"><span class="qbar" style="--c:#f0a742"><i style="width:88%"></i></span>88</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(200deg,#7a4f3a,#2a1f1a)"></div>
+        <div class="nm">shot_test.png<s>2026-11-03 21:02 · 800×800</s></div><span class="badge" style="--c:#5aa9ff">PNG</span>
+        <span class="sz">1.1 MB</span><span class="q"><span class="qbar" style="--c:#5aa9ff"><i style="width:100%"></i></span>—</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(120deg,#2f4a3a,#101a14)"></div>
+        <div class="nm">P1020338.webp<s>2026-11-02 18:15 · 3000×2000</s></div><span class="badge" style="--c:#4ad6a0">WEBP</span>
+        <span class="sz">4.1 MB</span><span class="q"><span class="qbar" style="--c:#4ad6a0"><i style="width:74%"></i></span>74</span></div>
+      <div class="r"><div class="th" style="background:radial-gradient(60px 40px at 30% 25%,#5a6a86,#141a24)"></div>
+        <div class="nm">sim_tab.avif<s>2026-11-02 09:30 · 2250×1350</s></div><span class="badge" style="--c:#a78bfa">AVIF</span>
+        <span class="sz">2.8 MB</span><span class="q"><span class="qbar" style="--c:#a78bfa"><i style="width:65%"></i></span>65</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(160deg,#6a5a7a,#1a1622)"></div>
+        <div class="nm">render_02.jpg<s>2026-11-01 23:58 · 5120×2880</s></div><span class="badge" style="--c:#f0a742">JPG</span>
+        <span class="sz">12.4 MB</span><span class="q"><span class="qbar" style="--c:#f0a742"><i style="width:92%"></i></span>92</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(90deg,#3a5a5a,#0f1a1a)"></div>
+        <div class="nm">IMG_2214.gif<s>2026-10-31 14:20 · 640×360</s></div><span class="badge" style="--c:#f472a6">GIF</span>
+        <span class="sz">3.4 MB</span><span class="q"><span class="qbar" style="--c:#f472a6"><i style="width:40%"></i></span>40</span></div>
+      <div class="r"><div class="th" style="background:radial-gradient(60px 40px at 70% 30%,#86643a,#181410)"></div>
+        <div class="nm">banner_final.webp<s>2026-10-30 11:05 · 800×360</s></div><span class="badge o" style="--c:#4ad6a0">WEBP</span>
+        <span class="sz">0.4 MB</span><span class="q"><span class="qbar" style="--c:#4ad6a0"><i style="width:58%"></i></span>58</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(210deg,#4a4f6a,#12141f)"></div>
+        <div class="nm">scan001.png<s>2026-10-29 20:44 · 3508×2480</s></div><span class="badge" style="--c:#5aa9ff">PNG</span>
+        <span class="sz">8.9 MB</span><span class="q"><span class="qbar" style="--c:#5aa9ff"><i style="width:100%"></i></span>—</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(140deg,#2a4a3f,#0d1a16)"></div>
+        <div class="nm">photo_a7.jpg<s>2026-10-28 16:12 · 4032×3024</s></div><span class="badge" style="--c:#f0a742">JPG</span>
+        <span class="sz">2.9 MB</span><span class="q"><span class="qbar" style="--c:#f0a742"><i style="width:71%"></i></span>71</span></div>
+      <div class="r"><div class="th" style="background:linear-gradient(180deg,#6a4a52,#1a1216)"></div>
+        <div class="nm">cover.avif<s>2026-10-27 10:00 · 1000×1500</s></div><span class="badge" style="--c:#a78bfa">AVIF</span>
+        <span class="sz">0.7 MB</span><span class="q"><span class="qbar" style="--c:#a78bfa"><i style="width:60%"></i></span>60</span></div>
+    </div>
+    <div class="side">
+      <div class="sh"><b>转换流水线</b><s>18 张 · 目标 WebP q74</s></div>
+      <div class="pipe">
+        <div class="pi done"><span class="badge o" style="--c:#4ad6a0">✓</span><span class="nm2">DSC_0417_交付</span><span class="st">6.2→1.9M</span></div>
+        <div class="pi done"><span class="badge o" style="--c:#4ad6a0">✓</span><span class="nm2">render_02</span><span class="st">12.4→3.6M</span></div>
+        <div class="pi run"><span class="spinsm"></span><span class="nm2">P1020338</span><span class="st">46%</span></div>
+        <div class="pi"><span class="badge o" style="--c:#55606a">·</span><span class="nm2">sim_tab</span><span class="st">排队</span></div>
+        <div class="pi"><span class="badge o" style="--c:#55606a">·</span><span class="nm2">scan001</span><span class="st">排队</span></div>
+        <div class="pi"><span class="badge o" style="--c:#55606a">·</span><span class="nm2">IMG_2214</span><span class="st">排队</span></div>
+      </div>
+      <div class="lb" style="font-family:var(--disp);font-size:9px;letter-spacing:1.4px;color:#55606a;margin-top:6px">当前任务参数</div>
+      <div class="kv"><span>输出格式</span><b style="color:#4ad6a0">WebP</b></div>
+      <div class="kv"><span>质量</span><b>74</b></div>
+      <div class="kv"><span>长边上限</span><b>2560</b></div>
+      <div class="kv"><span>同名</span><b>改名</b></div>
+      <div class="kv"><span>输出到</span><b>G:\输出\交付</b></div>
+      <div class="sum">
+        <div class="sumrow"><u>原始</u><span class="stack"><i style="width:60%;background:#f0a742"></i><i style="width:20%;background:#5aa9ff"></i><i style="width:12%;background:#4ad6a0"></i><i style="width:5%;background:#a78bfa"></i><i style="width:3%;background:#f472a6"></i></span><b style="width:52px;text-align:right">242.8M</b></div>
+        <div class="sumrow"><u>转换后</u><span class="stack"><i style="width:91%;background:#c8f050"></i></span><b style="width:52px;text-align:right;color:#c8f050">91.4M</b></div>
+        <div class="sumrow"><u>省下</u><span class="qbar" style="--c:#c8f050"><i style="width:62%"></i></span><b style="width:52px;text-align:right">62%</b></div>
+      </div>
+    </div>
+  </div>
+</div></div>
+
+<p class="lead" style="margin-top:34px">
+  三版共用的动效与字号规格（都不花钱）：字号 <b>11 / 12 / 14 / 17 / 22</b>，间距阶梯 <b>4 / 8 / 12 / 16 / 24</b>，
+  动效 <b>fast 110–120ms · normal 150–180ms · slow 240–280ms</b>（取自 Carbon 与 gpui-kit 的实测值），
+  进场 <code>cubic-bezier(.16,1,.3,1)</code>、退场 <code>(.4,0,1,1)</code>、微弹 <code>(.34,1.56,.64,1)</code>。
+  图标建议换 <b>Fluent System Icons</b>（MIT，24 网格臂厚 1.5、纯 fill 烘焙，你的逐像素 alpha 通路直接吃，不需要我实现圆头连接）。
+</p>
+</body>
+</html>

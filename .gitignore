@@ -1,0 +1,11 @@
+# 构建产物（cargo 目标目录，含 target 里复制出来的 skins）
+/target/
+/target_alt5c/
+/target_alt5c_r2/
+/target_skinfix/
+
+# 临时 / 工具目录，不入库
+/.screenshots/
+/.trae-html-share-packages/
+/.superpowers/
+/work/
