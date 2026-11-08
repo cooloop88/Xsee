@@ -21894,12 +21894,10 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 左栏正在摊开/收起（`rail_t` 处于中间态）本身就是布局在动：这一段的任何窄脏区
     // 都可以按局部帧画。`rail_pane` 只补"落定那一拍"（`rail_t` 已到 0/1、带子还没刷）。
     let rail_anim = g.rail_t > 0.0 && g.rail_t < 1.0;
-    // 悬停态（图标放大/气泡在场）也算局部帧请求：底坞、顶条图标的缩放补间
-    // 原来没有 pane_req 代言，full 直接成立，一帧整窗重画 72ms（实测 14fps）。
-    // 局部帧里这些帧从 `base` 拷回栏面、只画元素，脏区就是 zoom 的那 228×152。
-    // 换脸淡入（FLIP_LIVE）那几帧上下两条横带贯窗，仍走整窗，不抢。
-    let hover_req = g.zoom.tail() && !FLIP_LIVE.with(|c| c.get());
-    let pane_req = rail_anim || g.rail_pane || g.tree_pane || hover_req;
+    // 悬停态不走局部帧：底坞/左栏浮在网格上，面和落地影都采身前卡片的糊影，
+    // base 拷回+静音的局部帧在真皮肤上叠出黑影/色块（他 2026-11-08 实测）。
+    // 悬停补间帧照旧整窗重画，省帧成本靠下面 full+zoom.tail() 的网格跳格。
+    let pane_req = rail_anim || g.rail_pane || g.tree_pane;
     g.rail_pane = false;
     g.tree_pane = false;
     let pane_frame = !only_grid
@@ -21922,9 +21920,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && ((ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
             <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100
             || rail_anim)
-        && (hover_req
-            || cross(&ur, &z.rail)
-            || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
+        && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
     // 底图刚作废/重建（尺寸或皮肤/布局签名变了）：这一帧强制整窗重画，帧尾把成品
     // 抄回 base。条带/局部快路这一刻都不能接——base 是空的，接了下一帧悬停就从
     // 空底图拷出旧皮肤（换皮肤残留旧背景的前科）。
@@ -21951,14 +21947,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             z.tree,
             z.insp,
         ];
-        for (pi, r) in panes.iter().enumerate() {
-            // 悬停帧（zoom 补间）不拷底坞/左栏这两块：它们浮在网格上，面是身前
-            // 卡片上的半透明纱，base 里那份"身后内容"是旧的——拷回来再叠半透明
-            // 面，就是一块旧卡片颜色的色块盖在缩略图框上。这两块的面走现合成
-            // （见下面 mute 的解封），base 拷回只留给坐在墙上不动的顶条/右栏。
-            if hover_req && (pi == 1 || pi == 2) {
-                continue;
-            }
+        for r in panes {
             if r.right > r.left && r.bottom > r.top && cross(&ur, &r) {
                 pane_r.left = pane_r.left.min(ur.left.max(r.left));
                 pane_r.top = pane_r.top.min(ur.top.max(r.top));
@@ -22317,7 +22306,23 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 悬停撑大时，skip 若照抄 ur 会把整片网格拖进来陪画（实测 46ms/帧）。收到
     // 悬停两格，一帧省下几十毫秒；刚到的缩略图按同一份 skip 算，落不进的留在
     // fresh 里等下一帧，不会丢。
-    let grid_skip = if rail_anim && s.layout.left.float() {
+    // 悬停补间的整窗帧：格子全静止（图标缩放不挪格子），只有 zoom 带子
+    // （图标块∪气泡±余量）压着的格子要重画（气泡/影子落在这几格上）。
+    // 整片网格陪画是悬停帧 70-90ms 的大头，跳掉后悬停帧回到 30 帧档。
+    // 只在整窗帧生效；条带/局部帧各有自己的 skip。
+    let zoom_grid_skip = if full && g.zoom.tail() {
+        let mut hv: Option<RECT> = None;
+        if let Some(r) = g.zoom.prev_band() {
+            union_rect(&mut hv, inflate_rect(r, (40.0 * s.scale).round() as i32));
+        }
+        hv
+    } else {
+        None
+    };
+    let grid_skip = if zoom_grid_skip.is_some() {
+        // 悬停整窗帧：网格只画 zoom 带子压着的那几格，其余整格跳过。
+        zoom_grid_skip
+    } else if rail_anim && s.layout.left.float() {
         // 展开中的网格收窄，**不分本帧是不是整窗**：整窗的成因往往是脏区带被
         // 跨屏悬停变化/缩放衰减带撑过了 pane_frame 的 45% 线，网格本身照样
         // 全是静止的（浮栏压着网格，格子的位置一个都不动），重画是纯浪费。
@@ -22342,7 +22347,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         let mut keep = HashSet::new();
         for &i in g.fresh.iter() {
             let r = g.cell_rect(i, z.grid);
-            let hit = match grid_skip.as_ref() {
+            let hit = match grid_skip.as_ref().or(zoom_grid_skip.as_ref()) {
                 None => true,
                 Some(sk) => cross(&r, sk),
             };
@@ -22480,12 +22485,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             Tokens::new(s.scale).radius_of(),
         );
         // 左：一列图标。平时界面左边就只有这一条。
-        // 左栏/底坞浮在网格上：面是身前卡片上的半透明纱，base 里那份身后内容
-        // 是旧的，静音（走 base 拷回）会糊出旧色块。悬停帧里这两块的面解封
-        // 现合成，采的就是这一帧刚画好的网格。
-        if hover_frame && hit_rail {
-            glass::mute(false);
-        }
         let t_rail = std::time::Instant::now();
         if hit_rail {
             paint_rail(mem, &mut g, &z, &st_bar);
@@ -22500,10 +22499,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         }
         // 右：固定列（doc §4.3/§4.6）——底下只剩静态墙，模糊没有观感，
         // Pane 的 blur 归零；页签条 + 活动页（预览/分类/转换/搜图）。
-        // 右栏坐在墙上不动态，base 拷回的面是对的：重新静音。
-        if hover_frame {
-            glass::mute(true);
-        }
         if z.insp.right > z.insp.left {
             let a = &mut g;
         let t_insp = std::time::Instant::now();
@@ -22630,10 +22625,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         insp_us = t_insp.elapsed().as_micros();
         }
         // 下：操作坞（最先铺玻璃再排按钮）——它是最上一层，最后画，压住左右栏的影。
-        // 底坞同样浮在网格上：面解封现合成（同左栏）。
-        if hover_frame && hit_bar {
-            glass::mute(false);
-        }
         if hit_bar {
             let t_bar = std::time::Instant::now();
             paint_bar(mem, &mut g, &st_bar);
