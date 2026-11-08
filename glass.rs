@@ -819,6 +819,16 @@ pub struct RoundScope {
     rad: i32,
     /// 底图抄到了没有；抄不到就只还原裁剪，不要拿黑面去盖。
     painted: bool,
+    /// 这块的离屏面是从池里借的：round_end 还池不销毁。池命中时零分配。
+    pooled: bool,
+}
+
+thread_local! {
+    /// 圆角作用域的离屏面池：一屏几十张卡全是同一尺寸，每圈 CreateDIBSection
+    /// （~176KB 分配）+ CreateCompatibleDC + DeleteObject/DeleteDC 是纯浪费。
+    /// 只留最近一块（嵌套的圆角作用域不走池，走原路新建，安全第一）。
+    static ROUND_POOL: std::cell::RefCell<Option<(i32, i32, HDC, HBITMAP, *mut u32, bool)>>
+        = const { std::cell::RefCell::new(None) };
 }
 
 /// 开一块圆角作用域。内部把这块底图抄进离屏面，并把裁剪区收成 `r` 的矩形。
@@ -836,9 +846,30 @@ pub unsafe fn round_begin(hdc: HDC, r: &RECT, rad: i32) -> RoundScope {
     let mut painted = false;
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut bmp = HBITMAP::default();
-    let mut mem = CreateCompatibleDC(Some(hdc));
+    let mut mem = HDC::default();
     let mut old = HGDIOBJ::default();
-    if w > 0 && h > 0 {
+    let mut pooled = false;
+    // 池里有同尺寸的闲置面就直接借：位图还挂在 DC 上，这里只抄底。
+    let taken = ROUND_POOL.with(|c| {
+        let mut slot = c.borrow_mut();
+        match slot.as_mut() {
+            Some((pw, ph, d, b, pbt, busy)) if *pw == w && *ph == h && !*busy => {
+                *busy = true;
+                Some((*d, *b, *pbt))
+            }
+            _ => None,
+        }
+    });
+    if let Some((d, b, pbt)) = taken {
+        mem = d;
+        bmp = b;
+        bits = pbt as *mut core::ffi::c_void;
+        pooled = true;
+        if w > 0 && h > 0 {
+            painted = BitBlt(mem, 0, 0, w, h, Some(hdc), r.left, r.top, SRCCOPY).is_ok();
+        }
+    } else if w > 0 && h > 0 {
+        mem = CreateCompatibleDC(Some(hdc));
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -862,14 +893,16 @@ pub unsafe fn round_begin(hdc: HDC, r: &RECT, rad: i32) -> RoundScope {
         }
     }
     if bmp.is_invalid() {
-        let _ = DeleteDC(mem);
+        if !mem.is_invalid() {
+            let _ = DeleteDC(mem);
+        }
         mem = HDC::default();
     }
     // 只收成矩形：圆角由 `round_end` 的覆盖率负责，不再让 1-bit 区域决定弧线。
     let rect = CreateRectRgn(r.left, r.top, r.right, r.bottom);
     let _ = ExtSelectClipRgn(hdc, Some(rect), RGN_AND);
     let _ = DeleteObject(HGDIOBJ(rect.0));
-    RoundScope { prev, mem, bmp, old, bits: bits as *mut u32, r: *r, rad, painted }
+    RoundScope { prev, mem, bmp, old, bits: bits as *mut u32, r: *r, rad, painted, pooled }
 }
 
 /// 收一块圆角作用域：恢复旧裁剪，再把圆角外按 `255 - cov` 用存下的底图还原。
@@ -885,30 +918,79 @@ pub unsafe fn round_end(hdc: HDC, sc: RoundScope) {
     }
     let (w, h) = (sc.r.right - sc.r.left, sc.r.bottom - sc.r.top);
     if sc.painted && !sc.bmp.is_invalid() && !sc.bits.is_null() && w > 0 && h > 0 {
-        let cov = cov_mask(w, h, sc.rad, sc.rad);
-        let px = sc.bits;
-        for i in 0..(w * h) as usize {
-            let a = 255 - cov[i] as u32;
-            let v = *px.add(i);
-            *px.add(i) = (a << 24)
-                | ((((v >> 16) & 0xff) * a / 255) << 16)
-                | ((((v >> 8) & 0xff) * a / 255) << 8)
-                | ((v & 0xff) * a / 255);
+        // 覆盖率只在四角 rad×rad 里小于 255：直边和中间全是全盖（还原 alpha=0，
+        // 逐像素预乘了也是白写）。预乘和回写都只做四角——一屏几十张卡每圈省下
+        // 几万像素的无效循环，像素结果与整卡处理逐位一致。
+        let rad = sc.rad.min(w / 2).min(h / 2).max(0);
+        if rad > 0 {
+            let cov = cov_mask(w, h, sc.rad, sc.rad);
+            let px = sc.bits;
+            let mut premul = |cx: i32, cy: i32| {
+                for y in cy..cy + rad {
+                    for x in cx..cx + rad {
+                        let i = (y * w + x) as usize;
+                        let a = 255 - cov[i] as u32;
+                        let v = *px.add(i);
+                        *px.add(i) = if a == 0 {
+                            0
+                        } else {
+                            (a << 24)
+                                | ((((v >> 16) & 0xff) * a / 255) << 16)
+                                | ((((v >> 8) & 0xff) * a / 255) << 8)
+                                | ((v & 0xff) * a / 255)
+                        };
+                    }
+                }
+            };
+            premul(0, 0);
+            premul(w - rad, 0);
+            premul(0, h - rad);
+            premul(w - rad, h - rad);
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            for (cx, cy) in
+                [(0, 0), (w - rad, 0), (0, h - rad), (w - rad, h - rad)]
+            {
+                let _ = AlphaBlend(hdc, sc.r.left + cx, sc.r.top + cy, rad, rad, sc.mem, cx, cy, rad, rad, bf);
+            }
         }
-        let bf = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let _ = AlphaBlend(hdc, sc.r.left, sc.r.top, w, h, sc.mem, 0, 0, w, h, bf);
     }
-    if !sc.bmp.is_invalid() {
-        SelectObject(sc.mem, sc.old);
-        let _ = DeleteObject(HGDIOBJ(sc.bmp.0));
-    }
-    if !sc.mem.is_invalid() {
-        let _ = DeleteDC(sc.mem);
+    if sc.pooled {
+        // 还池：位图保持挂在 DC 上，下次同尺寸直接借。
+        ROUND_POOL.with(|c| {
+            let mut slot = c.borrow_mut();
+            let mut reuse = false;
+            if let Some((pw, ph, d, _b, _pbt, busy)) = slot.as_mut() {
+                if *pw == w && *ph == h && d.0 == sc.mem.0 && *busy {
+                    *busy = false;
+                    reuse = true;
+                }
+            }
+            if !reuse {
+                // 尺寸变了或别的面占着：旧面销毁再换新面入池，别泄漏。
+                if let Some((_, _, d, b, _, _)) = slot.take() {
+                    if !b.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(b.0));
+                    }
+                    if !d.is_invalid() {
+                        let _ = DeleteDC(d);
+                    }
+                }
+                *slot = Some((w, h, sc.mem, sc.bmp, sc.bits, false));
+            }
+        });
+    } else {
+        if !sc.bmp.is_invalid() {
+            SelectObject(sc.mem, sc.old);
+            let _ = DeleteObject(HGDIOBJ(sc.bmp.0));
+        }
+        if !sc.mem.is_invalid() {
+            let _ = DeleteDC(sc.mem);
+        }
     }
 }
 
@@ -2870,6 +2952,43 @@ pub unsafe fn cast(hdc: HDC, r: &RECT, rad: i32, drop: i32) {
     let a = (CAST_INK * 255.0).round() as u8;
     fill_round(hdc, &q, rad, rad, 0x000000, a);
 }
+thread_local! {
+    /// 兼容内存 DC 便池：一帧几十次 CreateCompatibleDC/DeleteDC 往返是纯 GDI 开销，
+    /// 建一次留着，调用方各自 SelectObject/还原，位图不跨调用占用。
+    static SCRATCH_DC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// 取一支常驻的兼容内存 DC（本线程一支，永不销毁；与首次调用的目标设备兼容）。
+pub unsafe fn scratch_dc(hdc: HDC) -> HDC {
+    SCRATCH_DC.with(|c| {
+        let h = c.get();
+        if h != 0 {
+            return HDC(h as *mut core::ffi::c_void);
+        }
+        let d = CreateCompatibleDC(Some(hdc));
+        c.set(d.0 as isize);
+        d
+    })
+}
+
+/// 把一枚预乘 ARGB 小位图贴到目标（便池 DC，一次 AlphaBlend）。贴完即还。
+pub unsafe fn scratch_blit(hdc: HDC, x: i32, y: i32, w: i32, h: i32, bmp: HBITMAP) -> bool {
+    if bmp.is_invalid() || w <= 0 || h <= 0 {
+        return false;
+    }
+    let src = scratch_dc(hdc);
+    let old = SelectObject(src, HGDIOBJ(bmp.0));
+    let bf = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let ok = AlphaBlend(hdc, x, y, w, h, src, 0, 0, w, h, bf).as_bool();
+    SelectObject(src, old);
+    ok
+}
+
 /// 卡片落地影的按尺寸缓存版：影的形状只由卡片的宽高、圆角、下沉量决定，一屏几十张卡
 /// 全是同一个数。原来每格两层、每层一次整片半透明读写（约 0.3 毫秒一格），这里先烘一张
 /// 带 alpha 的小图（预乘黑），之后每格一次 AlphaBlend。
@@ -2905,7 +3024,7 @@ pub unsafe fn cast_cached(hdc: HDC, r: &RECT, rad: i32, drop: i32) {
             }
         },
     };
-    let src = CreateCompatibleDC(Some(hdc));
+    let src = scratch_dc(hdc);
     let old = SelectObject(src, HGDIOBJ(dib.0));
     let bf = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
@@ -2915,7 +3034,6 @@ pub unsafe fn cast_cached(hdc: HDC, r: &RECT, rad: i32, drop: i32) {
     };
     let _ = AlphaBlend(hdc, r.left, r.top, w, h + drop, src, 0, 0, w, h + drop, bf);
     SelectObject(src, old);
-    let _ = DeleteDC(src);
 }
 
 /// 卡片落地影最深那一档的不透明度（紧贴卡底缘处），往外按距离平方淡到 0。

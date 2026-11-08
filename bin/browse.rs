@@ -5887,6 +5887,11 @@ unsafe fn dim_text(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT, bk: u32, pa
     let bmp = match hit {
         Some(b) => b,
         None => {
+            // 条带帧：新串现烘瓷砖比直接排字贵，直接排（像素一致，见 BAND_FRAME）。
+            if band_frame_on() {
+                txt_raw(hdc, r, s, c, font, extra);
+                return;
+            }
             let Some(built) = build_dim_tile(hdc, bw, h, s, c, font, bk, pad) else {
                 txt_raw(hdc, r, s, c, font, extra);
                 return;
@@ -6030,6 +6035,12 @@ unsafe fn band_paint(hdc: HDC, b: &Band) {
     let bmp = match hit {
         Some(x) => x,
         None => {
+            // 条带帧：新名字带直接现画（paint_band_now 是瓷砖烘不出时的既有退路，
+            // 像素与瓷砖一致），省掉一次性字符串的建位图+建 DC+存表。
+            if band_frame_on() {
+                paint_band_now(hdc, b);
+                return;
+            }
             let Some(built) = build_band_tile(hdc, w4, h, b) else {
                 paint_band_now(hdc, b);
                 return;
@@ -7040,6 +7051,7 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
     // 条的颜色统一由 refwin::glass_strip 算，和这扇顶条同一张脸。
     let gp = glass::pal(&s.skin);
     let st = xsee_host::refwin::glass_strip(s);
+    // 皮肤名也一并递过去：画布的右键菜单要走整套菜单绘制，字色得跟这扇同一支笔。
     xsee_host::refwin::set_strip(
         st,
         xsee_host::refwin::Face {
@@ -7053,6 +7065,7 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
             sep: gp.tint(gp.pane_solid, 0.10),
             menu_row: theme::popup_row(s),
         },
+        &s.name,
     );
 }
 
@@ -12855,7 +12868,7 @@ unsafe fn paste_cap_deco(
         return false;
     };
     let bh = meta + lab;
-    let src = CreateCompatibleDC(Some(hdc));
+    let src = crate::glass::scratch_dc(hdc);
     if src.is_invalid() {
         return false;
     }
@@ -12868,7 +12881,6 @@ unsafe fn paste_cap_deco(
     };
     let ok = AlphaBlend(hdc, card.left, card.bottom - bh, w, bh, src, 0, 0, w, bh, bf).as_bool();  // 门禁放行：贴一张预乘过 alpha 的渐变位图做底缘渐隐，不是常量色叠层
     SelectObject(src, old);
-    let _ = DeleteDC(src);
     ok
 }
 
@@ -12910,6 +12922,131 @@ struct GridText {
     bk: u32,
     /// 存位图时左右让开的列数（格子缝 + 卡片描边），现排时不用。
     pad: i32,
+}
+
+thread_local! {
+    /// 格式戳的 ARGB 位图缓存：键=（扩展名, 宽, 高, 描边色）。一枚几十像素，
+    /// 烘一次整场滚动都用 AlphaBlend 贴。涨到上限整表丢掉（换皮肤/改字号时）。
+    static BADGES: std::cell::RefCell<std::collections::HashMap<(String, i32, i32, u32), HBITMAP>>
+        = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 烘一枚格式戳：白字+黑描边画在灰底上，再按"离灰多远"折成 alpha——
+/// 灰底=透明、黑=描边、白=正文，抗锯齿边缘自动带半透明。像素与逐遍现排
+/// 一致（同一支字体同一套 GDI 栅格化），只是 AA 边缘的混色底从图面换成了灰。
+#[allow(clippy::too_many_arguments)]
+unsafe fn badge_bmp(
+    hdc: HDC,
+    ext: &str,
+    font: HFONT,
+    tw: i32,
+    th: i32,
+    o: i32,
+    color: u32,
+) -> Option<(HBITMAP, i32, i32)> {
+    let w = tw + 2 * (o + 1);
+    let h = th + 2 * (o + 1);
+    if w <= 0 || h <= 0 || w > 400 || h > 200 {
+        return None;
+    }
+    let key = (ext.to_string(), w, h, color);
+    if let Some(b) = BADGES.with(|m| m.borrow().get(&key).copied()) {
+        return Some((b, w, h));
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let dib = match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        return None;
+    }
+    let mem = glass::scratch_dc(hdc);
+    let oldb = SelectObject(mem, HGDIOBJ(dib.0));
+    let oldf = SelectObject(mem, HGDIOBJ(font.0));
+    let obk = SetBkMode(mem, TRANSPARENT);
+    // 底填成灰（128）：这个值就是"透明"的基准，后面按偏离量折 alpha。
+    {
+        let px = bits as *mut u32;
+        for i in 0..(w * h) as usize {
+            *px.add(i) = 0xff000000 | 0x00808080;
+        }
+    }
+    let fl = DT_CENTER | DT_SINGLELINE | DT_TOP;
+    let br = RECT {
+        left: o + 1,
+        top: o + 1,
+        right: o + 1 + tw,
+        bottom: o + 1 + th,
+    };
+    let _ = SetTextColor(mem, cref(0x000000));
+    for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (o, o)] {
+        let sh = RECT {
+            left: br.left + dx,
+            top: br.top + dy,
+            right: br.right + dx,
+            bottom: br.bottom + dy,
+        };
+        // 门禁放行：描边影用黑是画法约定，不是界面取色。
+        txt_raw(mem, &sh, ext, 0x000000, font, fl);
+    }
+    let _ = SetTextColor(mem, cref(0xffffff));
+    txt_raw(mem, &br, ext, 0xffffff, font, fl);
+    let _ = SetBkMode(mem, BACKGROUND_MODE(obk as u32));
+    SelectObject(mem, oldf);
+    SelectObject(mem, oldb);
+    // 灰底 → alpha 位图：|lum-128|*2 为 alpha，亮于灰=白字、暗于灰=黑描边，预乘。
+    {
+        let px = bits as *mut u32;
+        for i in 0..(w * h) as usize {
+            let v = *px.add(i);
+            let r8 = ((v >> 16) & 0xff) as i32;
+            let g8 = ((v >> 8) & 0xff) as i32;
+            let b8 = (v & 0xff) as i32;
+            let lum = r8.max(g8).max(b8);
+            let d = (lum - 128).abs() * 2;
+            let a = d.clamp(0, 255) as u32;
+            *px.add(i) = if lum >= 128 {
+                (a << 24) | (a << 16) | (a << 8) | a
+            } else {
+                a << 24
+            };
+        }
+    }
+    BADGES.with(|m| {
+        let mut t = m.borrow_mut();
+        if t.len() >= 128 {
+            for (_, b) in t.drain() {
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+        }
+        t.insert(key, dib);
+    });
+    Some((dib, w, h))
+}
+
+/// 本帧是不是条带帧（paint_grid 开头置位）。文字瓷砖层据此决定
+/// 新串要不要现烘瓷砖：滑动中一律直接排，瓷砖留给静止帧慢慢攒。
+thread_local! {
+    static BAND_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 本帧是否条带帧（见 `BAND_FRAME`）。
+fn band_frame_on() -> bool {
+    BAND_FRAME.with(|c| c.get())
 }
 
 /// `band` 是这一帧新露出来的那一条：给了它的帧，整屏格子沿用后备位图里搬过来的那一份，
@@ -12960,6 +13097,10 @@ unsafe fn paint_grid(
     if !cards(s) {
         band = None;
     }
+    // 条带帧标记给文字瓷砖层：滑动中的名字/尺寸全是头一回见的新串，现烘瓷砖
+    // （建位图+建 DC+存表）比直接排字贵一倍多，而这份缓存要等回滚到同一格才用得上。
+    // 直接画的像素与瓷砖路径逐位一致（瓷砖本身就是这么排出来的）。
+    BAND_FRAME.with(|c| c.set(band.is_some()));
     // 条带帧：静态区（影边、目录树条）从墙重铺整块，再让格子循环把压在上面的格子
     // 整卡重画。铺的是"这一帧该有的墙"，所以搬错的影、树像素不会残留。
     if band.is_some() {
@@ -13530,20 +13671,30 @@ unsafe fn paint_grid(
                     if tw > 0 && th > 0 && tw + 4 <= d.right - d.left && th + 2 <= bot - d.top {
                         let x0 = (d.left + d.right - tw) / 2;
                         let y0 = bot - th - 2;
-                        let br = RECT { left: x0, top: y0, right: x0 + tw, bottom: y0 + th };
                         let fl = DT_CENTER | DT_SINGLELINE | DT_TOP;
                         // 描边跟着字号走：字调大了，黑边还得包得住，不然白字压在浅图上就散了。
                         let o = (a.th.badge_px as f64 * 0.13).round().max(1.0) as i32;
-                        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (o, o)] {
-                            let sh = RECT {
-                                left: br.left + dx,
-                                top: br.top + dy,
-                                right: br.right + dx,
-                                bottom: br.bottom + dy,
-                            };
-                            txt(hdc, &sh, &ext, 0x000000, a.font_badge, fl);  // 门禁放行：徽标文字的描边影，跟着字号走的画法用黑，不是界面取色
+                        // 格式戳烘成带 alpha 的小位图缓存（键=扩展名+尺寸+描边色）：
+                        // 一帧几十次的六遍排字（描边五遍+正文一遍）收成一次 AlphaBlend。
+                        // 烘不出（内存吃紧）退回逐遍现排，像素口径不变。
+                        let color = a.look.badge_color();
+                        if let Some((bmp, bw, bh)) =
+                            badge_bmp(hdc, &ext, a.font_badge, tw, th, o, color)
+                        {
+                            glass::scratch_blit(hdc, x0 - o - 1, y0 - o - 1, bw, bh, bmp);
+                        } else {
+                            let br = RECT { left: x0, top: y0, right: x0 + tw, bottom: y0 + th };
+                            for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (o, o)] {
+                                let sh = RECT {
+                                    left: br.left + dx,
+                                    top: br.top + dy,
+                                    right: br.right + dx,
+                                    bottom: br.bottom + dy,
+                                };
+                                txt(hdc, &sh, &ext, 0x000000, a.font_badge, fl);  // 门禁放行：徽标文字的描边影，跟着字号走的画法用黑，不是界面取色
+                            }
+                            txt(hdc, &br, &ext, a.look.badge_color(), a.font_badge, fl);
                         }
-                        txt(hdc, &br, &ext, a.look.badge_color(), a.font_badge, fl);
                     }
                 }
             }

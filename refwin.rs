@@ -137,6 +137,12 @@ impl Face {
 
 static FACE: Mutex<Option<Face>> = Mutex::new(None);
 
+/// 宿主（主窗口）此刻的皮肤名。画布这扇自己的标题条/说明卡走 set_strip 喂来的
+/// 钉死色，但右键菜单要走整套 `ui::menu::draw_panel`，得有一份 `Theme`——
+/// 原来它自己拿 `default_name()` 现算，主窗换过皮肤后菜单就落回出厂那套脸，
+/// 字色和全软件读成两套（他 2026-11-08 报"字色不统一"时带出来的）。
+static SKIN: Mutex<Option<String>> = Mutex::new(None);
+
 struct Card {
     id: usize,
     /// 剪贴板贴进来的那张没有路径
@@ -278,7 +284,10 @@ fn state() -> &'static Mutex<Option<State>> {
 }
 
 fn theme_of(dpi: i32) -> crate::theme::Theme {
-    crate::theme::Theme::new(&crate::theme::default_name(), "", dpi as f64 / 96.0)
+    // 宿主喂过皮肤名就用宿主那份（菜单的字/底跟全软件同一张脸）；
+    // 还没喂过（直接命令行起画布）才落回出厂默认。
+    let name = SKIN.lock().unwrap().clone().unwrap_or_else(crate::theme::default_name);
+    crate::theme::Theme::new(&name, "", dpi as f64 / 96.0)
 }
 
 /// 玻璃版标题条：和主窗顶条同一张脸。画布这扇原来自己从皮肤主色推（条底会是那枚
@@ -322,14 +331,18 @@ fn strip_h(dpi: i32) -> i32 {
 /// 宿主每画一次主窗口的标题栏就把那套取色喂过来：换肤、换缩放，画布这条跟着变，
 /// 不再自己定一套深灰。一个值都没变就当没事发生 —— 这句每重画一次主窗口都会叫，
 /// 画布不能跟着一直推面。
-pub fn set_strip(st: crate::theme::Strip, face: Face) {
+pub fn set_strip(st: crate::theme::Strip, face: Face, skin: &str) {
     {
         let mut g = STRIP.lock().unwrap();
-        if *g == Some(st) && *FACE.lock().unwrap() == Some(face) {
+        let same = *g == Some(st)
+            && *FACE.lock().unwrap() == Some(face)
+            && SKIN.lock().unwrap().as_deref() == Some(skin);
+        if same {
             return;
         }
         *g = Some(st);
         *FACE.lock().unwrap() = Some(face);
+        *SKIN.lock().unwrap() = Some(skin.to_string());
     }
     if let Some(h) = hwnd_of() {
         unsafe { push(h) };
