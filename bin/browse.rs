@@ -22364,6 +22364,40 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     if band.is_none() && covers {
         g.seam_dirty = false;
     }
+    // 浮在网格上的栏（左栏/树/底坞）：它们的玻璃面**盖在格子上面**，而
+    // only_grid 帧（心跳收图、走光续帧）只重画格子不重画栏面——卡片直接
+    // 画到栏面**上面**，栏面里就留下一块卡片形状的洞（间歇出现的白块/色块）。
+    // 这一帧重画的格子若压在浮栏下，把相交那截的栏面按同一套绘制重贴一遍
+    // （元素多画一遍像素一致），面回到卡片上面。
+    if only_grid && !band.is_some() {
+        let painted = grid_skip.as_ref().map(|sk| *sk).unwrap_or(z.grid);
+        let floaters = [
+            (s.layout.left.float(), z.rail),
+            (true, z.tree),
+            (s.layout.bottom.float(), z.bar),
+        ];
+        for (flt, pr) in floaters {
+            if !flt || pr.right <= pr.left || pr.bottom <= pr.top || !cross(&painted, &pr) {
+                continue;
+            }
+            let inter = RECT {
+                left: painted.left.max(pr.left),
+                top: painted.top.max(pr.top),
+                right: painted.right.min(pr.right),
+                bottom: painted.bottom.min(pr.bottom),
+            };
+            let keepc = clip(mem, &pr);
+            if pr == z.rail {
+                paint_rail(mem, &mut g, &z, &st_bar);
+            } else if pr == z.tree {
+                paint_tree(mem, &mut g, &z, &st_tree);
+            } else {
+                paint_bar(mem, &mut g, &st_bar);
+            }
+            let _ = RestoreDC(mem, keepc);
+            let _ = inter;
+        }
+    }
     // 条带帧只搬了网格那一块：压在网格上的**栏落地影**跟着一起搬了位，而栏本体
     // 这一帧不重画。画完网格把影按原矩形重贴一遍——用的就是整窗帧同一张环形
     // 烘焙位图（`shadow_clip` 的缓存），只走 AlphaBlend，不经过模糊/合成入口，
