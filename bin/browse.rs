@@ -1342,6 +1342,9 @@ struct App {
     crumb_hot: Option<usize>,
     /// 上一帧动画脏区带：下一帧的带子 = 上帧 ∪ 本帧，动画收尾清空。
     anim_dirty_prev: Option<RECT>,
+    /// 上一帧网格左缘（客户区 x）。左栏推开网格的布局（L.left.float=false）
+    /// 展开帧里网格逐帧平移，横向 ScrollDC 的位移 = 本帧左缘 - 上帧左缘。
+    grid_prev_left: i32,
     /// 这一帧是左栏摊开/收起的布局动画帧：脏区已经按栏带收窄，允许局部重绘。
     rail_pane: bool,
     /// 这一帧是目录树节点展开/收起：脏区就是树浮片那一块，允许局部重绘。
@@ -2506,6 +2509,7 @@ fn app() -> &'static Mutex<App> {
             crumb_ui: ui::control::Ui::new(),
             crumb_hot: None,
             anim_dirty_prev: None,
+            grid_prev_left: 0,
             rail_pane: false,
             tree_pane: false,
             disp_cache: (0usize, false, Vec::new()),
@@ -21891,6 +21895,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 左栏正在摊开/收起（`rail_t` 处于中间态）本身就是布局在动：这一段的任何窄脏区
     // 都可以按局部帧画。`rail_pane` 只补"落定那一拍"（`rail_t` 已到 0/1、带子还没刷）。
     let rail_anim = g.rail_t > 0.0 && g.rail_t < 1.0;
+    // 非浮栏布局（栏推开网格）：展开帧里整个网格逐帧平移，位移 = 本帧左缘 - 上帧左缘。
+    let rail_push = rail_anim && !s.layout.left.float();
+    let grid_dx = if rail_push { z.grid.left - g.grid_prev_left } else { 0 };
     let pane_req = rail_anim || g.rail_pane || g.tree_pane;
     g.rail_pane = false;
     g.tree_pane = false;
@@ -21911,8 +21918,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && g.ren_edit.is_none()
         && g.pop_dy == 0
         && g.pop_dy_tree == 0
-        && (ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
-            <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100
+        && (((ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
+            <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100)
+            || rail_anim)
         && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
     // 底图刚作废/重建（尺寸或皮肤/布局签名变了）：这一帧强制整窗重画，帧尾把成品
     // 抄回 base。条带/局部快路这一刻都不能接——base 是空的，接了下一帧悬停就从
@@ -22247,11 +22255,13 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 但 ScrollDC 的搬运范围只有 z.grid，更新矩形比它大的那几条边（右侧那条滚动槽、
     // 滑块贴着框线的那一条）没人搬、也没人补：旧滑块会原地留着，看着就是滑块
     // 拖出一条残影。这几条按窗口坐标贴回同一层底图，滑块在 paint_grid 末尾重画。
-    if band.is_none() && !hover_frame {
+    if band.is_none() && !hover_frame && !rail_push {
         // 整窗只有底图这一层：栏下、菜单下、列表空白都是同一条 `sf.bg`，没有第二层。
         // 左栏展开帧也走这里：地面把带子里的卡片连影子一起重置，之后的格子重画
         // 恢复卡片、面板段的 body_shadow 重画栏影——三步是一套，缺一步就
         // 影子累积或发白（今天两刀各错过一头，已实测）。
+        // 非浮栏布局（rail_push）例外：网格整体在平移，地面只铺墙条（sides
+        // 分支），卡片由 ScrollDC 平移、格子本帧一个都不重画。
         let under = if full { rc } else { rd };
         ground_paste(mem, &under, rc.right - rc.left, rc.bottom - rc.top, &s);
     } else {
@@ -22268,6 +22278,19 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
                 ground_paste(mem, &r, rc.right - rc.left, rc.bottom - rc.top, &s);
             }
         }
+    }
+    // 非浮栏布局的展开帧：网格整体平移 grid_dx 像素——已画内容用 ScrollDC
+    // 平移（卡片连影子一起挪，一格都不用重画），让出来的窄条由地面墙条和
+    // paint_grid 的跳格补。
+    if rail_push && grid_dx != 0 {
+        let gw = z.grid.right - z.grid.left;
+        let span = RECT {
+            left: z.grid.left.min(g.grid_prev_left),
+            top: gz.top,
+            right: z.grid.right.max(g.grid_prev_left + gw),
+            bottom: gz.bottom,
+        };
+        let _ = ScrollDC(mem, grid_dx, 0, Some(&span), Some(&span), None, None);
     }
     let ground_us = t_ground.elapsed().as_micros();
     let live_pt = g.pt;
@@ -22311,7 +22334,20 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         g.fresh = keep;
         draw
     };
-    let grid_skip = if full { None } else { Some(ur) };
+    // 非浮栏展开帧：网格被 ScrollDC 平移过了，格子本身不用重画——但**栏的
+    // 落地影**落在左缘第一二列身上，每帧要"恢复卡片 + 重叠影"，不恢复就是
+    // 影子逐帧累积发黑（实测）。paint 区 = 栏矩形外扩一圈影 reach，只让
+    // 这两列格子重画，其余整格跳过。
+    let grid_skip = if rail_push {
+        // 影的可见范围 ≈ dy+blur ≈ 60 设计像素（alpha 1-10/255 的尾巴不可见），
+        // 圈 60 就够；shadow_reach 的 190px 数学外扩会把 3-4 列格子圈进重画区，
+        // 悬停帧掉到 20fps。
+        Some(inflate_rect(z.rail, (60.0 * s.scale).round() as i32))
+    } else if full {
+        None
+    } else {
+        Some(ur)
+    };
     paint_grid(mem, &mut g, &z, &st_grid, band.as_ref(), grid_skip.as_ref(), &new_cells, &force);
     // 没走条带、而且更新区盖住整张网格 = 缝里那截墙这一帧全画过了，跳缝的账清零。
     if band.is_none() && covers {
@@ -22809,6 +22845,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     g.scroll = scroll_target;
     g.paint_ok = !only_grid || !fresh;
     g.first_paint = false;
+    // 网格左缘记给下一帧：非浮栏布局的展开帧靠"本帧左缘 - 上帧左缘"算平移量。
+    g.grid_prev_left = z.grid.left;
     drop(g);
 }
 
@@ -30121,6 +30159,11 @@ fn dirty_band(
         // 根本不在栏子底下，一帧白花四五毫秒。
         let rail_max = z.rail.left + (118.0 * k).round() as i32 + m;
         union_rect(&mut d, RECT { right: rail_max, ..z.rail });
+        // 非浮栏布局：栏宽一变整个网格平移（render_into 里 ScrollDC 承担平移
+        // 本身），失效区带上整个网格，平移后的格子才有帧来画。
+        if z.grid.left > z.rail.right - 2 {
+            union_rect(&mut d, z.grid);
+        }
         // 目录树浮着的时候，它现在锚在栏右缘 + `POP_GAP`，栏宽一动树就跟着左右挪：
         // 每帧整块树都得重画，旧位置与新位置只差几像素，`m` 这一圈正好兜住
         // （`anim_dirty_prev` 还会把上一帧的带子再并进来）。以前树是钉死的，
