@@ -21830,6 +21830,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         right: upd.right.min(rc.right),
         bottom: upd.bottom.min(rc.bottom),
     };
+    // 失效区的**原始**矩形（full 分支会把 ur 重置成整窗，这里先留一份）：
+    // 它整个落在 zoom 带子里 = 这一帧是纯悬停补间帧，网格才允许跳格。
+    // 换视图/换目录这类状态变化的整窗帧（失效区=整窗）绝不跳——格子的
+    // 内容真的变了，跳了就是"文件列表清空"。
+    let upd0 = ur;
     // 成品底图 `base` 的作废代号：尺寸之外再并上皮肤/背景签名 + 缩放。换皮肤（底色/布局
     // 一起换）、改缩放时底图里装的是旧成品，悬停帧会把它拷回屏上（换皮肤残留旧背景的
     // 前科），所以代号一变就把 base 作废重建，并强制本帧整窗重画（见 full）。
@@ -22310,12 +22315,14 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // （图标块∪气泡±余量）压着的格子要重画（气泡/影子落在这几格上）。
     // 整片网格陪画是悬停帧 70-90ms 的大头，跳掉后悬停帧回到 30 帧档。
     // 只在整窗帧生效；条带/局部帧各有自己的 skip。
-    let zoom_grid_skip = if full && g.zoom.tail() {
-        let mut hv: Option<RECT> = None;
-        if let Some(r) = g.zoom.prev_band() {
-            union_rect(&mut hv, inflate_rect(r, (40.0 * s.scale).round() as i32));
-        }
-        hv
+    let zoom_band_inf = g.zoom.prev_band().map(|r| inflate_rect(r, (40.0 * s.scale).round() as i32));
+    let zoom_grid_skip = if full
+        && g.zoom.tail()
+        && zoom_band_inf
+            .as_ref()
+            .is_some_and(|b| within(&upd0, b))
+    {
+        zoom_band_inf
     } else {
         None
     };
