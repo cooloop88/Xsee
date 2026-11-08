@@ -7063,13 +7063,10 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
             popup: gp.pane_solid,
             off: gp.ink4,
             sep: gp.tint(gp.pane_solid, 0.10),
-                menu_row: theme::popup_row(s),
+            menu_row: theme::popup_row(s),
         },
         &s.name,
     );
-    // 悬浮窗那几扇的右键菜单也是自绘玻璃了（2026-11-08）：当下主题递一份过去，
-    // 菜单行字跟这扇同一支笔。换肤、调字号，下一次推面就带上。
-    xsee_host::floatwin::set_theme(s);
 }
 
 /// ☰ 那一列顶层菜单在 `Ui` 表里的 id 段。行号再加在这上面，
@@ -21830,11 +21827,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         right: upd.right.min(rc.right),
         bottom: upd.bottom.min(rc.bottom),
     };
-    // 失效区的**原始**矩形（full 分支会把 ur 重置成整窗，这里先留一份）：
-    // 它整个落在 zoom 带子里 = 这一帧是纯悬停补间帧，网格才允许跳格。
-    // 换视图/换目录这类状态变化的整窗帧（失效区=整窗）绝不跳——格子的
-    // 内容真的变了，跳了就是"文件列表清空"。
-    let upd0 = ur;
     // 成品底图 `base` 的作废代号：尺寸之外再并上皮肤/背景签名 + 缩放。换皮肤（底色/布局
     // 一起换）、改缩放时底图里装的是旧成品，悬停帧会把它拷回屏上（换皮肤残留旧背景的
     // 前科），所以代号一变就把 base 作废重建，并强制本帧整窗重画（见 full）。
@@ -21899,9 +21891,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 左栏正在摊开/收起（`rail_t` 处于中间态）本身就是布局在动：这一段的任何窄脏区
     // 都可以按局部帧画。`rail_pane` 只补"落定那一拍"（`rail_t` 已到 0/1、带子还没刷）。
     let rail_anim = g.rail_t > 0.0 && g.rail_t < 1.0;
-    // 悬停态不走局部帧：底坞/左栏浮在网格上，面和落地影都采身前卡片的糊影，
-    // base 拷回+静音的局部帧在真皮肤上叠出黑影/色块（他 2026-11-08 实测）。
-    // 悬停补间帧照旧整窗重画，省帧成本靠下面 full+zoom.tail() 的网格跳格。
     let pane_req = rail_anim || g.rail_pane || g.tree_pane;
     g.rail_pane = false;
     g.tree_pane = false;
@@ -21922,9 +21911,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && g.ren_edit.is_none()
         && g.pop_dy == 0
         && g.pop_dy_tree == 0
-        && ((ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
+        && (ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
             <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100
-            || rail_anim)
         && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
     // 底图刚作废/重建（尺寸或皮肤/布局签名变了）：这一帧强制整窗重画，帧尾把成品
     // 抄回 base。条带/局部快路这一刻都不能接——base 是空的，接了下一帧悬停就从
@@ -22261,7 +22249,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 拖出一条残影。这几条按窗口坐标贴回同一层底图，滑块在 paint_grid 末尾重画。
     // 左栏展开帧不铺地面：栏浮在网格上，面是身前卡片上的半透明纱——地面把
     // 带子里的卡片糊成墙，纱再叠上去就是发白的"收缩"，带子里没被栏盖住的
-    // 卡片也被抹成空白（用户报的空白色块）。展开帧只铺网格外的墙条，格子
+    // 卡片也被抹成空白（他实测的空白色块）。展开帧只铺网格外的墙条，格子
     // 保持原样（卡片没动过），栏面在它们身上现合成。
     if band.is_none() && !hover_frame && !rail_anim {
         // 整窗只有底图这一层：栏下、菜单下、列表空白都是同一条 `sf.bg`，没有第二层。
@@ -22310,47 +22298,12 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 不跳才是大头。
     // 这一帧要越过条带判据整卡重画的"刚到的格子"：只取更新矩形盖得到的那些，
     // 盖不到的留在表里，等那一帧的脏区把它们带进来（见 `anim_tick` 的并入）。
-    // 左栏展开中的网格收窄：展开期间格子全是静止的（悬停上浮那两格除外），栏的
-    // 磨砂采的是它们身后的像素——内容不变，重画出来也是同一个样子。脏区带被树/
-    // 悬停撑大时，skip 若照抄 ur 会把整片网格拖进来陪画（实测 46ms/帧）。收到
-    // 悬停两格，一帧省下几十毫秒；刚到的缩略图按同一份 skip 算，落不进的留在
-    // fresh 里等下一帧，不会丢。
-    // 悬停补间的整窗帧：格子全静止（图标缩放不挪格子），只有 zoom 带子
-    // （图标块∪气泡±余量）压着的格子要重画（气泡/影子落在这几格上）。
-    // 整片网格陪画是悬停帧 70-90ms 的大头，跳掉后悬停帧回到 30 帧档。
-    // 只在整窗帧生效；条带/局部帧各有自己的 skip。
-    let zoom_band_inf = g.zoom.prev_band().map(|r| inflate_rect(r, (40.0 * s.scale).round() as i32));
-    let zoom_grid_skip = if full
-        && g.zoom.tail()
-        && zoom_band_inf
-            .as_ref()
-            .is_some_and(|b| within(&upd0, b))
-    {
-        zoom_band_inf
-    } else {
-        None
-    };
-    // 左栏展开帧**不能**收窄网格：栏的落地影每帧都往带子里的格子上叠，
-    // 跳过恢复就是影子逐帧累积成黑块（他 2026-11-08 实测）。带子里就
-    // 12 来格，整带重画 21-25ms，本来就在 30 帧档。
-    let grid_skip = if zoom_grid_skip.is_some() {
-        // 悬停整窗帧：网格只画 zoom 带子压着的那几格，其余整格跳过。
-        zoom_grid_skip
-    } else if full {
-        None
-    } else {
-        Some(ur)
-    };
     let new_cells: HashSet<usize> = {
         let mut draw = HashSet::new();
         let mut keep = HashSet::new();
         for &i in g.fresh.iter() {
             let r = g.cell_rect(i, z.grid);
-            let hit = match grid_skip.as_ref().or(zoom_grid_skip.as_ref()) {
-                None => true,
-                Some(sk) => cross(&r, sk),
-            };
-            if hit {
+            if full || cross(&r, &ur) {
                 draw.insert(i);
             } else {
                 keep.insert(i);
@@ -22359,44 +22312,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         g.fresh = keep;
         draw
     };
+    let grid_skip = if full { None } else { Some(ur) };
     paint_grid(mem, &mut g, &z, &st_grid, band.as_ref(), grid_skip.as_ref(), &new_cells, &force);
     // 没走条带、而且更新区盖住整张网格 = 缝里那截墙这一帧全画过了，跳缝的账清零。
     if band.is_none() && covers {
         g.seam_dirty = false;
-    }
-    // 浮在网格上的栏（左栏/树/底坞）：它们的玻璃面**盖在格子上面**，而
-    // only_grid 帧（心跳收图、走光续帧）只重画格子不重画栏面——卡片直接
-    // 画到栏面**上面**，栏面里就留下一块卡片形状的洞（间歇出现的白块/色块）。
-    // 这一帧重画的格子若压在浮栏下，把相交那截的栏面按同一套绘制重贴一遍
-    // （元素多画一遍像素一致），面回到卡片上面。
-    if only_grid && !band.is_some() {
-        let painted = grid_skip.as_ref().map(|sk| *sk).unwrap_or(z.grid);
-        let floaters = [
-            (s.layout.left.float(), z.rail),
-            (true, z.tree),
-            (s.layout.bottom.float(), z.bar),
-        ];
-        for (flt, pr) in floaters {
-            if !flt || pr.right <= pr.left || pr.bottom <= pr.top || !cross(&painted, &pr) {
-                continue;
-            }
-            let inter = RECT {
-                left: painted.left.max(pr.left),
-                top: painted.top.max(pr.top),
-                right: painted.right.min(pr.right),
-                bottom: painted.bottom.min(pr.bottom),
-            };
-            let keepc = clip(mem, &pr);
-            if pr == z.rail {
-                paint_rail(mem, &mut g, &z, &st_bar);
-            } else if pr == z.tree {
-                paint_tree(mem, &mut g, &z, &st_tree);
-            } else {
-                paint_bar(mem, &mut g, &st_bar);
-            }
-            let _ = RestoreDC(mem, keepc);
-            let _ = inter;
-        }
     }
     // 条带帧只搬了网格那一块：压在网格上的**栏落地影**跟着一起搬了位，而栏本体
     // 这一帧不重画。画完网格把影按原矩形重贴一遍——用的就是整窗帧同一张环形
@@ -22752,11 +22672,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 成品底图快照：整窗这一帧已经画完（栏面、正文、网格、弹层、对话框、过纱、实边
     // 全部落定），趁气泡还没落笔，把 `mem` 整张抄进 `base`。气泡属于悬停反馈，
     // 不许进底图；下一帧悬停就从这张的对应块拷回，栏面不再参与合成。
-    // base 里**永远不许出现放大到一半的图标**：悬停换钮那一帧整窗重画时旧图标
-    // 还在缩，此刻把成品抄进 base，之后局部帧从 base 拷回的就是一枚过期的大图标，
-    // 和正在缩的小图标叠在一起（一大一小）。悬停在场就沿用旧 base——栏面在悬停
-    // 期间是静止的，旧的那份就是对的；悬停收场后的第一个整窗帧再刷新。
-    if BASE_FAST && full && !g.zoom.tail() {
+    if BASE_FAST && full {
         if let Some((bb, w, h)) = &g.base {
             let bdc = CreateCompatibleDC(Some(mem));
             let ob = SelectObject(bdc, HGDIOBJ(bb.0));
@@ -23281,12 +23197,6 @@ unsafe fn anim_tick(hwnd: HWND) {
         g.pill_to = pill_goal;
         g.pill_t = 0.0;
         g.pill_now = g.pill_from;
-        // 顶条布局变了（换目录/面包屑伸缩/查找胶囊回缩），导航钮全体跟着挪位。
-        // base 里的顶条还是旧位：悬停局部帧从 base 拷回就是一排旧位鬼影，
-        // 和新位放大图标叠在一起（一大一小）。作废重拍，下一帧整窗刷新回填。
-        if let Some((old, _, _)) = g.base.take() {
-            let _ = DeleteObject(HGDIOBJ(old.0));
-        }
     }
     let pill_moving = g.pill_to > 0 && g.pill_t < 1.0;
     if pill_moving {
@@ -23765,8 +23675,6 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         return;
     }
     let mut need = false;
-    // 悬停换钮的窄失效带（见下面 hover_btn 分支）：旧带子 ∪ 新钮周边。
-    let mut hover_band: Option<RECT> = None;
     // 右键弹层：扫过带 ▸ 的行就展开子层，鼠标一动就重绘让高亮跟手。
     // 独立浮层菜单开着时不走这一段：菜单自己有窗口、有捕获，主窗一律不动。
     if g.ctx_at.is_some() && !g.ctx_pop_open {
@@ -23931,20 +23839,7 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         };
         if hb != g.hover_btn {
             g.hover_btn = hb;
-            // 悬停换钮只脏两块：上一枚扫过的带子（放大块∪气泡）∪ 指针周边
-            // （新钮就在这一带）。原来 need→refresh(None) 整窗：一帧 70-90ms，
-            // 还会把缩到一半的图标抄进 base（一大一小叠图的根源）。
-            let mut d = g.zoom.band();
-            let hm = (90.0 * g.th.scale).round() as i32;
-            union_rect(
-                &mut d,
-                RECT { left: x - hm, top: y - hm, right: x + hm, bottom: y + hm },
-            );
-            hover_band = d;
-            // 缩放补间要帧节拍：指针从网格直接进底坞时，卡片上浮那颗钟可能刚
-            // 收掉——不挂钟，zoom 的行停在半途，旧图标缩不回去、新图标长不到
-            // 顶，气泡也挂在半空（一大一小叠图的另一半成因）。
-            start_anim(hwnd);
+            need = true;
         }
         // 面包屑的悬停：压着哪一段字就提亮那一段 —— 这一条是可以点的。
         let ch = g.crumb_ui.id_at(x, y);
@@ -23986,9 +23881,6 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         SetCursor(Some(cur));
     }
     drop(g);
-    if let Some(r) = hover_band {
-        invalidate(hwnd, &r);
-    }
     if need {
         refresh(hwnd);
     }
@@ -30249,15 +30141,10 @@ fn dirty_band(
             union_rect(&mut d, inflate_rect(r, m.max(slide)));
         }
     }
-    // 存回的必须是**本帧自己的**带子（并 prev 之前那份）：prev 的语义是"上一帧
-    // 扫到哪儿"，两帧并集正好兜住快速移动的中间地带。以前把并集存回去，一次
-    // 横跨屏幕的悬停变化就把大矩形永久粘在带子里——左栏展开的每帧都继承一整个
-    // 1379 宽的脏区，65 张静止卡片陪着重画（实测 75ms/帧、13fps）。
-    let cur = d;
     if let Some(p) = g.anim_dirty_prev {
         union_rect(&mut d, p);
     }
-    g.anim_dirty_prev = cur;
+    g.anim_dirty_prev = d;
     d
 }
 
@@ -30608,33 +30495,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 新图少于一把就只脏那几格；再多才整片网格重画一次。
                 // 阈值从 8 提到 28：一屏看得见 30 来格，收图那阵子一次到齐的常常就
                 // 是这么一把——走整片会把滚动条带快路径作废（白付一次全网格重画）。
-                // 一张新图都没有时是走光续帧（wants_thumb 的可见待生成格）：
-                // 只脏那几格——以前 cells 空就整片 grid_stale+refresh_grid，
-                // 目录里有一张永远解不出的图时，心跳每 60 毫秒把整片网格
-                // 重画一遍（一帧 70–90 毫秒），悬停动效全被它打成间歇抽帧。
-                let cells: Vec<RECT> = if full {
-                    Vec::new()
-                } else if fresh_cells.len() > 28 {
-                    Vec::new()
-                } else if !fresh_cells.is_empty() {
+                let cells: Vec<RECT> = if !full && fresh_cells.len() <= 28 {
                     let g = app().lock().unwrap();
                     fresh_cells.iter().map(|i| g.cell_rect(*i, z.grid)).collect()
                 } else {
-                    let g = app().lock().unwrap();
-                    let (a, b) = g.range(z.grid);
-                    (a..b)
-                        .filter(|&i| {
-                            g.entries.get(i).is_some_and(|e| e.is_image)
-                                && !g.thumbs.contains_key(&i)
-                        })
-                        .map(|i| g.cell_rect(i, z.grid))
-                        .collect()
+                    Vec::new()
                 };
                 let mut g = app().lock().unwrap();
                 g.queue_visible(z.grid);
                 // 整片重画时在位图上留下过时格子，下一帧别拿它当条带搬；
-                // 只补几格的话位图是新的，滚动条带照旧。走光续帧同走"只补几格"。
-                if cells.is_empty() && !fresh_cells.is_empty() {
+                // 只补几格的话位图是新的，滚动条带照旧。
+                if cells.is_empty() {
                     g.grid_stale = true;
                 }
                 drop(g);

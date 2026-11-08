@@ -85,9 +85,6 @@ pub struct Sheet {
     rows: Vec<Row>,
     boxes: Vec<(u64, RECT)>,
     band: Option<RECT>,
-    /// 上一帧的带子：`begin` 清 band 时挪到这里不清丢。渲染侧（网格跳格）
-    /// 在本帧 `hook` 重推之前就要读"上一帧扫到哪儿"，读的是这份。
-    prev_band: Option<RECT>,
     dt: f64,
     /// 帧号：[`Sheet::begin`] 每帧加一。
     stamp: u64,
@@ -141,7 +138,6 @@ impl Default for Sheet {
             rows: Vec::new(),
             boxes: Vec::new(),
             band: None,
-            prev_band: None,
             dt: 0.0,
             landed: false,
             stamp: 0,
@@ -159,7 +155,6 @@ impl Sheet {
     /// 那一笔抹掉，落位最后一帧就没人补，屏幕上停在半截气泡上（和左栏 `rail_settle` 同一个坑）。
     pub fn begin(&mut self, dt: f64) {
         self.dt = dt;
-        self.prev_band = self.band.take();
         self.band = None;
         self.landed = false;
         self.pending_tip = None;
@@ -247,13 +242,6 @@ impl Sheet {
     /// 上一笔画的时候扫过的整块（放大到顶的图标块 ∪ 气泡）。动画拍算脏区读它。
     pub fn band(&self) -> Option<RECT> {
         self.band
-    }
-
-    /// 渲染侧用的带子：本帧 `hook` 还没跑时给上一帧的，跑过之后给本帧的。
-    /// 网格跳格在 `paint_grid`（先于各栏的 `hook`）里读，拿到的是上一帧的
-    /// 扫过区——正是"哪些格子被气泡/放大图标压着"的那一份。
-    pub fn prev_band(&self) -> Option<RECT> {
-        self.prev_band.or(self.band)
     }
 
     /// 每帧起笔前清掉上一帧记下的气泡。`begin()` 只在动画拍被调，整窗重绘
