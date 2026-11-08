@@ -23236,6 +23236,12 @@ unsafe fn anim_tick(hwnd: HWND) {
         g.pill_to = pill_goal;
         g.pill_t = 0.0;
         g.pill_now = g.pill_from;
+        // 顶条布局变了（换目录/面包屑伸缩/查找胶囊回缩），导航钮全体跟着挪位。
+        // base 里的顶条还是旧位：悬停局部帧从 base 拷回就是一排旧位鬼影，
+        // 和新位放大图标叠在一起（一大一小）。作废重拍，下一帧整窗刷新回填。
+        if let Some((old, _, _)) = g.base.take() {
+            let _ = DeleteObject(HGDIOBJ(old.0));
+        }
     }
     let pill_moving = g.pill_to > 0 && g.pill_t < 1.0;
     if pill_moving {
