@@ -22319,53 +22319,52 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     }
     // 浮在网格上的栏（左栏/树/底坞）：玻璃面**盖在格子上面**，而 only_grid 帧
     // （心跳收图、走光续帧）只重画格子不重画栏面——卡片直接画到栏面**上面**，
-    // 栏面里留下一块卡片形状的洞。这一帧重画的格子若压在浮栏下，把相交那截
-    // 的栏面按同一套绘制重贴（元素多画一遍像素一致），面回到卡片上面。
+    // 栏面里留下一块卡片形状的洞；且格子重画不带**栏的落地影**，影被擦掉后
+    // 无人恢复（用户实测：阴影整段消失）。重画区外扩一圈影 reach 才算碰到
+    // 浮栏，相交那截把影和面按整窗帧同一套恢复（元素多画一遍像素一致）。
     if only_grid && band.is_none() {
         let painted = grid_skip.as_ref().map(|sk| *sk).unwrap_or(z.grid);
+        let reach = glass::shadow_reach(s.scale);
         let floaters = [
             (s.layout.left.float(), z.rail),
             (true, z.tree),
             (s.layout.bottom.float(), z.bar),
         ];
         for (flt, pr) in floaters {
-            if !flt || pr.right <= pr.left || pr.bottom <= pr.top || !cross(&painted, &pr) {
+            if !flt || pr.right <= pr.left || pr.bottom <= pr.top {
                 continue;
             }
-            let keepc = clip(mem, &pr);
-            if pr == z.rail {
-                paint_rail(mem, &mut g, &z, &st_bar);
-            } else if pr == z.tree {
-                paint_tree(mem, &mut g, &z, &st_tree);
-            } else {
-                paint_bar(mem, &mut g, &st_bar);
-            }
-            let _ = RestoreDC(mem, keepc);
-        }
-    }
-    // 浮在网格上的栏（左栏/树/底坞）：它们的玻璃面**盖在格子上面**，而
-    // only_grid 帧（心跳收图、走光续帧）只重画格子不重画栏面——卡片直接
-    // 画到栏面**上面**，栏面里就留下一块卡片形状的洞（间歇出现的白块/色块，
-    // 用户截图实锤）。这一帧重画的格子若压在浮栏下，把相交那截的栏面按
-    // 同一套绘制重贴一遍（元素多画一遍像素一致），面回到卡片上面。
-    if only_grid && band.is_none() {
-        let painted = grid_skip.as_ref().map(|sk| *sk).unwrap_or(z.grid);
-        let floaters = [
-            (s.layout.left.float(), z.rail),
-            (true, z.tree),
-            (s.layout.bottom.float(), z.bar),
-        ];
-        for (flt, pr) in floaters {
-            if !flt || pr.right <= pr.left || pr.bottom <= pr.top || !cross(&painted, &pr) {
+            let zone = inflate_rect(pr, reach);
+            if !cross(&painted, &zone) {
                 continue;
             }
-            let keepc = clip(mem, &pr);
+            let inter = RECT {
+                left: painted.left.max(zone.left),
+                top: painted.top.max(zone.top),
+                right: painted.right.min(zone.right),
+                bottom: painted.bottom.min(zone.bottom),
+            };
+            let keepc = clip(mem, &inter);
             if pr == z.rail {
+                let rad = s
+                    .layout
+                    .left
+                    .radius_px(s.scale, pr.bottom - pr.top, Tokens::new(s.scale).radius_of())
+                    .max(1);
+                glass::body_shadow(mem, &pr, rad, glass::lift_px(s.scale));
                 paint_rail(mem, &mut g, &z, &st_bar);
-            } else if pr == z.tree {
-                paint_tree(mem, &mut g, &z, &st_tree);
-            } else {
+            } else if pr == z.bar {
+                if g.bar_main && g.dock_rect.right > g.dock_rect.left {
+                    let rad = s
+                        .layout
+                        .bottom
+                        .radius_px(s.scale, g.dock_rect.bottom - g.dock_rect.top, Tokens::new(s.scale).radius_of())
+                        .max(1);
+                    glass::body_shadow(mem, &g.dock_rect, rad, glass::lift_px(s.scale));
+                }
                 paint_bar(mem, &mut g, &st_bar);
+            } else {
+                paint_tree(mem, &mut g, &z, &st_tree);
             }
             let _ = RestoreDC(mem, keepc);
         }
