@@ -22249,9 +22249,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 拖出一条残影。这几条按窗口坐标贴回同一层底图，滑块在 paint_grid 末尾重画。
     if band.is_none() && !hover_frame {
         // 整窗只有底图这一层：栏下、菜单下、列表空白都是同一条 `sf.bg`，没有第二层。
-        // 左栏展开帧也必须铺：地面把带子里的卡片连影子一起重置，栏的落地影和
-        // 卡片影才不会逐帧叠加发黑（跳过地面=影子累积=回弹+黑块，已实测）。
-        // 整窗只有底图这一层：栏下、菜单下、列表空白都是同一条 `sf.bg`，没有第二层。
+        // 左栏展开帧也走这里：地面把带子里的卡片连影子一起重置，之后的格子重画
+        // 恢复卡片、面板段的 body_shadow 重画栏影——三步是一套，缺一步就
+        // 影子累积或发白（今天两刀各错过一头，已实测）。
         let under = if full { rc } else { rd };
         ground_paste(mem, &under, rc.right - rc.left, rc.bottom - rc.top, &s);
     } else {
