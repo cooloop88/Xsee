@@ -22259,7 +22259,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 但 ScrollDC 的搬运范围只有 z.grid，更新矩形比它大的那几条边（右侧那条滚动槽、
     // 滑块贴着框线的那一条）没人搬、也没人补：旧滑块会原地留着，看着就是滑块
     // 拖出一条残影。这几条按窗口坐标贴回同一层底图，滑块在 paint_grid 末尾重画。
-    if band.is_none() && !hover_frame {
+    // 左栏展开帧不铺地面：栏浮在网格上，面是身前卡片上的半透明纱——地面把
+    // 带子里的卡片糊成墙，纱再叠上去就是发白的"收缩"，带子里没被栏盖住的
+    // 卡片也被抹成空白（用户报的空白色块）。展开帧只铺网格外的墙条，格子
+    // 保持原样（卡片没动过），栏面在它们身上现合成。
+    if band.is_none() && !hover_frame && !rail_anim {
         // 整窗只有底图这一层：栏下、菜单下、列表空白都是同一条 `sf.bg`，没有第二层。
         let under = if full { rc } else { rd };
         ground_paste(mem, &under, rc.right - rc.left, rc.bottom - rc.top, &s);
