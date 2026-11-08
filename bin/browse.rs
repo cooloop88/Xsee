@@ -21951,7 +21951,14 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             z.tree,
             z.insp,
         ];
-        for r in panes {
+        for (pi, r) in panes.iter().enumerate() {
+            // 悬停帧（zoom 补间）不拷底坞/左栏这两块：它们浮在网格上，面是身前
+            // 卡片上的半透明纱，base 里那份"身后内容"是旧的——拷回来再叠半透明
+            // 面，就是一块旧卡片颜色的色块盖在缩略图框上。这两块的面走现合成
+            // （见下面 mute 的解封），base 拷回只留给坐在墙上不动的顶条/右栏。
+            if hover_req && (pi == 1 || pi == 2) {
+                continue;
+            }
             if r.right > r.left && r.bottom > r.top && cross(&ur, &r) {
                 pane_r.left = pane_r.left.min(ur.left.max(r.left));
                 pane_r.top = pane_r.top.min(ur.top.max(r.top));
@@ -22473,6 +22480,12 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             Tokens::new(s.scale).radius_of(),
         );
         // 左：一列图标。平时界面左边就只有这一条。
+        // 左栏/底坞浮在网格上：面是身前卡片上的半透明纱，base 里那份身后内容
+        // 是旧的，静音（走 base 拷回）会糊出旧色块。悬停帧里这两块的面解封
+        // 现合成，采的就是这一帧刚画好的网格。
+        if hover_frame && hit_rail {
+            glass::mute(false);
+        }
         let t_rail = std::time::Instant::now();
         if hit_rail {
             paint_rail(mem, &mut g, &z, &st_bar);
@@ -22487,6 +22500,10 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         }
         // 右：固定列（doc §4.3/§4.6）——底下只剩静态墙，模糊没有观感，
         // Pane 的 blur 归零；页签条 + 活动页（预览/分类/转换/搜图）。
+        // 右栏坐在墙上不动态，base 拷回的面是对的：重新静音。
+        if hover_frame {
+            glass::mute(true);
+        }
         if z.insp.right > z.insp.left {
             let a = &mut g;
         let t_insp = std::time::Instant::now();
@@ -22613,6 +22630,10 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         insp_us = t_insp.elapsed().as_micros();
         }
         // 下：操作坞（最先铺玻璃再排按钮）——它是最上一层，最后画，压住左右栏的影。
+        // 底坞同样浮在网格上：面解封现合成（同左栏）。
+        if hover_frame && hit_bar {
+            glass::mute(false);
+        }
         if hit_bar {
             let t_bar = std::time::Instant::now();
             paint_bar(mem, &mut g, &st_bar);
@@ -23896,6 +23917,10 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
                 RECT { left: x - hm, top: y - hm, right: x + hm, bottom: y + hm },
             );
             hover_band = d;
+            // 缩放补间要帧节拍：指针从网格直接进底坞时，卡片上浮那颗钟可能刚
+            // 收掉——不挂钟，zoom 的行停在半途，旧图标缩不回去、新图标长不到
+            // 顶，气泡也挂在半空（一大一小叠图的另一半成因）。
+            start_anim(hwnd);
         }
         // 面包屑的悬停：压着哪一段字就提亮那一段 —— 这一条是可以点的。
         let ch = g.crumb_ui.id_at(x, y);
