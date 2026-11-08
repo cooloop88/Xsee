@@ -22330,24 +22330,12 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     } else {
         None
     };
+    // 左栏展开帧**不能**收窄网格：栏的落地影每帧都往带子里的格子上叠，
+    // 跳过恢复就是影子逐帧累积成黑块（他 2026-11-08 实测）。带子里就
+    // 12 来格，整带重画 21-25ms，本来就在 30 帧档。
     let grid_skip = if zoom_grid_skip.is_some() {
         // 悬停整窗帧：网格只画 zoom 带子压着的那几格，其余整格跳过。
         zoom_grid_skip
-    } else if rail_anim && s.layout.left.float() {
-        // 展开中的网格收窄，**不分本帧是不是整窗**：整窗的成因往往是脏区带被
-        // 跨屏悬停变化/缩放衰减带撑过了 pane_frame 的 45% 线，网格本身照样
-        // 全是静止的（浮栏压着网格，格子的位置一个都不动），重画是纯浪费。
-        // 只留悬停上浮的两格；刚到的缩略图按同一份 skip 算，落不进的留在
-        // fresh 里等下一帧，不会丢。
-        let mut hv: Option<RECT> = None;
-        let mm = (40.0 * s.scale).round() as i32;
-        if g.hover != usize::MAX {
-            union_rect(&mut hv, inflate_rect(g.cell_rect(g.hover, z.grid), mm));
-        }
-        if g.card_off != usize::MAX {
-            union_rect(&mut hv, inflate_rect(g.cell_rect(g.card_off, z.grid), mm));
-        }
-        hv
     } else if full {
         None
     } else {
