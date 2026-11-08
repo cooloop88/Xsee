@@ -7063,10 +7063,13 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
             popup: gp.pane_solid,
             off: gp.ink4,
             sep: gp.tint(gp.pane_solid, 0.10),
-            menu_row: theme::popup_row(s),
+                menu_row: theme::popup_row(s),
         },
         &s.name,
     );
+    // 悬浮窗那几扇的右键菜单也是自绘玻璃了（2026-11-08）：当下主题递一份过去，
+    // 菜单行字跟这扇同一支笔。换肤、调字号，下一次推面就带上。
+    xsee_host::floatwin::set_theme(s);
 }
 
 /// ☰ 那一列顶层菜单在 `Ui` 表里的 id 段。行号再加在这上面，
@@ -22704,7 +22707,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 成品底图快照：整窗这一帧已经画完（栏面、正文、网格、弹层、对话框、过纱、实边
     // 全部落定），趁气泡还没落笔，把 `mem` 整张抄进 `base`。气泡属于悬停反馈，
     // 不许进底图；下一帧悬停就从这张的对应块拷回，栏面不再参与合成。
-    if BASE_FAST && full {
+    // base 里**永远不许出现放大到一半的图标**：悬停换钮那一帧整窗重画时旧图标
+    // 还在缩，此刻把成品抄进 base，之后局部帧从 base 拷回的就是一枚过期的大图标，
+    // 和正在缩的小图标叠在一起（一大一小）。悬停在场就沿用旧 base——栏面在悬停
+    // 期间是静止的，旧的那份就是对的；悬停收场后的第一个整窗帧再刷新。
+    if BASE_FAST && full && !g.zoom.tail() {
         if let Some((bb, w, h)) = &g.base {
             let bdc = CreateCompatibleDC(Some(mem));
             let ob = SelectObject(bdc, HGDIOBJ(bb.0));
@@ -23707,6 +23714,8 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         return;
     }
     let mut need = false;
+    // 悬停换钮的窄失效带（见下面 hover_btn 分支）：旧带子 ∪ 新钮周边。
+    let mut hover_band: Option<RECT> = None;
     // 右键弹层：扫过带 ▸ 的行就展开子层，鼠标一动就重绘让高亮跟手。
     // 独立浮层菜单开着时不走这一段：菜单自己有窗口、有捕获，主窗一律不动。
     if g.ctx_at.is_some() && !g.ctx_pop_open {
@@ -23871,7 +23880,16 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         };
         if hb != g.hover_btn {
             g.hover_btn = hb;
-            need = true;
+            // 悬停换钮只脏两块：上一枚扫过的带子（放大块∪气泡）∪ 指针周边
+            // （新钮就在这一带）。原来 need→refresh(None) 整窗：一帧 70-90ms，
+            // 还会把缩到一半的图标抄进 base（一大一小叠图的根源）。
+            let mut d = g.zoom.band();
+            let hm = (90.0 * g.th.scale).round() as i32;
+            union_rect(
+                &mut d,
+                RECT { left: x - hm, top: y - hm, right: x + hm, bottom: y + hm },
+            );
+            hover_band = d;
         }
         // 面包屑的悬停：压着哪一段字就提亮那一段 —— 这一条是可以点的。
         let ch = g.crumb_ui.id_at(x, y);
@@ -23913,6 +23931,9 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         SetCursor(Some(cur));
     }
     drop(g);
+    if let Some(r) = hover_band {
+        invalidate(hwnd, &r);
+    }
     if need {
         refresh(hwnd);
     }
