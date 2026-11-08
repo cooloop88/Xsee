@@ -7,7 +7,7 @@
 use xsee_host::glass;
 use xsee_host::theme;
 use xsee_host::ui::palette::SkinRoles as _;
-use xsee_host::ui::tokens::{Size, Space, Tokens};
+use xsee_host::ui::tokens::{Space, Tokens};
 
 fn hex(c: u32) -> String {
     format!("{:06x}", c)
@@ -41,8 +41,8 @@ fn main() {
         println!("vs_slot_w {}", tk.seg_slot());
     println!("icon {}", tk.icon());
     println!("vs_slot_h {}", tk.seg_slot());
-    println!("item_h {}", tk.size(Size::Lg));
-    println!("item_rad {}", tk.radius(tk.size(Size::Lg)));
+    println!("item_h {}", tk.item_side());
+    println!("item_rad {}", tk.radius(tk.item_side()));
     println!("frame_rad {}", tk.radius_of());
     println!("dlg_btn_h {}", tk.dlg_btn_h());
     println!("field_h {}", tk.field_h());

@@ -3,7 +3,7 @@
 //! 浏览窗口的列表/详细两档、以及资源管理器里的文件图标都从这一套绘制里出图，
 //! 牌面的形状和颜色只有一份。系统图标的牌占得更满，字号跟着放大，格式名在
 //! 48 像素的中图标视图里也读得清；列表档图标只有二十来像素，只留格式名并把牌压扁；
-//! 程序里的图标档只留牌和 X，那行格式名不画（文件名就在下面一行）。
+//! 图标档和资源管理器同一版式，X 下面那行格式名保留（他 2026-11-08 拍板）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -101,8 +101,6 @@ struct Geo {
     x_top: f64,
     name_bot: f64,
     has_x: bool,
-    /// 牌底下那一行格式名要不要画。图标档只留牌和 X，名字由文件名那一行给。
-    has_name: bool,
     /// 格式名超出牌内可用宽度时按比例缩字号。
     fit: bool,
 }
@@ -119,7 +117,6 @@ const GEO_UI: Geo = Geo {
     x_top: 4.35,
     name_bot: 19.44,
     has_x: true,
-    has_name: true,
     fit: false,
 };
 
@@ -136,41 +133,24 @@ const GEO_LIST: Geo = Geo {
     x_top: 0.0,
     name_bot: 0.0,
     has_x: false,
-    has_name: true,
     fit: true,
 };
 
 /// 系统图标的版式：构图和窗口里一样（牌 + X + 格式名），但牌放大到接近满格，
 /// 字号跟着抬一档。资源管理器里同一格中，它和其他满格图标一样大。
+/// `rad: 2.0`（24 网格）= 图标档只倒一点点圆角，不套皮肤圆角。
 const GEO_ICON: Geo = Geo {
     left: 1.6,
     top: 1.2,
     right: 22.4,
     bottom: 22.8,
-    rad: 9.0,
+    rad: 2.0,
     x_w: 14.8,
     name_em: 6.6,
     x_top: 3.15,
     name_bot: 20.9,
     has_x: true,
-    has_name: true,
     fit: true,
-};
-
-/// 程序里的图标档：同一张牌去掉底下那行格式名，X 挪到牌正中。
-/// 名字本来就在图标下面那一行写着，牌上再印一遍就是两处字。
-/// 牌框比系统图标那一套再放宽一档（他 2026-11-07：这一档里我们的牌比旁边的
-/// 系统图标小一圈）——同一张 24 的网格里系统图标占满，牌只到 20.8 就显小。
-/// X 的宽和竖直居中位跟着牌重算：牌内 0.6..23.4，X 高 = x_w × 186/220。
-const GEO_ICON_PLAIN: Geo = Geo {
-    left: 0.8,
-    top: 0.6,
-    right: 23.2,
-    bottom: 23.4,
-    x_w: 15.8,
-    x_top: 5.3,
-    has_name: false,
-    ..GEO_ICON
 };
 
 /// 画一枚格式牌。`bg` 只用来把牌面的 10% 填色预混成实色，
@@ -182,11 +162,6 @@ pub unsafe fn draw(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: 
 /// 资源管理器里的格式图标。牌比窗口里那版占得满，不再分尺寸换构图。
 pub unsafe fn draw_icon(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32) {
     paint(hdc, x, y, sz, idx, ink, bg, &GEO_ICON);
-}
-
-/// 程序内图标档的格式图标：只有牌和 X，牌底下那行格式名不画。
-pub unsafe fn draw_icon_plain(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32) {
-    paint(hdc, x, y, sz, idx, ink, bg, &GEO_ICON_PLAIN);
 }
 
 /// 列表档的格式牌：没有 X，只有居中放大的格式名。
@@ -202,7 +177,8 @@ unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32
     let right = x + (g.right * u).round() as i32 + 1;
     let bottom = y + (g.bottom * u).round() as i32 + 1;
     // 格式牌是内容标记，不跟皮肤圆角走：角半径只由本档版式（`g.rad`，24 网格）决定。
-    let rad = (g.rad * u).round().max(2.0) as i32;
+    // `g.rad = 0` 的档（图标档）按直角出，绝不保底 2px，图标保持自身方牌形状。
+    let rad = if g.rad <= 0.0 { 0 } else { (g.rad * u).round().max(2.0) as i32 };
     // 牌面走覆盖率蒙版：以前 `RoundRect` 的几何笔在四角是二值边界，小图标上尤其明显。
     let plate = RECT { left, top, right, bottom };
     let fill_c = mix(ink, bg, 0.90);
@@ -214,9 +190,6 @@ unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32
         // 牌上的 X 直接照软件图标里那枚抠下来，只换颜色：形状、宽高比、
         // 两笔的深浅和交叉处的叠色都原样保留。
         stamp_x(hdc, x, y, u, ink, bg, g);
-    }
-    if !g.has_name {
-        return;
     }
 
     let label = FMTS[idx].label;

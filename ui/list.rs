@@ -100,7 +100,8 @@ pub struct Row<'a> {
 pub fn row_content_left(rect: RECT, indent: i32, tk: &Tokens, has_icon: bool) -> i32 {
     let mut x = rect.left + indent + tk.space(Space::Sm);
     if has_icon {
-        x += tk.icon() + tk.space(Space::Xs);
+        // 与绘制取同一枚实际尺寸：行高是上限，图标超行高时按行高计，字才不会躲开。
+        x += tk.icon_fit(rect.bottom - rect.top) + tk.space(Space::Xs);
     }
     x
 }
@@ -135,7 +136,7 @@ pub unsafe fn draw_row(
     body.bottom += spec.dy;
     paint_gdi::paint(hdc, &body, &spec, None, font);
 
-    let isz = tk.icon();
+    let isz = tk.icon_fit(h);
     let left = row_content_left(r, row.indent, tk, row.icon.is_some());
     if let Some(g) = row.icon {
         let iy = (r.top + r.bottom - isz) / 2 + spec.dy;

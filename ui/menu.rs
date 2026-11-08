@@ -168,11 +168,10 @@ unsafe fn draw_rows(
 ) {
     let k = tk.k;
     let pad = tk.px(theme::MENU_SEP_PAD);
-    let text_x = tk.px(theme::MENU_IC_X + theme::MENU_IC_W + theme::IC_TEXT_GAP);
+    let text_x = tk.menu_text_x();
     let key_right = tk.px(theme::MENU_RIGHT);
     let key_w = tk.px(theme::MENU_KEY_MAX);
     let icon_x = tk.px(theme::MENU_IC_X);
-    let isz = tk.icon();
 
     for (idx, r) in layout {
         let Some(row) = rows.get(*idx) else { continue };
@@ -185,6 +184,8 @@ unsafe fn draw_rows(
             continue;
         }
 
+        // 每行按自己的行高当图标上限：菜单行高 26/38，图标超行高时钳进盒里。
+        let isz = tk.icon_fit(r.bottom - r.top);
         let hover = inside(r, pt.0, pt.1);
         let st = State {
             hover: hover && !row.disabled,

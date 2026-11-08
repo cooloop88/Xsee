@@ -115,15 +115,18 @@ unsafe fn close_core(
     } else {
         c.dim
     };
-    x_stroke(px, w, h, r, d as f64, ink);
+    // ✕ 的笔画大小唯一来源是 `g.icon`，方框只是上限（写死过大不溢出、过小不缩没）。
+    // 默认 icon=18 → 笔画与原 0.42×34 方框逐像素一致。
+    let gsz = tk.icon_fit(d) as f64;
+    x_stroke(px, w, h, r, gsz, ink);
 }
 
 /// 两笔对角。笔画宽度、端点半径都按 GDI 侧 `glyphs::stroke_svg` 那套比例：
-/// 臂长 3u、笔画 1.4u，u = 0.42d/7。逐像素按到线的距离给覆盖率，弧上不台阶。
+/// 臂长 3u、笔画 1.4u，u = 0.68·glyph/6（glyph 即 `g.icon`，默认 18 时与旧式一致）。逐像素按到线的距离给覆盖率，弧上不台阶。
 unsafe fn x_stroke(px: *mut u32, w: i32, h: i32, r: &RECT, d: f64, col: u32) {
     let cx = (r.left + r.right) as f64 / 2.0;
     let cy = (r.top + r.bottom) as f64 / 2.0;
-    let u = (d * 0.42 / 7.0).max(0.5);
+    let u = (d * 0.68 / 6.0).max(0.5);
     let arm = 3.0 * u;
     let half = (1.4 * u / 2.0).max(0.5);
     let x0 = (cx - arm).floor() as i32;

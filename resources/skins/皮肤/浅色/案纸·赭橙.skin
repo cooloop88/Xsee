@@ -13,8 +13,8 @@ style=precision
 order=37
 face=Segoe UI
 # 字号只有两档：标准字（正文/控件/列表/页签/按钮/菜单/提示） / 标题字（板块、对话框、页面标题）
-font_std=12
-font_title=15
+font_std=13
+font_title=14
 
 # 几何：.top 52 / .rail 58 / .insp 360 / .dock 44 / 页签 44 / 棋盘内衬 20·24、缝 20
 # 圆角：版式 B 的卡片/按钮/页签统一 6px，全软件唯一圆角值取 6。
@@ -36,11 +36,6 @@ g.slider_thumb=7
 g.tree_row_h=26
 g.card_pad=20
 # 控件高：.ck 30 / .in 34 / .fmt 36 / .rk·.wbtn 40 / .go 44
-g.size_xs=28
-g.size_sm=30
-g.size_md=34
-g.size_lg=38
-g.size_xl=44
 g.icon=18
 # 图标：.segv 14 / 底坞 20~22
 # 间距：body 20·24 / 棋盘缝 20 / 菜单内衬 6 / 段内缝 6
@@ -59,14 +54,14 @@ g.space_xxxl=32
 #   `sf.frame=0` 关掉旧的 C/D 装饰边框；`sf.edge=0xe3e6eb` 是 HTML 的 --line 原值，
 #   相接处只画朝内那一条，不再有双线暗缝。
 #   sf.blur_radius 仍写成 44（现值）：磨砂能力留在文件里，将来玻璃版皮肤可以直接改这一行。
-sf.opacity=1.0
-sf.blur_sigma=6.0
+sf.opacity=1
+sf.blur_sigma=6
 sf.blur_radius=44.0
 sf.tint=0xffffff
 sf.shadow_alpha=0.22
-sf.shadow_blur=6.0
-sf.shadow_dy=2.0
-sf.hi=0.0
+sf.shadow_blur=6
+sf.shadow_dy=2
+sf.hi=0
 sf.stroke_w=1
 sf.frame=0
 sf.edge=0xe3e6eb
@@ -87,28 +82,28 @@ st.hover_mix=0.06
 st.press_mix=0.04
 # 照抄 .B：--ink2 次文 / --ink3 弱化 / --bar·--card 白面 / --wash 网格底 /
 # --line 结构线 / --segOn 悬停面 / rgba(180,83,15,.1) 选中纱。
-dim=0x4c555f
-chrome=0xffffff
-chrome_hi=0xffffff
-menu=0xffffff
-popup=0xffffff
-pane=0xffffff
-pane_head=0xffffff
+dim=0x4a4e55
+chrome=0xfafafb
+chrome_hi=0xfafafb
+menu=0xfafafb
+popup=0xfafafb
+pane=0xfafafb
+pane_head=0xfafafb
 canvas=0xf4f5f7
-grid=0xffffff
-line=0xe3e6eb
-line_soft=0xe3e6eb
-hov_bg=0xe9edf1
-prs_bg=0xdfe4ea
-sel_bg=0xf8eee7
-menu_hov_bg=0xe9edf1
-acc_soft=0xf8eee7
-field=0xf2f4f6
-line_ctl=0xe3e6eb
-line_ctl_hi=0xc9d0d8
-check_bg=0xffffff
-check_edge=0xc9d0d8
-slider_fill=0x171b21
+grid=0xdadcdf
+line=0xcdcfd3
+line_soft=0xcdcfd3
+hov_bg=0x000000
+prs_bg=0x000000
+sel_bg=0x000000
+menu_hov_bg=0x000000
+acc_soft=0xecddcc
+field=0xf4f5f7
+line_ctl=0xcdcfd3
+line_ctl_hi=0xcdcfd3
+check_bg=0xdadcdf
+check_edge=0xcdcfd3
+slider_fill=0x4a4e55
 
 # ---- 弹层与进度：稿子 B 的 .menu / .prog 原值 ----
 # 右键 / 下拉菜单：实白底（popup）、8px 圆角、1px --line 细边；行高 26、四面内衬 6，
@@ -146,7 +141,7 @@ L.top.edge=0
 L.top.gap=0
 L.top.radius=0
 L.top.stroke=1
-L.top.float=false
+L.top.float=0
 # 顶条吃满窗口：不留 160 的窗钮预留（窗钮直接坐在白条上，不画胶囊底）。
 L.top.reserve=0
 L.left.w=58
@@ -154,14 +149,14 @@ L.left.edge=0
 L.left.gap=0
 L.left.radius=0
 L.left.stroke=1
-L.left.float=false
+L.left.float=0
 L.right.w=360
 L.right.edge=0
 L.right.gap=0
 L.right.inner=0
 L.right.radius=0
 L.right.stroke=1
-L.right.float=false
+L.right.float=0
 L.right.tabs_h=44
 L.right.page_gap=0
 L.bottom.w=4096
@@ -170,7 +165,7 @@ L.bottom.edge=0
 L.bottom.gap=0
 L.bottom.radius=0
 L.bottom.stroke=1
-L.bottom.float=false
+L.bottom.float=0
 # —— 元素槽（稿子 B 逐项）：位置/尺寸/颜色角色全部按文件走 ——
 # 窗钮胶囊：稿子 `.wbtns` 四格 34×30、缝 2、右内衬 14、无竖线，总宽 142。
 # 右端三组（缩放 / 视图 / 查找）就是从这个 142 的胶囊左缘往回倒推，
@@ -245,3 +240,29 @@ L.slots.right.item.body.x=20
 L.slots.right.item.body.y=62
 L.slots.right.item.body.align=stretch
 L.slots.right.item.body.bottom=18
+
+# ── 本次新写出的键（原文件里没有）──
+default=0
+base=0xf4f5f7
+ink=0x171b21
+off=0x4a4e55
+inv=0xffffff
+hov=0xc7c9cd
+prs=0xafb2b7
+sel=0xb4530f
+sel_ink=0xffffff
+accent=0xb4530f
+mark=0x794013
+flash=0xecddcc
+focus=0xb4530f
+ink_top=0x4a4e55
+ink_left=0x4a4e55
+ink_right=0x4a4e55
+ink_bottom=0x4a4e55
+ink_grid=0x4a4e55
+ink_viewer=0x4a4e55
+ink_editor=0x4a4e55
+ink_faint=0x4a4e55
+surface=0xfafafb
+border=0xcdcfd3
+sf.blank_img=

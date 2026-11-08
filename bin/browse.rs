@@ -25,7 +25,7 @@ use xsee_host::{
         self,
         layout::{Item, Layout, Pad, SlotCfg, SlotSpec, ZoneIn},
         palette::{AccentRole, BorderRole, SkinRoles, StateRole, Surface, TextRole, icon_ink, sel_face},
-        tokens::{Size, Space, Tokens},
+        tokens::{Space, Tokens},
     },
     pool::Pool,
     preview, refwin,
@@ -57,7 +57,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, GetCurrentProcessId, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
@@ -288,7 +289,9 @@ const E_TH: usize = 901;
 const E_OUT: usize = 902;
 const E_WM: usize = 903;
 const E_RN: usize = 904;
-const E_N: usize = 5;
+/// 起始编号那格：只收数字，− / + 照旧在两侧。
+const E_RS: usize = 905;
+const E_N: usize = 6;
 /// 其余原生框的 id：只用于 `WM_COMMAND` 认出"这一格不是转换页那五格"。
 const E_DLG: usize = 910;
 const E_SARC: usize = 911;
@@ -337,9 +340,9 @@ const D_ASSOC_DEFAULTS: usize = 1161;
 /// 启动复查的开关。
 const D_ASSOC_CHECK: usize = 1162;
 
-/// 皮肤设置窗：八个页签 + 字体/字号 + 配色槽 + 五组视觉键 + 皮肤目录。
+/// 皮肤设置窗：九个页签 + 字体/字号 + 配色槽 + 五组视觉键 + 页签 + 皮肤目录。
 const D_SKIN_TAB: usize = 600;
-const D_SKIN_TAB_COUNT: usize = 8;
+const D_SKIN_TAB_COUNT: usize = 9;
 const D_FACE: usize = 610;
 /// 目录页：路径框/“选择文件夹…”共用一号，“用默认目录”单独一号。
 const D_SKIN_DIR: usize = 620;
@@ -396,9 +399,20 @@ const D_VIS: usize = 1200;
 /// 这一段只剩导入/导出两个入口；号段不回收，免得和别处已存的键位撞上。
 const D_VIS_IMPORT: usize = 1456;
 const D_VIS_EXPORT: usize = 1457;
+/// 「页签」页：字号那一对 ±。1460..1462 被下面「空白区贴图」占着，
+/// 八个页签几何参数从 1480 起排（`D_TABQ + n*2` = −，`+1` = +）。
+const D_TABF_DN: usize = 1458;
+const D_TABF_UP: usize = 1459;
+/// 「页签」页那四档样式按钮的固定号（现状/实底/浮卡/极简）。
+/// 以前按 `D_VIS + 视觉键表下标 * 4` 算：键表一删中间项，下标前移，号也跟着整体挪，
+/// 分发和绘制只要有一侧没跟着算就错位。改成这一小段自增号，和键表长度彻底脱钩。
+const D_TABSTYLE: usize = 1470;
+const D_TABQ: usize = 1480;
 /// 表面页末尾那行「空白区贴图」：点一下选图片，清空 = 不贴图。
 const D_BLANK_IMG: usize = 1460;
 const D_BLANK_IMG_CLR: usize = 1461;
+const D_BG_IMG: usize = 1462;
+const D_BG_IMG_CLR: usize = 1463;
 const ZR_DN: usize = 0;
 const ZR_UP: usize = 1;
 const ZR_BOLD: usize = 2;
@@ -547,10 +561,11 @@ const BTNS: &[BtnDef] = &[
     BtnDef { id: M_CONVPAGE, slot: "conv", label: "格式转换", icon: Ik::Convert, sep: false, off: false, caret: false },
 ];
 
-/// 左栏那枚图标方块、以及底坞里一枚按钮的方块尺寸（逻辑像素）。
-/// 两处共用一个数（`Size::Lg` / 圆角取 `Tokens::radius`）：悬停时那块底色在左栏和坞里必须是
-/// 同一个高矮，不然并排看就露馅。
-const ITEM_SIDE: f64 = Size::Lg.logic();
+/// 左栏那枚图标方块、以及底坞里一枚按钮的方块尺寸（逻辑像素，固定 38）。
+/// 原 `Size::Lg` 已删除，值下沉为 [`ui::tokens::ITEM_SIDE`]；这是**位置/盒子**，
+/// 不随 `g.icon` 变化。两处共用同一个数（圆角取 `Tokens::radius`）：悬停时那块底色在左栏和坞里
+/// 必须是同一个高矮，不然并排看就露馅。
+const ITEM_SIDE: f64 = crate::ui::tokens::ITEM_SIDE;
 
 const M_MIN: usize = 250;
 const M_MAX: usize = 251;
@@ -1103,6 +1118,10 @@ struct App {
     paint_ok: bool,
     /// 置真表示上一帧存下来的格子内容已经过时（出图陆续到齐就是它），下一帧不许走条带。
     grid_stale: bool,
+    /// `seam_skip()`（XSEE_SEAM=0）口径下，条带帧跳过了贴缝：缝里那截墙还差着搬运量。
+    /// 置真于跳缝的条带帧，清于"整块网格重画"的帧；动画收尾（done）看到它就强制
+    /// 整格重画一次，把缝里的墙还原——不然停滚之后错位亮度的缝会一直留在屏上。
+    seam_dirty: bool,
     /// 首帧还没画过。窗口显示时系统只给一小块无效区的话，后备位图其余部分还是空的，
     /// 必须整窗画一次，否则要等鼠标把悬停刷新带出来才补齐。
     first_paint: bool,
@@ -1367,6 +1386,9 @@ struct App {
     /// 「放大后的图标块 ∪ 气泡矩形」那一小块从这张拷回 `mem`，再只画元素自身的内容，
     /// 栏面一个像素都不重新合成（他 2026-11-07 定的架构）。
     base: Option<(HBITMAP, i32, i32)>,
+    /// `base` 建成那一帧的作废代号：尺寸之外再并上皮肤/背景签名、缩放与布局矩形指纹。
+    /// 与这一帧对不上就作废重建 base，避免换皮肤/改布局后悬停帧拷回旧成品。
+    base_sig: Option<u64>,
     /// 指针现在压着哪一枚图标（`zoom.hit` 在鼠标消息里问出来的）。`NONE` = 没压着。
     zoom_hot: u64,
     /// 探针钉死的那一枚（`XSEE_HV_ICON=<组>:<命令号>`）。`NONE` = 没钉。
@@ -1424,6 +1446,8 @@ struct App {
     font_tab_num: HFONT,
     /// 转换页那几组「输出/调整/水印/重命名」的组标题：比标签页正文大 3 像素并加粗。
     font_sec: HFONT,
+    /// 左上角字标（Xsee）那一支：软件名当 logo 用，24 设计像素恒加粗，不随标题档开关。
+    font_brand: HFONT,
     /// 十块各自的四支笔，下标同 theme::ZONES。上面那五个是"正在画的那一块"用的笔，
     /// 每个 paint_ 进自己那块时换一次，几百处 txt() 就不用一个个写字号。
     zf: [ZoneFont; theme::NZ],
@@ -2363,6 +2387,7 @@ fn app() -> &'static Mutex<App> {
             paint_scroll: 0,
             paint_ok: false,
             grid_stale: false,
+            seam_dirty: false,
             first_paint: true,
             tscroll: 0,
             pool_paths: Vec::new(),
@@ -2503,6 +2528,7 @@ fn app() -> &'static Mutex<App> {
             insp_prev_left: i32::MAX,
             zoom: iconzoom::Sheet::default(),
             base: None,
+            base_sig: None,
             zoom_hot: iconzoom::NONE,
             zoom_pin: iconzoom::pin_from_env(),
             client: RECT::default(),
@@ -2537,6 +2563,7 @@ fn app() -> &'static Mutex<App> {
             font_tab_b: HFONT::default(),
             font_tab_num: HFONT::default(),
             font_sec: HFONT::default(),
+            font_brand: HFONT::default(),
             zf: [ZoneFont::default(); theme::NZ],
             msg: String::new(),
             flash: None,
@@ -3704,6 +3731,21 @@ impl App {
         self.queue_visible(z.grid);
     }
 
+    /// 设置页改草稿后，进程内其它窗口（编辑窗/参考窗/浮窗/查看窗）的图标大小来自
+    /// 全局 `Visual`（`Tokens::icon()` 每帧现取），只差一次重画。这里仅标脏区，
+    /// 由各窗口自己的消息循环重画——不抢焦点、不激活、不进前台。
+    unsafe fn repaint_siblings() {
+        unsafe extern "system" fn cb(h: HWND, _: LPARAM) -> windows::core::BOOL {
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == GetCurrentProcessId() {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+            windows::core::BOOL(1)
+        }
+        let _ = EnumWindows(Some(cb), LPARAM(0));
+    }
+
     /// 换皮肤/密度/视图/个人覆盖：尺寸、字体、画刷、查看器一起重算。
     unsafe fn restyle(&mut self, hwnd: HWND) {
         self.th = Theme::new_with_layout(
@@ -3721,6 +3763,7 @@ impl App {
         self.stamp += 1;
         self.feed(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
+        Self::repaint_siblings();
     }
 
     /// 菜单悬停预览：只换外观，不碰缩略图池。指针扫过几十套皮肤时，
@@ -3733,12 +3776,36 @@ impl App {
             &self.look,
             self.layout.as_deref(),
         );
+        // 令牌（Tokens / palette）与 `glass::of_c` 读的是进程内那一份 Visual，不是
+        // Look 里的副本。悬停换皮肤时 `Look::load` 已经顺手立过一次，但 `menu_restore`
+        // 退回快照走的是同一条 `restyle_preview`——那里没人再立，不补这一句，
+        // 菜单一关栏面就按**预览那套**的 opacity/tint/blur 合成，和退回的皮肤对不上。
+        theme::set_visual(self.look.visual.clone());
+        theme::set_blank_img(self.look.blank_img.as_deref());
+        theme::set_bg_img(self.look.bg_img.as_deref());
         xsee_host::viewer::set_theme(&self.th);
         ik_tiles_reset();
         self.refresh_visual();
         self.stamp += 1;
+        // 预览就是"按这一套皮肤整屏重画一帧"，不是逐帧插值：先把四栏的成品面整批
+        // 放掉，这一帧五处栏面全部按新配方重烘，不会贴回上一套皮肤的面；帧尾它们
+        // 重新入缓存，之后日常帧照常命中。键里不掺草稿逐帧值（指针停在同一条上
+        // 也不再重绘，`menu_preview` 那边按皮肤名做边沿守卫）。
+        glass::face_cache_drop();
         self.feed(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
+        Self::repaint_siblings();
+    }
+
+    /// 把某一套图标库应用到内存：点中与悬停预览共用这一段（预览不重启缩略图池）。
+    /// 写盘只在点中那趟由调用方补 `theme::save_layout`，预览绝不落盘。
+    unsafe fn apply_icon_set(&mut self, key: &str, hwnd: HWND, preview: bool) {
+        self.layout = Some(key.to_string());
+        if preview {
+            self.restyle_preview(hwnd);
+        } else {
+            self.restyle(hwnd);
+        }
     }
 
     /// 皮肤设置窗改了一处草稿：马上把草稿当成本皮肤的个人覆盖重画一遍，主窗口当场就能
@@ -3758,6 +3825,14 @@ impl App {
         theme::set_visual(self.look.visual.clone());
         // 第 6 色的贴图路径跟着草稿走：设置页换图 / 清空下一帧就生效。
         theme::set_blank_img(self.look.blank_img.as_deref());
+        // 窗口背景图片路径也跟上；换图 / 清空后 `wall_bmp` 的 bg 代号变了会自动重烘。
+        theme::set_bg_img(self.look.bg_img.as_deref());
+        // 草稿预览这一帧同样按"整批重烘"走：草稿改的是五基色/配方，色一换成品面就得
+        // 重算，不能拿上一稿的面顶上（改完帧尾再入缓存，之后照常命中）。
+        glass::face_cache_drop();
+        // 右栏内容还有一层「烘好的位图」缓存（`INSP_BAKE`），`face_cache_drop` 不清它；
+        // 页签样式/参数/字号一改，右栏正在摊开收起的那几帧会贴回旧位图，看着像没生效。
+        INSP_BAKE.set(None);
         self.restyle(hwnd);
     }
 
@@ -3771,10 +3846,26 @@ impl App {
                 }
             }
         }
-        // 两档号：`th.font` 是标准档，`th.tab_px` 是标题档（都已含 DPI）。
-        // 十块的正文一律标准档；只有当标题用的那几支走标题档。
+        // 两档号：`th.font` 是标准档；标题档按 `look.px_title` 现算，页签另有 `th.tab_px`
+        // 这一支（缺 `font_tab` 时二者相等，老皮肤逐像素不变）。
         let std_px = self.th.font;
-        let title_px = self.th.tab_px;
+        let bump = if self.density == "loose" { 1 } else { 0 };
+        let title_px = (self.look.px_title(bump) as f64 * self.scale).round() as i32;
+        // 页签条的真实高度就是页签字号的硬上限：字号调到比文字带还高时按带高收敛，
+        // 不让放大后的字被上缘裁掉、也不让它压到条底的分隔线。条高优先认皮肤槽
+        // `tabs.h`（那里写死 44 之类时，字号也该跟着放大），没写才回落到 `tabs_h_px`，
+        // 与绘制侧 `slots.right.rect("tabs", …)` 取的是同一份高度。
+        // 默认 15 号 ≤ 带高，不触发收敛，`font_tab` 原值照用。
+        let tab_bar = self
+            .th
+            .layout
+            .slots
+            .right
+            .item("tabs")
+            .and_then(|i| i.h)
+            .map(|v| (v * self.scale).round() as i32)
+            .unwrap_or_else(|| self.th.layout.tabs_h_px(self.scale));
+        let tab_px = self.th.tab_px.min(tab_band_h(tab_bar, self.scale)).max(8);
         // 两档字重各一个开关：改一处，全软件该档的字一起变粗/变细。
         let std_bold = self.look.std_bold;
         let title_bold = self.look.title_bold;
@@ -3800,15 +3891,20 @@ impl App {
                 let _ = DeleteObject(HGDIOBJ(h.0));
             }
         }
-        // 页签是标题档。
-        self.font_tab = mk_font(title_px, title_bold, &face);
-        self.font_tab_b = mk_font(title_px, title_bold, &face);
-        self.font_tab_num = mk_font(title_px, title_bold, "Consolas");
+        // 页签用自己的字号档（`font_tab`），四档样式一律读它，不许任何一档改字号/加粗。
+        self.font_tab = mk_font(tab_px, title_bold, &face);
+        self.font_tab_b = mk_font(tab_px, title_bold, &face);
+        self.font_tab_num = mk_font(tab_px, title_bold, "Consolas");
         if !self.font_sec.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(self.font_sec.0));
         }
         // 分组标题（批量转换那一页的几段标题）走标题档，字距一律不加。
         self.font_sec = mk_font(title_px, title_bold, &face);
+        if !self.font_brand.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(self.font_brand.0));
+        }
+        // 字标固定 24 设计像素加粗：软件名当 logo 用，不跟标题档开关走（他 2026-11-08）。
+        self.font_brand = mk_font((24.0 * self.scale).round() as i32, true, &face);
         if !self.font_ui_b.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(self.font_ui_b.0));
         }
@@ -4444,7 +4540,7 @@ fn title_cap(cfg: Option<&Item>, k: f64) -> (i32, i32, i32, i32, i32) {
     let side = cfg
         .and_then(|i| i.cell)
         .map(|v| (v * k).round() as i32)
-        .unwrap_or_else(|| Tokens::new(k).size(Size::Lg));
+        .unwrap_or_else(|| Tokens::new(k).item_side());
     let pad = cfg
         .and_then(|i| i.pad)
         .map(|v| (v * k).round() as i32)
@@ -4500,6 +4596,20 @@ fn zones(a: &App, rc: RECT, _menu_h: i32) -> Zones {
         row: s.row,
     };
     let zr = s.layout.zone_rects(rc, k, &zi);
+    // 目录树浮片贴着**展开后**的左栏右缘往外摆，并留一道和弹层同宽的缝。
+    // `zone_rects` 里的 x 是按 `L.left.w`（栏收起那条边）算的：栏一摊开，树就压进栏里，
+    // 看着像挂在"展开前"的位置（他 2026-11-08 报的）。这里改读当前栏右缘——展开动画
+    // 进行中就是那一帧的宽度，落定后正好是展开右缘；纵坐标仍按 layout 给的那一份。
+    // 树宽还是 `L.left.tree_w`，右缘不许压进右栏（窄窗时收在这里）。
+    let tree = if a.pane_tree {
+        let t = zr.tree;
+        let gap = theme::pop_gap(k);
+        let left = zr.rail.right + gap;
+        let right = (left + (t.right - t.left)).min((zr.insp.left - gap).max(left + 1));
+        RECT { left, top: t.top, right, bottom: t.bottom }
+    } else {
+        zr.tree
+    };
     let none = RECT { left: rc.left, top: zr.wall_t, right: rc.left, bottom: zr.wall_t };
     let hint = RECT { left: zr.dock.left, top: zr.dock.top, right: zr.dock.left, bottom: zr.dock.top };
     let page_rect = zr.page;
@@ -4517,7 +4627,7 @@ fn zones(a: &App, rc: RECT, _menu_h: i32) -> Zones {
         path: zr.pill,
         rail: zr.rail,
         insp: if any_page { zr.insp } else { none },
-        tree: if a.pane_tree { zr.tree } else { none },
+        tree,
         pv,
         grid: zr.grid,
         gsb: zr.gsb,
@@ -5114,7 +5224,8 @@ unsafe fn icon_folder_stroke(hdc: HDC, x: i32, y: i32, sz: i32, col: u32, bg: u3
 const IK_FOLDER: u8 = 0;
 const IK_PIC: u8 = 1;
 const IK_FILE: u8 = 2;
-/// 图片的格式牌从这一档起排：`IK_FMT + 格式表下标`。图标档用，牌 + X、不带格式名。
+/// 图片的格式牌从这一档起排：`IK_FMT + 格式表下标`。图标档用，资源管理器
+/// 同一张牌：牌面占满，X 下面带格式名（他 2026-11-08 拍板恢复定稿版式）。
 const IK_FMT: u8 = 16;
 /// 列表档的格式牌另起一档：同一张图在列表里只有格式名，不能和详细档共用缓存。
 /// 起点必须让开 `IK_FMT + FMTS::len()` 整段——格式牌一多，两段就会撞号，
@@ -5122,19 +5233,8 @@ const IK_FMT: u8 = 16;
 const IK_FMT_LIST: u8 = 64;
 
 thread_local! {
-    static IK_TILES: std::cell::RefCell<std::collections::HashMap<(u8, i32, u32, u32), (HBITMAP, u32)>> =
+    static IK_TILES: std::cell::RefCell<std::collections::HashMap<(u8, i32, u32, u32), HBITMAP>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// 建图时铺底、贴的时候当透明色的那一种颜色。图标里画出来的颜色都落在
-/// 底色与字色之间的连线上，这几档怪色碰不到它。
-fn ik_sentinel(col: u32, bg: u32) -> u32 {
-    for c in [0x00ff00ffu32, 0x0000ff00, 0x000000ff, 0x00ff8000] {
-        if c != col && c != bg {
-            return c;
-        }
-    }
-    0x00000001
 }
 
 unsafe fn ik_kind(kind: u8, hdc: HDC, x: i32, y: i32, sz: i32, col: u32, bg: u32) {
@@ -5145,9 +5245,9 @@ unsafe fn ik_kind(kind: u8, hdc: HDC, x: i32, y: i32, sz: i32, col: u32, bg: u32
         k if k >= IK_FMT_LIST => {
             fmticon::draw_list(hdc, x, y, sz, (k - IK_FMT_LIST) as usize, col, bg)
         }
-        // 图标档直接画 48 像素那份文件图标：牌面占满，但牌底下那行格式名不画——
-        // 名字就在图标下面一行，牌上再印一遍就是两处字。
-        k => fmticon::draw_icon_plain(hdc, x, y, sz, (k - IK_FMT) as usize, col, bg),
+        // 图标档画资源管理器那份定稿牌：牌面占满，X 下面带格式名。
+        // （早先按"名字就在图标下面一行"撤过格式名，他 2026-11-08 拍板改回。）
+        k => fmticon::draw_icon(hdc, x, y, sz, (k - IK_FMT) as usize, col, bg),
     }
 }
 
@@ -5156,7 +5256,7 @@ unsafe fn ik_tiles_reset() {
     scratch_drop();
     IK_TILES.with(|c| {
         let mut v = c.borrow_mut();
-        for (b, _) in v.values() {
+        for b in v.values() {
             let _ = DeleteObject(HGDIOBJ(b.0));
         }
         v.clear();
@@ -5165,14 +5265,13 @@ unsafe fn ik_tiles_reset() {
 
 unsafe fn icon_cached(hdc: HDC, kind: u8, x: i32, y: i32, sz: i32, col: u32, bg: u32) {
     let key = (kind, sz, col, bg);
-    let hit = IK_TILES.with(|c| c.borrow().get(&key).map(|(b, t)| (*b, *t)));
+    let hit = IK_TILES.with(|c| c.borrow().get(&key).copied());
     if icon_trace_on() {
         icon_cache_trace(kind, sz, col, bg, hit.is_some());
     }
-    let (bmp, trans) = match hit {
+    let bmp = match hit {
         Some(v) => v,
         None => {
-            let trans = ik_sentinel(col, bg);
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -5198,7 +5297,11 @@ unsafe fn icon_cached(hdc: HDC, kind: u8, x: i32, y: i32, sz: i32, col: u32, bg:
             let old = SelectObject(mem, HGDIOBJ(built.0));
             let side = sz.max(2);
             let local = RECT { left: 0, top: 0, right: side, bottom: side };
-            fill(mem, &local, trans);
+            // 瓦片铺落点那层底色，贴的时候拿同一色当透明键抠。以前铺的是和底色
+            // 无关的哨兵色，覆盖率蒙版的抗锯齿边混进哨兵色，键抠不干净，牌缘留
+            // 一圈品红（图标档 60px 的牌最扎眼）。改铺真底色后 AA 边混的就是落点
+            // 的颜色，键抠只抠掉圆角外的纯底像素，卡面的渐变照常透出来。
+            fill(mem, &local, bg);
             ik_kind(kind, mem, 0, 0, sz, col, bg);
             SelectObject(mem, old);
             // 换肤、换缩放会攒出一批新键，越界就整表重来。格式牌一种颜色一张，
@@ -5206,13 +5309,13 @@ unsafe fn icon_cached(hdc: HDC, kind: u8, x: i32, y: i32, sz: i32, col: u32, bg:
             if IK_TILES.with(|c| c.borrow().len()) >= 128 {
                 ik_tiles_reset();
             }
-            IK_TILES.with(|c| c.borrow_mut().insert(key, (built, trans)));
-            (built, trans)
+            IK_TILES.with(|c| c.borrow_mut().insert(key, built));
+            built
         }
     };
     if let Some(mem) = scratch(hdc) {
         SelectObject(mem, HGDIOBJ(bmp.0));
-        if TransparentBlt(hdc, x, y, sz, sz, mem, 0, 0, sz, sz, cref(trans).0).as_bool() {
+        if TransparentBlt(hdc, x, y, sz, sz, mem, 0, 0, sz, sz, cref(bg).0).as_bool() {
             return;
         }
     }
@@ -6700,23 +6803,27 @@ unsafe fn caret(hdc: HDC, r: &RECT, s: &Theme, col: u32, font: HFONT) {
 }
 
 /// 窗口钮的字形：最小化一道横、最大化一个框、关闭一个叉。
-unsafe fn wbtn_glyph(hdc: HDC, id: usize, r: &RECT, col: u32, k: f64) {
+/// 笔画尺寸从 `g.icon` 推（`sz` 即实际字形边长），不再钉死 5k。
+unsafe fn wbtn_glyph(hdc: HDC, id: usize, r: &RECT, col: u32, sz: i32) {
     let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let arm = ((sz as f64 * 5.0 / 18.0).round() as i32).max(2);
+    let fs = ((sz as f64 * 4.0 / 18.0).round() as i32).max(1);
+    let fb = ((sz as f64 * 3.0 / 18.0).round() as i32).max(1);
     match id {
-        M_MIN => hline(hdc, cx - (5.0 * k) as i32, cx + (5.0 * k) as i32, cy, col),
+        M_MIN => hline(hdc, cx - arm, cx + arm, cy, col),
         M_MAX => {
             frame(
                 hdc,
                 &RECT {
-                    left: cx - (4.0 * k) as i32,
-                    top: cy - (4.0 * k) as i32,
-                    right: cx + (4.0 * k) as i32,
-                    bottom: cy + (3.0 * k) as i32,
+                    left: cx - fs,
+                    top: cy - fs,
+                    right: cx + fs,
+                    bottom: cy + fb,
                 },
                 col,
             );
         }
-        _ => xmark(hdc, cx, cy, (5.0 * k) as i32, col),
+        _ => xmark(hdc, cx, cy, arm, col),
     }
 }
 
@@ -6851,7 +6958,10 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
         };
         // 窗钮也跟着图标主题换（他 2026-11-02 点的）：这套里有 [n=window-*] 就贴那一枚，
         // 没有才退回手画的一横/方框/叉。
-        let wsz = (visual_icon() * k).round() as i32;
+        // 图标大小唯一来源 `g.icon`，钮本身只是上限（写死过大不溢出）。
+        let wsz = ((visual_icon() * k).round() as i32)
+            .min((r.bottom - r.top).max(1))
+            .min((r.right - r.left).max(1));
         let (gx, gy, gz) = iconzoom::hook(
             &mut a.zoom,
             hdc,
@@ -6878,7 +6988,7 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
             Some(g) => draw_glyph(hdc, g, gx, gy, gz, ink, bg),
             None => {
                 if fine(s) {
-                    wbtn_glyph(hdc, id, &big, ink, k);
+                    wbtn_glyph(hdc, id, &big, ink, gz);
                 } else {
                     txt(hdc, &big, gl, ink, a.font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                 }
@@ -6991,7 +7101,7 @@ unsafe fn paint_menu_bar(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
     // 图标列和弹层那一列同一条竖线、同一档宽度（`theme::MENU_IC_*`），
     // 六条顶层菜单以前只有字，看不出各是什么主题。
     let icx = (MENU_IC_X * k).round() as i32;
-    let isz = (visual_icon() * k).round() as i32;
+    let isz = Tokens::new(k).icon_fit(rowh);
     let gutter = theme::menu_text_x(k);
     let (mx, top_pad, total_pad) = popup_pad(s);
     let mut bw = 0;
@@ -7008,7 +7118,7 @@ unsafe fn paint_menu_bar(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
     // 以前 ☰ 在顶条上，弹层是右对齐钮的右缘、往下铺；搬到左栏后照旧会往左压住栏子，
     // 所以这里单独按"右侧竖开"排，并夹在客户区内，别弹到屏幕外。
     let anchor = Some(a.mbtn).filter(|r| r.right > r.left);
-    let sep = (6.0 * k).round() as i32;
+    let sep = theme::pop_gap(k);
     let g = if let Some(r) = anchor {
         let x = (r.right + sep).min(rc.right - sep - bw).max(rc.left + sep);
         let top = (r.bottom - h).max(rc.top + sep);
@@ -7033,15 +7143,18 @@ unsafe fn paint_menu_bar(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
         let tr = RECT { left: rowr.left + gutter, top: cy, right: rowr.right - iw, bottom: cy + rowh };
         let open = a.open_menu == Some(i);
         let hot = open || over(&rowr, a.pt.0, a.pt.1);
-        // 展开的那一项是"选中"、只是指上去是"悬停"：底与字都从 `Role::ListRow`
-        // 的 `resolve` 取，不再手写 `mix(pal.pane_solid, acc, 0.42)`。
+        // 展开的那一项是"选中"、只是指上去是"悬停"：底与字都按**菜单行**那一档
+        // （`Role::MenuRow`）取。这一列本身就是菜单，字要和右键菜单的行同一支笔：
+        // 常态正文主墨（深色皮肤=白）、悬停主题色、展开行取选中底上的反色。
+        // 原来走 `Role::ListRow` + 顶条笔 `bar(B_TOP)`——皮肤那支顶条笔一灰，
+        // 六条菜单名整列发灰，和右键菜单的白字读成两套（他 2026-11-08 报的）。
         let st = ui::control::State {
             hover: hot && !open,
             selected: open,
             ..ui::control::State::default()
         };
-        let spec = ui::paint_gdi::resolve(
-            ui::control::Role::ListRow,
+        let mut spec = ui::paint_gdi::resolve(
+            ui::control::Role::MenuRow,
             ui::control::Variant::Plain,
             &st,
             &s.skin,
@@ -7049,8 +7162,14 @@ unsafe fn paint_menu_bar(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
             rowr.bottom - rowr.top,
             pal.pane_solid,
         );
-        let ink = if hot { spec.text } else { s.skin.bar(theme::B_TOP) };
-        // 悬停不铺底：只有"这一列正展开"那一项留底（= 选中/激活档）。
+        // 菜单行常态没有自己的底：面板就是底（与 `ui::menu::draw_rows` 同一条规矩）。
+        if !st.hover && !st.selected {
+            spec.bg = None;
+            spec.border = None;
+        }
+        let ink = spec.text;
+        // 悬停不铺底（MenuRow 的悬停本来就透明）：只有"这一列正展开"那一项留底
+        // （= 选中/激活档）。
         if open {
             // 和右键菜单的选中行一致：底铺满整行矩形，不再额外内缩 4k。
             let hr = rowr;
@@ -7072,13 +7191,21 @@ unsafe fn paint_menu_bar(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
         }
         txt(hdc, &tr, label, ink, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         // 每行右端一枚 ▸：这一列每一条都有子菜单，不给记号看着像按下去就直接执行。
+        // 没指上去时用禁用灰——和右键菜单行尾的子菜单三角同一支（见 `ui::menu::draw_rows`）。
         let ar = RECT {
             left: rowr.right - (14.0 * k) as i32,
             top: rowr.top,
             right: rowr.right - (2.0 * k) as i32,
             bottom: rowr.bottom,
         };
-        txt(hdc, &ar, "▸", if hot { spec.text } else { s.skin.bar_off(theme::B_TOP) }, a.font_sm, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        txt(
+            hdc,
+            &ar,
+            "▸",
+            if hot { spec.text } else { s.skin.text(TextRole::Disabled) },
+            a.font_sm,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        );
         a.ui.add(
             MENU_BAR_BASE + i,
             ui::control::Role::MenuRow,
@@ -7425,12 +7552,13 @@ unsafe fn paint_bar(hdc: HDC, a: &mut App, s: &Theme) {
     // 于是上下各留 9，和左栏 56 宽里那条 38 的方块四周留白一样多。
     let bh = bslot.item("icon").and_then(|i| i.h).map(pxk).unwrap_or((ITEM_SIDE * k).round() as i32);
     let bp = (11.0 * k).round() as i32;
-    let isz = Tokens::new(k).icon();
-    let gp = ((2.0 * k).round() as i32).max(1);
+    let isz = Tokens::new(k).icon_fit(bh);
+    // 坞内两枚之间的缝：基准 4 设计像素，再叠 `g.icon` 超过 18 的那一截。
+    let gp = Tokens::new(k).icon_gap(4.0).max(1);
     let car = (12.0 * k).round() as i32;
     // 分隔线的线宽 / 两侧留白 / 线高与上栏共用 `glass::vsep_metrics` 那一份，
     // 不再在这里写第二组数。量宽（sepw）和实排取同一支，整条图标的居中才不会偏。
-    let (sepw, sep_lw, _) = glass::vsep_metrics(s);
+    let (sepw, sep_lw, _) = glass::vsep_metrics(s, false);
     // 图标与文字用同一套色阶（和左栏、☰、查看器/编辑器的底坞共用）：
     // 常态统一灰、禁用一起退档、悬停一律转主题色。
     let ink = s.skin.bar(theme::B_BOTTOM);
@@ -7530,7 +7658,7 @@ unsafe fn paint_bar(hdc: HDC, a: &mut App, s: &Theme) {
             // 线摆在这一道 gap 的正中，两侧空隙一样宽。线本身（宽度 / 上下内缩 /
             // 颜色）与上栏同走 `glass::vsep`，这里不再各写一套数。
             let lx = (x - gp) + (gp + sepw - sep_lw) / 2;
-            glass::vsep(hdc, s, lx, g.top, g.bottom);
+            glass::vsep(hdc, s, lx, g.top, g.bottom, false);
             x += sepw;
         }
         let wb = wicon(b);
@@ -7700,17 +7828,47 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let sp = (18.0 * k).round() as i32;
     let white = |f: f64| pal.tint(pane, f);
 
+    // ---- 左上角字标（Xsee）----
+    // 软件名当 logo 用：`font_brand` 固定 24 设计像素加粗；X 走主题色本体、
+    // see 走正文标准色（他 2026-11-08）。字标右边一道组间分隔线（两侧等距，
+    // 与面包屑段间同一套 `sep_w + 2*dash` 格），整行内容从线右边起排——
+    // place_row 的起点、查找框左让位、面包屑 bx0 全用 content_l。
+    let (bsep_w, bsep_lw, _) = glass::vsep_metrics(s, false);
+    let brand_x = p.left + padl;
+    let dash = (5.0 * u * k).round() as i32;
+    let brand_xw = text_w(hdc, "X", a.font_brand);
+    let brand_w = text_w(hdc, "Xsee", a.font_brand);
+    let brand_all = brand_w + bsep_w + 2 * dash;
+    txt(
+        hdc,
+        &RECT { left: brand_x, top: p.top, right: brand_x + brand_xw, bottom: p.bottom },
+        "X",
+        s.skin.accent(AccentRole::Base),
+        a.font_brand,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    txt(
+        hdc,
+        &RECT { left: brand_x + brand_xw, top: p.top, right: brand_x + brand_w, bottom: p.bottom },
+        "see",
+        s.skin.text(TextRole::Primary),
+        a.font_brand,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    glass::vsep(hdc, s, brand_x + brand_w + dash + (bsep_w - bsep_lw) / 2, p.top, p.bottom, false);
+    let content_l = brand_x + brand_all;
+
     let zslot = cfg.item("zoom");
     let pxk = |v: f64| (v * k).round() as i32;
     // ---- 右端：缩放（− / 刻度 / +），稿子 .zl ----
     // −/+ 是统一图标档的一枚字形（跟图标主题换、`g.icon` 调大小，他 2026-11-07 定）。
-    // 按钮盒至少要装得下它：皮肤槽 `cell` 是按旧的小号子（臂长 3）调的，统一后自动抬到图标尺寸。
-    let zvis = Tokens::new(k).icon();
+    // 钮盒按槽位固定，不跟着图标长；图标超盒时钳到盒里。
     let zbtn = zslot
         .and_then(|i| i.cell)
         .map(pxk)
-        .unwrap_or((18.0 * u * k).round() as i32)
-        .max(zvis);
+        .unwrap_or((18.0 * u * k).round() as i32);
+    // 图标只认 `g.icon`，钮盒不跟着长；超出盒子时以盒子为上限。
+    let zvis = Tokens::new(k).icon_fit(zbtn);
     let tw = zslot.and_then(|i| i.track).map(pxk).unwrap_or((44.0 * u * k).round() as i32);
     // 刻度厚度也走槽（稿子 `.tk` 高 3）；没写就沿用按 `u` 换算的那档。
     let th = zslot
@@ -7718,7 +7876,14 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         .map(pxk)
         .unwrap_or((3.0 * u * k).round() as i32)
         .max(2);
-    let zgap = zslot.and_then(|i| i.gap).map(pxk).unwrap_or((5.0 * u * k).round() as i32);
+    // 缩放 ± 那一组的缝：皮肤写了走皮肤，缺省 7 设计像素（旧 5 + 整体加 2），
+    // 再叠 `g.icon` 超过 18 的那一截。
+    let zgap = zslot
+        .and_then(|i| i.gap)
+        .map(pxk)
+        .unwrap_or(Tokens::new(k).icon_gap(7.0))
+        .max(1)
+        + if zslot.and_then(|i| i.gap).is_some() { Tokens::new(k).icon_delta() } else { 0 };
     // 组宽：皮肤槽给的不够装（老皮肤按小号子算的）就抬到内容宽。
     let zoom_w = zslot
         .and_then(|i| i.w)
@@ -7742,12 +7907,14 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         Some(h) => (pxk(h) - vpad * 2).max(2),
         None => Tokens::new(k).seg_slot(),
     };
-    let vgp = vslot.and_then(|i| i.gap).map(pxk).unwrap_or(((1.0 * u * k).round() as i32).max(1));
+    // 视图四档的缝：缺省 3 设计像素（旧 1 + 整体加 2），皮肤写了就在皮肤值上叠增量。
+    let vgp = vslot.and_then(|i| i.gap).map(pxk).unwrap_or(Tokens::new(k).icon_gap(3.0)).max(1)
+        + if vslot.and_then(|i| i.gap).is_some() { Tokens::new(k).icon_delta() } else { 0 };
     let vs_w = vslot.and_then(|i| i.w).map(pxk).unwrap_or(vpad * 2 + vbn * 4 + vgp * 3);
     // 槽位（外框）不动，图形撑大：统一档 18 的图标画进推出的槽里，
     // 看着就是图形把槽撑满。图形尺寸只认 `g.icon`——槽 `icon` 这一项退位
     // （皮肤再钉一份就会顶住皮肤设置里的统一调整，2026-11-07 收掉）。
-    let vis = Tokens::new(k).icon();
+    let vis = Tokens::new(k).icon_fit(vbh);
     // 图标在槽内居中，可见边界比槽外框还往里：内衬 + 半个"槽宽−图标宽"。
     let v_in = vpad + ((vbn - vis) / 2).max(0);
     // 稿子的 flex 行按外框 gap 对缝：皮肤写 `in_l/in_r=0` 就不再拿图标内衬去抵缝，
@@ -7761,7 +7928,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let sh = sslot.and_then(|i| i.h).map(pxk).unwrap_or((26.0 * u * k).round() as i32);
     // 图标尺寸只认统一档（`g.icon`）：槽 `icon` 与视图四档一同退位，
     // 免得皮肤钉一份、设置里调不动。胶囊壳（高/圆角/内衬）照旧问槽。
-    let sc_icon = Tokens::new(k).icon();
+    let sc_icon = Tokens::new(k).icon_fit(sh);
     let hint = "查找 · 文件名";
     let key = "Ctrl+F";
     let key_w = text_w(hdc, key, a.font_bc);
@@ -7826,13 +7993,13 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let n = segs.len();
     let arrow_w = (16.0 * u * k).round() as i32;
     let dash = (5.0 * u * k).round() as i32;
-    // 段与段之间那格只留宽度：斜杠不再画字，换 `glass::vsep` 的竖线（见下面的循环），
-    // 槽宽按原斜杠量是为了**一个像素都不动两侧段的位置与命中区**。
+    // 段与段之间那格画回传统斜杠（2026-11-08：竖线跟组间分隔线混不分了）；槽宽按
+    // 斜杠本身量，两侧段的位置与命中区和竖线时期一个像素都不差。
     let sep_w = text_w(hdc, "/", a.font_bc);
     let junc = sep_w + 2 * dash;
     // 上下栏共用的那条分隔线：线宽，以及「线宽 + 两侧最小留白」的整格宽，
     // 都只从 `glass::vsep_metrics` 取这一份。整格宽用来定组间缝的下限（见 `gsep`）。
-    let (sep_cell, sep_lw, _) = glass::vsep_metrics(s);
+    let (sep_cell, sep_lw, _) = glass::vsep_metrics(s, false);
     // 省略号用"次级笔"那一档（ink2）：以前写的是 0x5b6672，比这条胶囊的玻璃底
     // 还暗一点，压在浅墙上基本看不见——他 2026-11-02 说的"上栏路径要加斜杠"就是这
     // 一档：斜杠一直在画，只是画成了没有。比正文低一档、又确实读得出来，才叫分得清级。
@@ -7891,7 +8058,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         Some(w) => {
             let reserve = ((w * k).round() as i32)
                 .max(title_cap_w(cap_slot, k, false));
-            (room.right - right_pad - reserve).max(p.left + padl)
+            (room.right - right_pad - reserve).max(content_l)
         }
         None => (cap_l - (6.0 * k).round() as i32).min(p.right - padr),
     };
@@ -7902,7 +8069,8 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let zoom_r = (cap_l - sep_cell).max(p.left + padl + 1);
     let _ = gapd;
     let _ = &cfg;
-    let gpx = cfg.gap_px(k, sp * 2);
+    // 组与组之间的缝同样跟着图标走：皮肤写的基准值之上再叠 `g.icon` 增量。
+    let gpx = cfg.gap_px(k, sp * 2) + Tokens::new(k).icon_delta();
     let (placed, span) = ui::layout::place_row(
         &cfg.order,
         &defaults,
@@ -7914,7 +8082,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
                 .unwrap_or_default()
         },
         align,
-        p.left + padl,
+        content_l,
         row_r,
         gpx,
     );
@@ -7970,8 +8138,8 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         // `search.x` 那截还钉得住、右缘却已经不够时，左端也一起往左让（宽度归它
         // 自己伸缩，命中区跟着变），免得视图组压进地址组。宽窗口下 `search.x`
         // 原样生效、一个像素不动。
-        let sright = (rv.left - sep_cell).max(p.left + padl + 2);
-        let sleft = r0.left.min(sright - 1).max(p.left + padl + 1);
+        let sright = (rv.left - sep_cell).max(content_l + 2);
+        let sleft = r0.left.min(sright - 1).max(content_l + 1);
         let rs = RECT { left: sleft, right: sright, ..r0 };
         (rz, rv, rs)
     } else {
@@ -7996,7 +8164,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         RECT { left: tr.left - zgap - zbtn, top: cy - zbtn / 2, right: tr.left - zgap, bottom: cy + zbtn / 2 };
     // 地址栏一律靠左（2026-11-07 他定）：从槽位左缘起排，不再在可用区里取中。
     // 放不下时仍走下面那套省略号裁剪，不压到右端搜索/视图/缩放三簇。
-    let nav_l = p.left + padl;
+    let nav_l = content_l;
     // 地址组到查找框之间也只留一道 `sep_cell`：面包屑放不下就在组内收成 …，
     // 不再按"剩多少算多少"来定缝——那样路径一短缝就变宽，四道缝又不一样了。
     let nav_r = (rs.left - sep_cell).max(nav_l + 1);
@@ -8005,7 +8173,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let avail = (bc_right - arrow_w - bx0).max(0);
     a.sarc_grow = sc_w - base_w;
     // 内容总宽（各宽 + 各缝），下一帧 zones 拿它把胶囊收到正好。
-    a.path_w = padl + span + padr;
+    a.path_w = padl + brand_all + span + padr;
     for (id, name) in ["addr", "search", "view", "zoom"].iter().enumerate() {
         let r = [ra, rs, rv, rz][id];
         draw_slot_label(hdc, a.font_sm, cfg, name, r, pal.ink2);
@@ -8034,10 +8202,17 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let mut cri = 0usize;
     for (oi, it) in order.iter().enumerate() {
         if oi > 0 {
-            // 层级之间只留一种分隔：原来那个 "/" 直接换成竖线。斜杠和竖线叠在同一格
-            // （`junc` 总共才十来个像素）会变成两种分隔标记，观感重复；所以不叠加，
-            // 由竖线接管。槽宽与两侧 `dash` 原样，段的起笔位置和命中区不动。
-            glass::vsep(hdc, s, bx + (sep_w - sep_lw) / 2, p.top, p.bottom);
+            // 层级之间回到传统斜线：竖线和组间那几道分隔线同一个样，路径段一多
+            // 就被看成一条条分隔线（他 2026-11-08）。斜杠仍是淡印档那支笔，
+            // 槽宽（按斜杠量的）与两侧 `dash` 原样，段的起笔位置和命中区不动。
+            txt(
+                hdc,
+                &RECT { left: bx, top: p.top, right: bx + sep_w, bottom: p.bottom },
+                "/",
+                sep_c,
+                a.font_bc,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            );
             bx += sep_w + dash;
         }
         match it {
@@ -8415,16 +8590,18 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         "zoom" => rz,
         _ => ra,
     };
+    // ▾ 的墨迹宽：它在 arrow_w 的盒里居中，盒比字宽出一截，按盒右缘取中线就偏右。
+    let vink_w = text_w(hdc, "▾", a.font_bc);
     let vis_l = |id: &str| {
         let i = slot_ix(id);
         slot_rect(id).left + labels[i] + specs[i].in_l
     };
     let vis_r = |id: &str| {
         if id == "addr" {
-            // 地址组看得见的右缘是面包屑末尾那枚 ▾（`ar`），不是 place_row 排出来的
-            // 那个"吃掉剩余宽"的槽右缘——后者早就不等于查找框实际左缘，按它取中会
-            // 把线画进没有控件的空白里，这道缝以前整条都没画出来。
-            ar.right
+            // 地址组看得见的右缘是面包屑末尾那枚 ▾ 的**墨迹**（不是 ar 右缘，见上），
+            // 不是 place_row 排出来的那个"吃掉剩余宽"的槽右缘——后者早就不等于查找框
+            // 实际左缘，按它取中会把线画进没有控件的空白里，这道缝以前整条都没画出来。
+            ar.right - (arrow_w - vink_w) / 2
         } else {
             let i = slot_ix(id);
             slot_rect(id).right - specs[i].in_r
@@ -8439,7 +8616,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         if let Some(pv) = prev {
             let (l, r) = (vis_r(pv), vis_l(id));
             if r - l >= sep_lw {
-                glass::vsep(hdc, s, l + (r - l - sep_lw) / 2, p.top, p.bottom);
+                glass::vsep(hdc, s, l + (r - l - sep_lw) / 2, p.top, p.bottom, true);
             }
         }
         prev = Some(id.as_str());
@@ -8447,7 +8624,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     // 右端：缩放组与窗钮那一格之间也是两组，同一个判据。
     let cg = cap_l - vis_r("zoom");
     if cg >= sep_lw {
-        glass::vsep(hdc, s, vis_r("zoom") + (cg - sep_lw) / 2, p.top, p.bottom);
+        glass::vsep(hdc, s, vis_r("zoom") + (cg - sep_lw) / 2, p.top, p.bottom, true);
     }
 }
 
@@ -8903,7 +9080,7 @@ unsafe fn paint_org(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let arrow_w = px(12.0);
     let tk = Tokens::new(k);
     let cbox = ui::list::check_size(&tk);
-    let isz = px(visual_icon());
+    let isz = tk.icon_fit(rh);
     a.org_hits.clear();
     a.org_checks.clear();
     a.org_ui.clear();
@@ -9374,7 +9551,7 @@ unsafe fn paint_org_old(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             ));
         }
         let ix = chk.right + (4.0 * k) as i32;
-        let isz = (visual_icon() * k).round() as i32;
+        let isz = Tokens::new(k).icon_fit(rh);
         let ik = if r.id == 0 { Ik::Pic } else { Ik::Folder };
         // 文件夹图标是例外：选中/点击恒常态色，不跟三态；「全部图片」那枚走三态入口。
         let iic = if ik == Ik::Folder {
@@ -9496,19 +9673,39 @@ unsafe fn paint_org_old(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
 
 // ---- 右侧栏第二页：批量转换 ----
 
-/// 右栏标题带上的页签。每页一个 ✕，只关自己那一页；两页都关掉整条栏才收。
-/// 文字一律同一档字号、同一个居中区（每页都留出同宽的 ✕ 槽）：
-/// 切页只换颜色和下划线，标签不会因为活动页多了一颗叉就往旁边挪、往大一号长。
+/// 右栏标题带上的页签。单击切页，双击哪一枚就关哪一页；全关掉整条栏才收。
+/// 页签上不再画关闭 ✕（2026-11-08 他定），标签独占整格：
+/// 文字一律同一档字号、同一个居中区，切页只换颜色和下划线，标签不挪不缩。
 unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active: u8) {
+    paint_dock_tabs_ex(hdc, a, s, head, active, true, false);
+}
+
+/// `hit = false`：不登记命中、不响应悬停与图标放大（皮肤设置页的样张用这一支）；
+/// `sample = true`：固定画四枚样签，不读主窗此刻开着哪几页。
+/// 几何、等分规则、取色与字号仍与右栏那一支完全同一份，改动只有"认不认鼠标"。
+unsafe fn paint_dock_tabs_ex(
+    hdc: HDC,
+    a: &mut App,
+    s: &Theme,
+    head: &RECT,
+    active: u8,
+    hit: bool,
+    sample: bool,
+) {
     let k = s.scale;
     let tk = Tokens::new(k);
     // 页签条不许越过窗口右缘。皮肤把 `L.slots.right.item.tabs.w` 写成固定 360 设计像素，
-    // 右栏比这个宽度窄（拖窄过、或窗口本来就小）时这一条比栏还宽，最右边那格 ✕
-    // 整个落到窗口外面——看不见也点不到，"只剩一个标签时关不掉"就是这么来的。
-    // 只夹窗口右缘还不够：右栏右缘离窗口右缘还有一段留白，夹到窗口就等于让 ✕
-    // 画到栏外去（他 2026-11-07 报的）。调用方已把 `head` 夹进 `z.insp`，这里再用
-    // 客户区当最后一道闸。
+    // 右栏比这个宽度窄（拖窄过、或窗口本来就小）时这一条比栏还宽，最后一枚页签
+    // 整个落到窗口外面——看不见也点不到。只夹窗口右缘还不够：右栏右缘离窗口右缘
+    // 还有一段留白，夹到窗口就等于让页签画到栏外去（他 2026-11-07 报的）。
+    // 调用方已把 `head` 夹进 `z.insp`，这里再用客户区当最后一道闸。
     let head = RECT { right: head.right.min(a.client.right), ..*head };
+    // 皮肤键 sf.tab_style：0 = 现状（保持逐像素原样），1/2/3 = 三套新样式。
+    let tab_style = crate::theme::visual().tab_style().clamp(0, 3);
+    if tab_style != 0 {
+        paint_dock_tabs_styled(hdc, a, s, &head, active, tab_style, hit, sample);
+        return;
+    }
     // 页签条内衬/缝也可落槽（稿子 B：左右 18、相邻 14）。
     let tsl = s.layout.slots.right.item("tabs");
     let pad = tsl.and_then(|i| i.pad).map(|v| (v * k).round() as i32).unwrap_or_else(|| tk.tab_pad());
@@ -9519,34 +9716,30 @@ unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active:
         return;
     }
     // 参数组 B（`sf.frame=0`）：稿子 .tabs 是"透明文字页签 + 选中下划线 + 一条底边"，
-    // 没有底色块；宽度按枚数等分（2026-11-05 口径，单枚时整条铺满），每枚右侧留 ✕ 槽。
+    // 没有底色块；宽度按枚数等分（2026-11-05 口径，单枚时整条铺满）。
     // 老皮肤仍走原来的等分色块。
     let clean = xsee_host::frame::style().is_none();
-    // 条上只留开着的页：点掉哪个 ✕，那个标签当场没了（原来四颗常驻、关掉的暗着，
+    // 条上只留开着的页：双击哪个页签，那个标签当场没了（原来四颗常驻、关掉的暗着，
     // 他要的是"关掉就消失"，四个都关才一起不见是错的）。重新打开走左栏和菜单。
     // 标签名一律两个字（2026-11-02 他定）：四个标签等分宽度本来就窄，
     // "图片分类""格式转换""以图搜图"四字一挤，字号一大就只剩省略号了。
-    let all: [(usize, usize, &str, bool); 4] = [
-        (C_TAB_PV, M_PANE_PV, "预览", a.pane_pv),
-        (C_TAB_ORG, M_ORG_CLOSE, "分类", a.org_open),
-        (C_TAB_CONV, C_CLOSE, "转换", a.conv_open),
-        (C_TAB_SEARCH, M_SEARCH_CLOSE, "搜图", a.search_open),
+    let all: [(usize, &str, bool); 4] = [
+        (C_TAB_PV, "预览", a.pane_pv),
+        (C_TAB_ORG, "分类", a.org_open),
+        (C_TAB_CONV, "转换", a.conv_open),
+        (C_TAB_SEARCH, "搜图", a.search_open),
     ];
-    let defs: Vec<(usize, usize, &str)> = all
-        .iter()
-        .filter(|(_, _, _, open)| *open)
-        .map(|&(id, close_id, label, _)| (id, close_id, label))
-        .collect();
+    let defs: Vec<(usize, &str)> = if sample {
+        all.iter().map(|&(id, label, _)| (id, label)).collect()
+    } else {
+        all.iter()
+            .filter(|(_, _, open)| *open)
+            .map(|&(id, label, _)| (id, label))
+            .collect()
+    };
     let n = defs.len().max(1) as i32;
-    // ✕ 槽宽 / 槽右内距 / 叉的半对角：三项都走皮肤槽（`close` `in_r` `icon`）。
-    let xw = tsl.and_then(|i| i.close).map(|v| (v * k).round() as i32).unwrap_or((12.0 * k) as i32);
+    // 下划线左右内距走皮肤槽 `in_r`（原来这格给 ✕ 让位用，✕ 撤了只剩这一处消费者）。
     let lp = tsl.and_then(|i| i.in_r).map(|v| (v * k).round() as i32).unwrap_or((2.0 * k) as i32);
-    let xd = tsl.and_then(|i| i.icon).map(|v| (v * k).round() as i32).unwrap_or((3.2 * k) as i32);
-    // ✕ 槽上下内距也走槽；没写就保持老观感（干净版式 6、老版式 2）。
-    let cpx = tsl
-        .and_then(|i| i.close_pad)
-        .map(|v| (v * k).round() as i32)
-        .unwrap_or(if clean { (6.0 * k) as i32 } else { (2.0 * k) as i32 });
     // 选中态底缘那条线的厚度也走槽（稿子 2px）。
     let barh = ((tsl.and_then(|i| i.bar).unwrap_or(2.0) * k).round() as i32).max(1);
     // 2026-11-02 他定：多标签时宽度等分。以前按每枚标签的真实字宽分基准，
@@ -9557,23 +9750,10 @@ unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active:
     let avail = (inner_r - inner_l - gap * (n - 1)).max(minw);
     let base = (avail / n).max(minw);
     let rem = (avail - base * n).max(0);
-    // 底边那条 1px --line 先铺：选中页签的 2px 主题色下划线要压在它上面。
-    if clean {
-        fill(
-            hdc,
-            &RECT {
-                left: head.left,
-                top: head.bottom - 1,
-                right: head.right,
-                bottom: head.bottom,
-            },
-            s.skin.line,
-        );
-    }
     let mut l = inner_l;
-    for (i, &(id, close_id, label)) in defs.iter().enumerate() {
+    for (i, &(id, label)) in defs.iter().enumerate() {
         // 最后一格不许越过内衬右缘：栏被挤到比 `min_w` 还窄时宁可把这一格收窄
-        // （字走省略号），也不能让它连同 ✕ 顶出栏外。
+        // （字走省略号），也不能让它顶出栏外。
         let tw = (base + i32::from((i as i32) < rem))
             .max(minw)
             .min((inner_r - l).max(0));
@@ -9599,51 +9779,13 @@ unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active:
             _ => 3,
         };
         let on = active == tab_idx as u8;
-        let hot = over(&r, a.pt.0, a.pt.1);
-        // ✕ 槽：等分宽里固定让出一格（槽宽 `close`、右内距 `in_r`、上下内距 `close_pad`）。
-        // 落点先夹在本页签矩形内：栏被挤窄、页签比 ✕ 槽还窄时，叉宁可贴着字也不能
-        // 跑到这一格的左边或右边去。
-        let mut xr = RECT {
-            left: (r.right - xw - lp).max(r.left),
-            top: (r.top + cpx).min(r.bottom - 1),
-            right: (r.right - lp).max(r.left + 1),
-            bottom: (r.bottom - cpx).max(r.top + 1),
-        };
-        // 页签压矮后（2026-11-07 ×0.7）上下内距会把 ✕ 槽挤得比叉身还窄：按叉宽 + 2px
-        // 兜底，仍以页签竖直中线为轴，叉居中、悬停/点击也还够点。
-        let need = xd * 2 + 2;
-        if xr.bottom - xr.top < need {
-            let cy = (r.top + r.bottom) / 2;
-            let hh = (need / 2).max(1);
-            xr.top = (cy - hh).max(r.top + 1);
-            xr.bottom = (cy + hh).min(r.bottom - 1).max(xr.top + 1);
-        }
-        let xk = iconzoom::key(iconzoom::GRP_TABS, close_id as u64);
-        let xh = over(&xr, a.pt.0, a.pt.1) || a.zoom_pin == xk;
-        // ✕ 也是图标钮：跟全软件其它图标同一个出口——指上去放大、冒名字、命中记整枚槽。
-        let xz = (xd * 2).max(8);
-        let room = a.client;
-        let (gx, gy, gz) = iconzoom::hook(
-            &mut a.zoom,
-            hdc,
-            &s.skin,
-            iconzoom::GRP_TABS,
-            close_id as u64,
-            ((xr.left + xr.right - xz) / 2, (xr.top + xr.bottom - xz) / 2, xz),
-            &format!("关闭{label}"),
-            a.font,
-            k,
-            iconzoom::Side::Below,
-            &room,
-            xh,
-        );
-        a.zoom.hit_box(xk, xr);
-        let lbl = if clean {
-            RECT { left: r.left, top: r.top, right: xr.left, bottom: r.bottom }
-        } else {
-            // 两边对称让出 ✕ 槽的宽度。
-            RECT { left: r.left + xw + lp, top: r.top, right: r.right - xw - lp, bottom: r.bottom }
-        };
+        let hot = hit && over(&r, a.pt.0, a.pt.1);
+        // 文字单独一条带：上缘留一点、下缘离条底那条线留出 3 设计像素，
+        // 整段比条高中线略高；四档都走这一份，页签底色/下划线仍按整格 `r` 画。
+        let (tt, tb) = tab_text_band(head.top, head.bottom, k);
+        // ✕ 撤了，标签独占整格：文字在这条带里居中，命中区就是整枚页签。
+        let lbl = RECT { left: r.left, top: tt, right: r.right, bottom: tb };
+        let tab_hit = r;
         let lf = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
         if clean {
             // 页签选中态回设计原样：不铺底，只在底缘压一条 2px 主题色，字重 600。
@@ -9662,62 +9804,238 @@ unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active:
             let c = clean_tab_ink(&s.skin, on, hot);
             let f = if on { a.font_tab_b } else { a.font_tab };
             txt(hdc, &lbl, label, c, f, lf);
-            // 页签关闭 ✕ 是图标钮：常态黑档、悬停主题色。
-            let xc = icon_ink(
-                &s.skin,
-                if xh { ui::control::Fill::Hover } else { ui::control::Fill::Normal },
-                s.skin.pane_head,
-            );
-            xmark(hdc, gx + gz / 2, gy + gz / 2, (gz / 2).max(1), xc);
-            a.ui.add(
-                close_id,
-                ui::control::Role::IconButton,
-                ui::control::Variant::Ghost,
-                xr,
-                ui::control::State { hover: xh, ..ui::control::State::default() },
-            );
         } else {
-
             let st = ui::control::State { hover: hot, selected: on, ..ui::control::State::default() };
             let spec = ui::kit::tab(hdc, &tk, &s.skin, r, st, s.skin.pane_head);
-            // ✕ 悬停不再垫一块底：反馈只做在叉上。
-            xmark(
-                hdc,
-                gx + gz / 2,
-                gy + gz / 2,
-                (gz / 2).max(1),
-                icon_ink(
-                    &s.skin,
-                    ui::control::State { hover: xh, selected: on, ..Default::default() }.fill(),
-                    if on { spec.bg.unwrap_or(s.skin.pane_head) } else { s.skin.pane_head },
-                ),
-            );
-            a.ui.add(
-                close_id,
-                ui::control::Role::IconButton,
-                ui::control::Variant::Ghost,
-                xr,
-                ui::control::State { hover: xh, ..ui::control::State::default() },
-            );
             txt(hdc, &lbl, label, spec.text, a.font, lf);
         }
-        a.ui.add(
-            id,
-            ui::control::Role::Tab,
-            ui::control::Variant::Plain,
-            lbl,
-            ui::control::State { hover: hot, selected: on, ..ui::control::State::default() },
-        );
+        if hit {
+            a.ui.add(
+                id,
+                ui::control::Role::Tab,
+                ui::control::Variant::Plain,
+                tab_hit,
+                ui::control::State { hover: hot, selected: on, ..ui::control::State::default() },
+            );
+        }
         // 回归探针：_smoke_b.py 点页签靠这行拿真实矩形。和 PDOCK 一样单开一枚开关，
         // 不跟着 XSEE_FRAMES 走——它在页签循环里，每帧几次写盘会污染耗时口径。
-        if probe_hits() {
+        if !sample && probe_hits() {
             probe_line(&format!(
-                "PTAB i={} body={},{},{},{} x={},{},{},{}",
-                i, r.left, r.top, r.right, r.bottom, xr.left, xr.top, xr.right, xr.bottom
+                "PTAB i={} body={},{},{},{}",
+                i, r.left, r.top, r.right, r.bottom
             ));
         }
     }
+    // 条底那条线最后画：压在所有页签底色与选中下划线之上，四档通长无断口。
+    paint_tab_rule(hdc, s, &head);
 }
+
+/// 页签文字带：上缘留 1 设计像素，下缘离条底那条线留 3 设计像素（线自身另算 1 行），
+/// 文字中心因此比条高中线略高 1~2 像素。四档共用这一份，绘制与字号收敛同源。
+fn tab_text_band(top: i32, bottom: i32, k: f64) -> (i32, i32) {
+    let lh = ((1.0 * k).round() as i32).max(1);
+    let tg = ((0.5 * k).round() as i32).max(1);
+    let bg = ((3.0 * k).round() as i32).max(2);
+    let t = top + tg;
+    let b = (bottom - lh - bg).max(t + 1);
+    (t, b)
+}
+
+/// 同一条文字带的净高（整条高度为 `bar` 时）。字号超过它时按它收敛，
+/// 保证放大后的页签字既不会被上缘裁掉，也不会压到条底的分隔线。
+fn tab_band_h(bar: i32, k: f64) -> i32 {
+    let (t, b) = tab_text_band(0, bar, k);
+    b - t
+}
+
+/// 页签条下缘那条通长横线：四档都画，落在页签条最后一排像素上，正文第一像素不占。
+/// 高度按 DPI 至少 1 物理像素；宽度横贯整条（含左右内衬），无断口。
+unsafe fn paint_tab_rule(hdc: HDC, s: &Theme, head: &RECT) {
+    let lh = ((1.0 * s.scale).round() as i32).max(1);
+    fill(
+        hdc,
+        &RECT { left: head.left, top: head.bottom - lh, right: head.right, bottom: head.bottom },
+        rule_ink(s),
+    );
+}
+
+/// `sf.tab_style` 的三套新页签画法。和 0 档共用同一条页签条矩形、等分规则与命中表，
+/// 只在「选中怎么标、前后缝」上分档——文字字号四档一律取同一支，
+/// 强调只靠颜色/下划线/底色，不靠加粗或换档：
+/// 1 = 主题色实底块；2 = 与栏同色浮卡 + 1px 细边；3 = 无底，竖细线分隔 + 主题色字。
+unsafe fn paint_dock_tabs_styled(
+    hdc: HDC,
+    a: &mut App,
+    s: &Theme,
+    head: &RECT,
+    active: u8,
+    style: i32,
+    hit: bool,
+    sample: bool,
+) {
+    let k = s.scale;
+    let tk = Tokens::new(k);
+    // 四档一律用页签自己的字号档（`font_tab`），与 0 档同源；这里不再按干净/老版式分字。
+    let tsl = s.layout.slots.right.item("tabs");
+    let pad = tsl.and_then(|i| i.pad).map(|v| (v * k).round() as i32).unwrap_or_else(|| tk.tab_pad());
+    let gap = tsl.and_then(|i| i.gap).map(|v| (v * k).round() as i32).unwrap_or_else(|| tk.tab_gap());
+    let inner_l = head.left + pad;
+    let inner_r = head.right - pad;
+    if inner_r <= inner_l {
+        return;
+    }
+    let all: [(usize, &str, bool); 4] = [
+        (C_TAB_PV, "预览", a.pane_pv),
+        (C_TAB_ORG, "分类", a.org_open),
+        (C_TAB_CONV, "转换", a.conv_open),
+        (C_TAB_SEARCH, "搜图", a.search_open),
+    ];
+    let defs: Vec<(usize, &str)> = if sample {
+        all.iter().map(|&(id, label, _)| (id, label)).collect()
+    } else {
+        all.iter()
+            .filter(|(_, _, open)| *open)
+            .map(|&(id, label, _)| (id, label))
+            .collect()
+    };
+    let n = defs.len().max(1) as i32;
+    let minw = tsl.and_then(|i| i.min_w).map(|v| (v * k).round() as i32).unwrap_or(10);
+    // 1/2 档留缝、整枚页签往里收 1px 做成色块；3 档无缝，靠竖线分隔。
+    let style_gap = match style {
+        1 => gap.max((4.0 * k) as i32),
+        2 => gap.max((5.0 * k) as i32),
+        _ => 0,
+    };
+    let inset = if style == 3 { 0 } else { (1.0 * k) as i32 };
+    let avail = (inner_r - inner_l - style_gap * (n - 1)).max(minw);
+    let base = (avail / n).max(minw);
+    let rem = (avail - base * n).max(0);
+    let down = GetKeyState(VK_LBUTTON.0 as i32) < 0;
+    let line = s.skin.border(BorderRole::Hair);
+    let mut l = inner_l;
+    for (i, &(id, label)) in defs.iter().enumerate() {
+        let tw = (base + i32::from((i as i32) < rem))
+            .max(minw)
+            .min((inner_r - l).max(0));
+        if tw <= 0 {
+            break;
+        }
+        let r = RECT {
+            left: l,
+            top: (head.top + inset).min(head.bottom - 1),
+            right: l + tw,
+            bottom: (head.bottom - inset).max(head.top + 1),
+        };
+        l = r.right + style_gap;
+        let tab_idx = match id {
+            C_TAB_PV => 2,
+            C_TAB_ORG => 0,
+            C_TAB_CONV => 1,
+            _ => 3,
+        };
+        let on = active == tab_idx as u8;
+        let hot = hit && over(&r, a.pt.0, a.pt.1);
+        let press = hot && down;
+        // 和 0 档同一条文字带：垂直方向统一上移，不随各档的块内衬各算一次。
+        let (tt, tb) = tab_text_band(head.top, head.bottom, k);
+        // ✕ 撤了，标签独占整格；命中区就是整枚页签（双击关页，见 `conv_command`）。
+        let lbl = RECT { left: r.left, top: tt, right: r.right, bottom: tb };
+        let tab_hit = r;
+        let lf = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+        let rad = tk.radius((r.bottom - r.top).max(1));
+        // 1 档：主题色实底；2 档：与栏同色浮卡 + 1px 细边；3 档只画分隔线。
+        if style == 1 {
+            if on || press {
+                let bg = if on {
+                    if press {
+                        s.skin.accent(AccentRole::Deep)
+                    } else {
+                        s.skin.state_bg(StateRole::Selected, s.skin.pane_head)
+                    }
+                } else {
+                    s.skin.state_bg(StateRole::Pressed, s.skin.pane_head)
+                };
+                glass::fill_round(hdc, &r, rad, rad, bg, 255);
+            }
+        } else if style == 2 {
+            if on || press {
+                let bg = if on { s.skin.pane_head } else { s.skin.state_bg(StateRole::Pressed, s.skin.pane_head) };
+                glass::fill_round(hdc, &r, rad, rad, bg, 255);
+                glass::ring(
+                    hdc,
+                    &r,
+                    rad,
+                    if press { s.skin.border(BorderRole::ControlHot) } else { s.skin.border(BorderRole::Control) },
+                );
+            }
+        } else if i + 1 < defs.len() {
+            fill(
+                hdc,
+                &RECT {
+                    left: r.right,
+                    top: r.top + (4.0 * k) as i32,
+                    right: r.right + 1,
+                    bottom: r.bottom - (4.0 * k) as i32,
+                },
+                line,
+            );
+        }
+        let ink = if style == 1 {
+            if on {
+                let bg = if press {
+                    s.skin.accent(AccentRole::Deep)
+                } else {
+                    s.skin.state_bg(StateRole::Selected, s.skin.pane_head)
+                };
+                s.skin.ink_on(bg)
+            } else if hot || press {
+                s.skin.accent(AccentRole::Base)
+            } else {
+                s.skin.text(TextRole::Secondary)
+            }
+        } else if style == 2 {
+            if on {
+                s.skin.text(TextRole::Primary)
+            } else if hot || press {
+                s.skin.accent(AccentRole::Base)
+            } else {
+                s.skin.text(TextRole::Secondary)
+            }
+        } else if on || hot || press {
+            s.skin.accent(AccentRole::Base)
+        } else {
+            s.skin.text(TextRole::Faint)
+        };
+        // 页签字号：四档一律读 `font_tab` 这一支（缺键回落标题字号，与 0 档逐像素同源）。
+        // 选中与否不换字号、不换字重，强调只落在颜色与底/线上。
+        let f = if on { a.font_tab_b } else { a.font_tab };
+        let mut td = lbl;
+        if press {
+            td.top += (1.0 * k) as i32;
+            td.bottom += (1.0 * k) as i32;
+        }
+        txt(hdc, &td, label, ink, f, lf);
+        if hit {
+            a.ui.add(
+                id,
+                ui::control::Role::Tab,
+                ui::control::Variant::Plain,
+                tab_hit,
+                ui::control::State { hover: hot, selected: on, pressed: press, ..ui::control::State::default() },
+            );
+        }
+        if !sample && probe_hits() {
+            probe_line(&format!(
+                "PTAB i={} body={},{},{},{}",
+                i, r.left, r.top, r.right, r.bottom
+            ));
+        }
+    }
+    // 条底那条线最后画：压在所有页签底色与选中下划线之上，四档通长无断口。
+    paint_tab_rule(hdc, s, head);
+}
+
 unsafe fn paint_insp_tabs(hdc: HDC, a: &mut App, s: &Theme, r: &RECT, active: u8) {
     let k = s.scale;
     let px = |v: f64| (v * k).round() as i32;
@@ -9973,24 +10291,47 @@ fn conv_pad(k: f64) -> i32 {
     (9.0 * k).round() as i32
 }
 
-/// 分组之间那条横向分隔线。批量转换页和以图搜图页共用同一支取色/落笔，
-/// 两页的分组缝不会再出现两种灰。
-unsafe fn conv_rule(hdc: HDC, s: &Theme, r: &RECT, y: i32) {
+/// 横向分隔线唯一的取色口：批量转换页的分组线、右栏页签条底边共用这一支。
+/// 干净版式（`sf.frame=0`）取皮肤结构线 `line`，老版式取玻璃调色板 `ink2`——
+/// 原来两处各算一次，现在只在这里选一次，页签那条线不可能再和转换页的灰分家。
+/// 可见度兜底同理只写在这一次：细线与右栏栏面的对比不到 1.5 时，按同一套步长
+/// 往正文字色 `ink` 靠，29 套皮肤走同一条路，不逐套改数值、不另造颜色。
+fn rule_ink(s: &Theme) -> u32 {
     let p = glass::pal(&s.skin);
-    // 参数组 B（`sf.frame=0`）的分组线取稿子的结构线色 `line`（#e3e6eb），
-    // 老皮肤仍走原来那道 0x9aa3ad 的浅灰。
-    let lc = if xsee_host::frame::style().is_none() { s.skin.line } else { p.ink2 };
-    hline(hdc, r.left, r.right, y, lc);
+    let base = if xsee_host::frame::style().is_none() { s.skin.line } else { p.ink2 };
+    // 线落在右栏那层玻璃面上：取栏面的实际合成色（tint 叠在地面上）当底。
+    let v = crate::theme::visual();
+    let tint = if v.tint() == 0 { p.pane_solid } else { v.tint() };
+    let bg = theme::mix(p.wall, tint, v.opacity().clamp(0.0, 1.0));
+    const MIN: f64 = 1.5;
+    if theme::contrast(base, bg) >= MIN {
+        return base;
+    }
+    let ink = s.skin.ink;
+    (1..=12)
+        .map(|n| theme::mix(base, ink, n as f64 / 12.0))
+        .find(|c| theme::contrast(*c, bg) >= MIN)
+        .unwrap_or(ink)
+}
+
+/// 分组之间那条横向分隔线。批量转换页和以图搜图页共用同一支取色/落笔，
+/// 两页的分组缝不会再出现两种灰；页签条底边也取同一支（见 `rule_ink`）。
+unsafe fn conv_rule(hdc: HDC, s: &Theme, r: &RECT, y: i32) {
+    hline(hdc, r.left, r.right, y, rule_ink(s));
 }
 
 /// 分组条（稿子 .sec）：一行放大的粗字，组与组之间压一条分割线。
 /// `rule` = 这一组上面要不要一条分割线：输出/调整/水印/重命名四个模块之间各有一条，
 /// 线色和这一页页脚那条同档（本体往白 6%），第一组顶着页签条所以不给线。
-unsafe fn conv_sec(hdc: HDC, a: &App, s: &Theme, r: RECT, label: &str, rule: bool) {
+/// 返回标题字身实测高度：调用方按「缝 + 标题高 + gap」推进 y，标题下的缝才和
+/// 别的行距同一个数（cap_h 比字身高出的一截不再混进间距里）。
+unsafe fn conv_sec(hdc: HDC, a: &App, s: &Theme, r: RECT, label: &str, rule: bool) -> i32 {
     let p = glass::pal(&s.skin);
     let k = s.scale;
     let pad = conv_pad(k);
-    let above = if rule { conv_sec_head(k) } else { (4.0 * k) as i32 };
+    // 标题到上面的缝：有线 = 线到标题一道缝；第一组没有线，标题就贴着矩形顶
+    // （矩形顶已经让过 body 的统一间距）。这一页所有竖向缝只有一个数：conv_sec_head。
+    let above = if rule { conv_sec_head(k) } else { 0 };
     if rule {
         // 线压在分组条上沿，上下各留 `conv_sec_head`：上一块内容和这一组标题到线的缝一样宽。
         conv_rule(hdc, s, &r, r.top);
@@ -10007,12 +10348,15 @@ unsafe fn conv_sec(hdc: HDC, a: &App, s: &Theme, r: RECT, label: &str, rule: boo
     };
     // 批量转换页的分组标题：文案紧凑，字与字之间不加额外字距。
     txt(hdc, &tr, label, p.ink, a.font_sec, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    th
 }
 
 /// 控件前面的小标题，右边可以跟一个当前值。
+/// 标签和数值同一支笔（正文主墨）：标签以前落在灰显档（Disabled）上，和旁边的
+/// 数值深浅不一，看着像整页文字没配过色（他 2026-11-08）；层级由字号档给。
 unsafe fn conv_cap(hdc: HDC, a: &App, s: &Theme, r: RECT, label: &str, value: &str) {
     let p = glass::pal(&s.skin);
-    txt(hdc, &r, label, p.ink4, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    txt(hdc, &r, label, p.ink, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     if !value.is_empty() {
         txt(hdc, &r, value, p.ink, a.font_num, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
     }
@@ -10100,7 +10444,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let x0 = body.left + pad;
     let xr = body.right - pad - sbw;
     let cw = (xr - x0).max(30);
-    let gap = (5.0 * k) as i32;
+    // 这一页的竖向间距只有一个数：行距、标题到内容、内容到分割线、线到下一组
+    // 标题，全走 `conv_sec_head` 这一份（他 2026-11-08：统一间距）。标签行和它
+    // 管的那格控件之间不另加缝——标签是这格的说明，不是上一行的延续。
+    let gap = conv_sec_head(k);
     // 统一控件高度：格式/同名/缩放按钮、目录框、输入框、页脚「开始转换/重置」全取这一处。
     let ctrl_h = Tokens::new(k).ctrl_h();
     let rh = ctrl_h;
@@ -10109,15 +10456,15 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let c3 = (cw - gap * 2) / 3;
     let c4 = (cw - gap * 3) / 4;
     let c5 = (cw - gap * 4) / 5;
-    let top0 = body.top + (6.0 * k) as i32;
+    let top0 = body.top + gap;
     let mut y = top0 - a.conv_scroll;
     a.conv_edit_rects = [RECT::default(); E_N];
     // 这一页从这里起推进命中表的矩形，到页脚前一段好整条挑出来裁（见下面 split_off）
     let hit_mark = a.ui.controls.len();
 
     // —— 输出 ——
-    conv_sec(hdc, a, s, RECT { left: g.left, top: y, right: g.right, bottom: y + cap_h }, "输出", false);
-    y += cap_h + gap;
+    let th = conv_sec(hdc, a, s, RECT { left: g.left, top: y, right: g.right, bottom: y + cap_h }, "输出", false);
+    y += th + gap;
     conv_cap(hdc, a, s, RECT { left: x0, top: y, right: x0 + cw, bottom: y + cap_h }, "格式", "");
     y += cap_h;
     // 名单和对话框那份同源：`encode::FORMATS` 是唯一出处，增删格式只改一处。
@@ -10198,12 +10545,12 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             a.conv_overwrite == *val,
         );
     }
-    // 到分割线的那条缝和线到「调整」标题的缝同宽（`conv_sec_head`）。
-    y += rh + conv_sec_head(k);
+    // 到分割线的那条缝 = 统一间距；线到「调整」标题同宽。
+    y += rh + gap;
 
     // —— 调整 ——
     let sec_h = cap_h + conv_sec_head(k);
-    conv_sec(
+    let th = conv_sec(
         hdc,
         a,
         s,
@@ -10211,7 +10558,7 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         "调整",
         true,
     );
-    y += sec_h + gap;
+    y += conv_sec_head(k) + th + gap;
     conv_cap(hdc, a, s, RECT { left: x0, top: y, right: x0 + cw, bottom: y + cap_h }, "缩放", "");
     y += cap_h;
     for (i, name) in ["原样", "适应", "填充", "拉伸", "缩小"].iter().enumerate() {
@@ -10244,7 +10591,7 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         hdc,
         &RECT { left: xmul, top: y, right: xmul + (8.0 * k) as i32, bottom: y + eh },
         "×",
-        s.skin.bar(theme::B_RIGHT),
+        s.skin.text(TextRole::Primary),
         a.font_sm,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
@@ -10329,10 +10676,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     y += cap_h;
     let sr = RECT { left: x0, top: y, right: xr, bottom: y + (14.0 * k) as i32 };
     conv_slider(hdc, a, s, sr, C_SHARP, a.conv_sharp as i32, 0, 30);
-    y += sr.bottom - sr.top + conv_sec_head(k);
+    y += sr.bottom - sr.top + gap;
 
     // —— 水印 ——
-    conv_sec(
+    let th = conv_sec(
         hdc,
         a,
         s,
@@ -10341,12 +10688,12 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         true,
     );
     // 单位说明单独一行，和这一页其它文字同一个左内衬起点。
-    y += sec_h + gap;
+    y += conv_sec_head(k) + th + gap;
     txt(
         hdc,
         &RECT { left: x0, top: y, right: xr, bottom: y + cap_h },
         "字号按长边百分比",
-        s.skin.bar(theme::B_RIGHT),
+        s.skin.text(TextRole::Primary),
         a.font_sm,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
     );
@@ -10408,10 +10755,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     y += cap_h;
     let sr = RECT { left: x0, top: y, right: xr, bottom: y + (14.0 * k) as i32 };
     conv_slider(hdc, a, s, sr, C_WM_OPAC, a.conv_wm_opac as i32, 0, 100);
-    y += sr.bottom - sr.top + conv_sec_head(k);
+    y += sr.bottom - sr.top + gap;
 
     // —— 重命名 ——
-    conv_sec(
+    let th = conv_sec(
         hdc,
         a,
         s,
@@ -10419,7 +10766,7 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         "重命名",
         true,
     );
-    y += sec_h + gap;
+    y += conv_sec_head(k) + th + gap;
     conv_check(
         hdc,
         a,
@@ -10461,14 +10808,14 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         "−",
         false,
     );
-    txt(
-        hdc,
-        &RECT { left: nsx + nb + 2, top: y, right: nsx + nb + (54.0 * k) as i32, bottom: y + rh },
-        &format!("{}", a.conv_rn_start),
-        s.skin.ink,
-        a.font_num,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
+    // 数值那格换成原生输入框（和宽高同一套，只收数字）：− / + 照旧，值写进
+    // `conv_edit_rects[E_RS - E_TW]`，框由页尾统一那笔 `ui::field::paint` 画。
+    a.conv_edit_rects[E_RS - E_TW] = RECT {
+        left: nsx + nb + (4.0 * k) as i32,
+        top: y,
+        right: nsx + nb + (54.0 * k) as i32,
+        bottom: y + eh,
+    };
     conv_seg(
         hdc,
         a,
@@ -10661,6 +11008,7 @@ unsafe fn create_conv_edits(hwnd: HWND) {
                 g.conv_out.clone(),
                 g.conv_wm_text.clone(),
                 g.conv_rn_tpl.clone(),
+                g.conv_rn_start.to_string(),
             ],
             g.zf[theme::Z_ORG].f,
             g.scale,
@@ -10668,11 +11016,11 @@ unsafe fn create_conv_edits(hwnd: HWND) {
     };
     let mut made = [HWND::default(); E_N];
     for i in 0..E_N {
-        // 宽高只收数字；其余三格要能输入路径/中文。
+        // 宽高与起始编号只收数字；其余三格要能输入路径/中文。
         let spec = ui::field::FieldSpec {
             id: E_TW + i,
             text: texts[i].as_str(),
-            numeric: i < 2,
+            numeric: i < 2 || i == E_RS - E_TW,
             max_len: 0,
             center: false,
         };
@@ -10831,22 +11179,41 @@ unsafe fn close_conv_panel(hwnd: HWND) {
 }
 
 /// 面板上控件 id 的分发。命中返回 true，点击就不再落到后面的通用按钮表。
-unsafe fn conv_command(hwnd: HWND, id: usize, x: i32, r: &RECT) -> bool {
+/// 页签（2026-11-08 他定）：单击切页，双击关页——双击走的正是各页 ✕/页头开关
+/// 那同一条关闭命令（M_ORG_CLOSE / close_conv_panel / M_PANE_PV / M_SEARCH_CLOSE），
+/// 退页、还自动加宽这些口径都跟原先点 ✕ 一字不差。
+unsafe fn conv_command(hwnd: HWND, id: usize, x: i32, r: &RECT, dbl: bool) -> bool {
     match id {
         C_TAB_ORG => {
-            set_dock_tab(hwnd, 0);
+            if dbl {
+                command(hwnd, M_ORG_CLOSE);
+            } else {
+                set_dock_tab(hwnd, 0);
+            }
             return true;
         }
         C_TAB_CONV => {
-            set_dock_tab(hwnd, 1);
+            if dbl {
+                close_conv_panel(hwnd);
+            } else {
+                set_dock_tab(hwnd, 1);
+            }
             return true;
         }
         C_TAB_PV => {
-            set_dock_tab(hwnd, 2);
+            if dbl {
+                command(hwnd, M_PANE_PV);
+            } else {
+                set_dock_tab(hwnd, 2);
+            }
             return true;
         }
         C_TAB_SEARCH => {
-            set_dock_tab(hwnd, 3);
+            if dbl {
+                command(hwnd, M_SEARCH_CLOSE);
+            } else {
+                set_dock_tab(hwnd, 3);
+            }
             return true;
         }
         C_CLOSE => {
@@ -11055,14 +11422,22 @@ unsafe fn conv_command(hwnd: HWND, id: usize, x: i32, r: &RECT) -> bool {
         C_RN_DN => {
             let mut g = app().lock().unwrap();
             g.conv_rn_start = (g.conv_rn_start - 1).max(0);
+            let (ed, v) = (g.conv_edits[E_RS - E_TW], g.conv_rn_start);
             drop(g);
+            if !ed.0.is_null() {
+                set_edit_text(ed, &v.to_string());
+            }
             refresh(hwnd);
             true
         }
         C_RN_UP => {
             let mut g = app().lock().unwrap();
             g.conv_rn_start = g.conv_rn_start.saturating_add(1);
+            let (ed, v) = (g.conv_edits[E_RS - E_TW], g.conv_rn_start);
             drop(g);
+            if !ed.0.is_null() {
+                set_edit_text(ed, &v.to_string());
+            }
             refresh(hwnd);
             true
         }
@@ -11577,10 +11952,9 @@ const RAIL_LABS: [&str; RAIL_N] = ["目录树", "图片分类", "批量转换", 
 const RAIL_PAD: f64 = 9.0;
 // 左栏图标本体边长走统一图标档（`g.icon`，见 visual_icon），不再自立一档 20。
 
-/// 临时回退开关（2026-11-07）：`false` = 关掉「成品底图 `base` + 悬停帧只画元素」
-/// 那条快路，恢复 13:06 的「整块栏并入 `rd` → 从墙/空白层重建 → 重画栏面」。
-/// 目的是先止血（闪、半透明变不实、渐变遮罩错乱）；细节修好之前不要打开。
-const BASE_FAST: bool = false;
+/// 成品底图 `base` + 悬停帧只画元素那条快路的总开关。`true` = 打开：
+/// 悬停/局部帧只从 base 拷回受影响区域、只画元素自身内容，静止栏面不再整块重画。
+const BASE_FAST: bool = true;
 
 /// 左栏那一个 **X**：图标**墨色**左缘到栏左边框的距离，物理像素。
 /// 标签右缘到栏右边框也用同一个数。图标是在 38 的方块里居中画 20，所以墨色
@@ -11588,7 +11962,9 @@ const BASE_FAST: bool = false;
 /// 这里和 `paint_rail` 的整数除法保持完全一致，避免 125% 下差 1px。
 fn rail_ink(k: f64) -> i32 {
     let px = |v: f64| (v * k).round() as i32;
-    px(RAIL_PAD) + (px(ITEM_SIDE) - px(visual_icon())) / 2
+    // 方块是上限：图标超过 38 时按 38 计，墨色边才对得上实际画出来的那一枚。
+    let icon = px(visual_icon()).min(px(ITEM_SIDE));
+    px(RAIL_PAD) + (px(ITEM_SIDE) - icon) / 2
 }
 
 /// 左栏**展开到底**那一档有多宽（物理像素）。栏子的宽和展开时烘的那张糊影都读这一个
@@ -11711,8 +12087,9 @@ unsafe fn paint_rail(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     }
     let face = mix(p.wall, pane.tint, pane.alpha as f64 / 255.0);
     let side = px(ITEM_SIDE);
-    let isz = px(visual_icon());
-    let gap = px(4.0);
+    let isz = Tokens::new(k).icon_fit(side);
+    // 左栏目录图标列的竖缝：基准 6 设计像素（旧 4 + 整体加 2），再叠图标增量。
+    let gap = Tokens::new(k).icon_gap(6.0);
     let x0 = g.left + px(RAIL_PAD);
     let mut top = g.top + px(10.0);
     // 左栏七枚都是"常态/悬停"两态：`on` 一律给 false，点过也不常亮、不留选中底。
@@ -11960,7 +12337,7 @@ unsafe fn paint_tree(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             anchor = i;
         }
     }
-    let isz = px(visual_icon());
+    let isz = Tokens::new(k).icon_fit(rh);
     for i in first..last.min(rows.len()) {
         let (d, path, _open, name) = &rows[i];
         let y = top + i as i32 * rh - a.tscroll;
@@ -12075,7 +12452,7 @@ unsafe fn paint_tree_old(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let sbw = sb.as_ref().map(|(_, _, w)| *w).unwrap_or(0);
     // 滚动条那一竖条上不该再把行染成悬停色，不然看着像滑块会跟着高亮跑
     let sbx = sb.as_ref().map(|(t, _, _)| t.left).unwrap_or(i32::MAX);
-    let isz = (visual_icon() * k).round() as i32;
+    let isz = Tokens::new(k).icon_fit(rh);
     let tw = (11.0 * k).round() as i32;
     let indent = (20.0 * k).round() as i32;
     // 当前目录那一行可能压根没加载出来（上级被折叠、或还没展开）：
@@ -12568,9 +12945,17 @@ unsafe fn paint_grid(
     let listy = matches!(a.mode, Mode::List | Mode::Detail);
     // 底色只有底图这一层：卡片自己是白，落在底图上才分得出浮片。
     // 条带帧成不成就看补缝：缝里的底图补回来了才留 band，补不成所有格子重画。
+    // `seam_skip()`（XSEE_SEAM=0）的实验口径：滑动中整段跳过贴缝。影子跟卡一起被
+    // ScrollDC 搬过来本来就是对的，错的只有缝里那截墙——它比当前滚位差出一个搬运量
+    // （一拍最多一行高，连滚会累计）。停滚那一拍 `refresh_grid` 整格重画，缝全部还原；
+    // 滑动中任何一帧不走条带（悬停、出图、dy=0）也走整格重画，同样还原。
     let mut band = band;
-    if band.is_some() && !ground_gaps(hdc, a, &g, s) {
-        band = None;
+    if band.is_some() {
+        if seam_skip() {
+            // 实验口径：不贴缝，影子也就不用重铸（见下面跳过分支）。
+        } else if !ground_gaps(hdc, a, &g, s) {
+            band = None;
+        }
     }
     if !cards(s) {
         band = None;
@@ -12667,7 +13052,9 @@ unsafe fn paint_grid(
                     // 补缝刚把行缝贴回了墙，这格卡底下的落地影也一起被擦了
                     // （影不在搬运的像素里——它在缝里，缝已经被贴成墙）。
                     // 原样补一道：只补卡底以下那截，卡片自己的像素碰都不碰。
-                    if fine(s) {
+                    // `seam_skip()` 时不补：缝没贴墙，搬过来的影子本来就是对的，
+                    // 再叠一遍只会影上加影。
+                    if fine(s) && !seam_skip() {
                         let hot_t = if i == a.hover {
                             ease_css(a.card_t)
                         } else if i == a.card_off {
@@ -14582,15 +14969,31 @@ fn dlg_title(kind: DlgKind, ask: &str) -> &str {
 }
 
 fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
+    // 皮肤设置窗的输入框要和正页共用同一条左基线：正文外衬 12k 再叠 `conv_pad`，
+    // 右缘对称（与 `bw2` 一致）。其余对话框仍按原来的 16k。
+    if kind == DlgKind::Skin {
+        // 底栏三行（名字 / 皮肤动作 / 确定取消）全部按 `ctrl_h + conv_sec_head` 累加，
+        // 和绘制侧同一份度量；名字框的左缘也和正页同一条基线。
+        let ch = Tokens::new(k).ctrl_h();
+        let gap = conv_sec_head(k);
+        let top = r.bottom - (3 * ch + 3 * gap);
+        let left = r.left + (12.0 * k) as i32 + conv_pad(k);
+        let right = r.right - (12.0 * k) as i32 - conv_pad(k);
+        return Some(RECT {
+            left,
+            top,
+            right,
+            bottom: top + ch,
+        });
+    }
     let (y, h, right_inset) = match kind {
         DlgKind::Convert => (338.0, theme::visual().ctrl_h() as f64, 162.0),
         DlgKind::BatchRename => (64.0, 28.0, 16.0),
         DlgKind::Search => (72.0, 28.0, 16.0),
         DlgKind::NewCat => (72.0, 28.0, 16.0),
         DlgKind::RenameCat => (72.0, 28.0, 16.0),
-        // 皮肤设置窗只有"另存为"那一刻要输名字：底部空出来的那一整行就是它的位置
-        DlgKind::Skin => (488.0, theme::visual().ctrl_h() as f64, 16.0),
-        DlgKind::FmtOpt | DlgKind::CatDb | DlgKind::ThumbDb | DlgKind::ScanRule | DlgKind::SimSearch
+        // 皮肤设置窗已在上面单独处理（输入框走正页那条基线）。
+        DlgKind::FmtOpt | DlgKind::Skin | DlgKind::CatDb | DlgKind::ThumbDb | DlgKind::ScanRule | DlgKind::SimSearch
         | DlgKind::Assoc | DlgKind::Ask => return None,
     };
     Some(RECT {
@@ -14829,6 +15232,66 @@ unsafe fn step_std(hwnd: HWND, delta: i32) {
     refresh(hwnd);
 }
 
+/// 步进「页签字号」。它有自己的键 `font_tab`（缺键回落标题字号），四档样式都读它。
+unsafe fn step_tab(hwnd: HWND, delta: i32) {
+    let mut guard = app().lock().unwrap();
+    let a = &mut *guard;
+    let open = a.dlg.is_some();
+    let bump = if a.density == "loose" { 1 } else { 0 };
+    {
+        let look = match a.dlg.as_mut() {
+            Some(d) => &mut d.look_draft,
+            None => &mut a.look,
+        };
+        let v = look.tab_px(bump) + delta;
+        look.set_px_tab(v);
+    }
+    // 字号变了要重建字体，`apply_draft` 之后才取得到这一支新的 HFONT。
+    let fonts = if open {
+        a.apply_draft(hwnd);
+        Some((a.zf[theme::Z_POPUP].f, a.zf[theme::Z_POPUP].sm))
+    } else {
+        None
+    };
+    drop(guard);
+    draft_done(hwnd, fonts);
+}
+
+/// 步进「页签」页的一条几何参数：写进草稿的 `L.slots.right.item.tabs.<key>`，
+/// 没写过就先按当前生效值起跳，落到整窗重画。
+unsafe fn step_tab_q(hwnd: HWND, n: usize, delta: f64) {
+    let mut guard = app().lock().unwrap();
+    let a = &mut *guard;
+    let open = a.dlg.is_some();
+    {
+        let look = match a.dlg.as_mut() {
+            Some(d) => &mut d.look_draft,
+            None => &mut a.look,
+        };
+        let v = tab_q_eff(look, n) + delta;
+        tab_q_set(look, n, v);
+    }
+    let fonts = if open {
+        a.apply_draft(hwnd);
+        Some((a.zf[theme::Z_POPUP].f, a.zf[theme::Z_POPUP].sm))
+    } else {
+        None
+    };
+    drop(guard);
+    draft_done(hwnd, fonts);
+}
+
+/// 草稿落地后的统一收尾：主窗已由 `apply_draft` 整窗失效；这里让已打开的浮层
+/// 按新皮肤/新字号同步重合成一次，再补一条整窗失效。
+/// **调用方不许持有 `app()` 锁**——`refresh_ctx_pop_backdrop` 会同步重画主窗。
+unsafe fn draft_done(hwnd: HWND, fonts: Option<(HFONT, HFONT)>) {
+    if let Some((f, fs)) = fonts {
+        refresh_ctx_pop_backdrop(hwnd);
+        repaint_ctx_pop(f, fs);
+    }
+    refresh(hwnd);
+}
+
 /// 步进两档字号里的「标题字」：窗格大标题、对话框标题、小节标题、页签、分组标题一起走。
 unsafe fn step_title(hwnd: HWND, delta: i32) {
     let mut guard = app().lock().unwrap();
@@ -14894,6 +15357,61 @@ unsafe fn size_row(
     dlg_button(hdc, a, s, RECT { left: x2, top: y, right: x2 + bw, bottom: y + ch }, up, "+", true);
 }
 
+/// 「页签」页那四条几何参数：键名 ↔ `L.slots.right.item.tabs.<key>`，
+/// 缺省值与 `paint_dock_tabs*` 里那几处 `.unwrap_or(...)` 一一对上；后两个数是步进夹紧。
+/// 只列**有真实消费者**的键：颜色/圆角没有页签专用皮肤键（走角色与 `g.radius`），不上屏。
+/// ✕ 的四条槽（`close` `in_r` `icon` `close_pad`）随页签关闭钮一起撤了（2026-11-08），
+/// 皮肤里还写着这几键也不再有任何效果。
+const TAB_Q: [(&str, &str, f64, f64, f64); 4] = [
+    ("pad", "左右内衬", 6.0, 0.0, 64.0),
+    ("gap", "相邻缝", 2.0, 0.0, 48.0),
+    ("min_w", "最小页签宽", 10.0, 10.0, 120.0),
+    ("bar", "下划线高", 2.0, 1.0, 8.0),
+];
+
+/// 读一条页签参数当前**实际生效**的值：皮肤写了该项就用它；没写回落到绘制里的那一档
+/// 缺省（`pad`/`gap` 还会先看 `g.tab_pad`/`g.tab_gap`，与 `Tokens` 同一个来源）。
+fn tab_q_eff(look: &theme::Look, n: usize) -> f64 {
+    let (key, _, def, _, _) = TAB_Q[n];
+    let it = look.layout.slots.right.item("tabs");
+    let got = match key {
+        "pad" => it.and_then(|i| i.pad),
+        "gap" => it.and_then(|i| i.gap),
+        "min_w" => it.and_then(|i| i.min_w),
+        "bar" => it.and_then(|i| i.bar),
+        _ => None,
+    };
+    if let Some(v) = got {
+        return v;
+    }
+    match key {
+        "pad" => match theme::visual_value(&look.visual, "g.tab_pad") {
+            Some(theme::VVal::I(v)) => v as f64,
+            _ => def,
+        },
+        "gap" => match theme::visual_value(&look.visual, "g.tab_gap") {
+            Some(theme::VVal::I(v)) => v as f64,
+            _ => def,
+        },
+        _ => def,
+    }
+}
+
+/// 写一条页签参数进草稿。号码夹在 `TAB_Q` 的上下限里，落到 `Look.layout`，
+/// `apply_draft` 之后 `Theme.layout` 与右栏几何一起换新。
+fn tab_q_set(look: &mut theme::Look, n: usize, v: f64) {
+    let (key, _, _, lo, hi) = TAB_Q[n];
+    let v = v.clamp(lo, hi);
+    let it = look.layout.slots.right.items.entry("tabs".to_string()).or_default();
+    match key {
+        "pad" => it.pad = Some(v),
+        "gap" => it.gap = Some(v),
+        "min_w" => it.min_w = Some(v),
+        "bar" => it.bar = Some(v),
+        _ => {}
+    }
+}
+
 /// 模态对话框整块。命中区每次重画都重建，点的时候和看到的永远一致。
 /// 有确认框压在设置窗上时画两层：底下那层只画不认命中，点哪一下都只算在浮上来这层。
 unsafe fn paint_dlg(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
@@ -14917,13 +15435,15 @@ fn shadow_off(k: f64) -> i32 {
 // 压在图片墙上就是一片发白的方块，和现在的磨砂玻璃完全不搭。
 // 玻璃的边界现在只靠发丝描边 + `glass::shadow`（左栏/右栏那一档真软影）。
 
-/// 皮肤设置窗八个页签。前两个是老页，中间五组按 `theme::VKey::group` 分，最后一页是皮肤目录。
-const SKIN_TABS: [&str; D_SKIN_TAB_COUNT] = ["字体", "配色", "排版", "颜色", "表面", "几何", "状态", "目录"];
+/// 皮肤设置窗九个页签。前两个是老页，中间五组按 `theme::VKey::group` 分，
+/// 第八页是页签（四档样式 + 几何参数 + 样张），最后一页是皮肤目录。
+const SKIN_TABS: [&str; D_SKIN_TAB_COUNT] =
+    ["字体", "配色", "排版", "颜色", "表面", "几何", "状态", "页签", "目录"];
 const VIS_GROUPS: [&str; 5] = ["排版", "颜色", "表面", "几何", "状态"];
 
 fn vis_group_desc(g: &str) -> &'static str {
     match g {
-        "排版" => "字号五档、图标四档、间距七档；都按 100% 缩放下的逻辑像素记。",
+        "排版" => "字号两档（标准/标题）、图标一枚（全软件通用）、间距七档；都按 100% 缩放下的逻辑像素记。",
         "颜色" => "格式牌与禁用图标这两支不在配色槽里的字色。",
         "表面" => "玻璃的模糊、压色与投影。四栏那道的细边框与空白区底色在「配色」页（第 6 / 7 色）。",
         "几何" => "圆角、各条高度、页签、滚动条与卡片这些骨架尺寸。",
@@ -14937,6 +15457,9 @@ fn vis_keys_of(group: &str) -> Vec<(usize, &'static theme::VKey)> {
         .iter()
         .enumerate()
         .filter(|(_, k)| k.group == group)
+        // `sf.tab_style` 只放在「页签」那一页，跟四档样式按钮和全部页签参数一起，
+        // 不再在「状态」页重复出现（同一条键摆两处，改一处另一处看着没动）。
+        .filter(|(_, k)| !(group == "状态" && k.key == "sf.tab_style"))
         .collect()
 }
 
@@ -15009,12 +15532,12 @@ unsafe fn paint_color_row(
     let sw = RECT {
         left: r.right - (48.0 * k) as i32,
         top: r.top + (3.0 * k) as i32,
-        right: r.right - (8.0 * k) as i32,
+        right: r.right,
         bottom: r.bottom - (3.0 * k) as i32,
     };
     txt(
         hdc,
-        &RECT { left: r.left + (4.0 * k) as i32, top: r.top, right: sw.left - (120.0 * k) as i32, bottom: r.bottom },
+        &RECT { left: r.left, top: r.top, right: sw.left - (120.0 * k) as i32, bottom: r.bottom },
         label,
         if hot { s.skin.accent(AccentRole::Base) } else { s.skin.ink },
         a.font_sm,
@@ -15044,14 +15567,19 @@ unsafe fn paint_vis_group(
     let k = s.scale;
     let group = VIS_GROUPS[gi];
     let keys = vis_keys_of(group);
-    let row_h = (28.0 * k) as i32;
-    let head_h = (44.0 * k) as i32;
-    let content_top = body.top + head_h;
-    let content_bottom = body.bottom - (6.0 * k) as i32;
+    // 和「字体 / 配色 / 目录」页共用同一份度量：内衬 `conv_pad`、缝 `conv_sec_head`、高 `ctrl_h`。
+    let pad = conv_pad(k);
+    let gap = conv_sec_head(k);
+    let ch = Tokens::new(k).ctrl_h();
+    let pitch = ch + gap;
+    let content_top = body.top + ch + gap;
+    let content_bottom = body.bottom - gap / 2;
     let view = (content_bottom - content_top).max(1);
     // 「配色」页的第 6/7 色不在任何一组里：它们和五支基色并排画在 `fmt == 1` 那一页，
     // 所以这一页只按本组的键算行数，末尾不再挂贴图行。
-    let total = keys.len() as i32 * row_h;
+    // 「表面」组里「背景模式（sf.bg）」这行下面再挂一行「背景图片」子项，总高多加一行。
+    let extra_rows = keys.iter().filter(|(_, k)| k.key == "sf.bg").count() as i32;
+    let total = (keys.len() as i32 + extra_rows) * pitch;
     let max_scroll = (total - view).max(0);
     let scroll = a
         .dlg
@@ -15065,10 +15593,10 @@ unsafe fn paint_vis_group(
 
     // 「本组默认」「全部默认」两个批量重置按钮已删：标题一路占到右内衬，不留空位。
     let tr = RECT {
-        left: body.left + (10.0 * k) as i32,
-        top: body.top + (4.0 * k) as i32,
-        right: body.right - (10.0 * k) as i32,
-        bottom: body.top + (40.0 * k) as i32,
+        left: body.left + pad,
+        top: body.top + gap / 2,
+        right: body.right - pad,
+        bottom: body.top + gap / 2 + ch,
     };
     txt(
         hdc,
@@ -15078,27 +15606,34 @@ unsafe fn paint_vis_group(
         a.font_sm,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
+    conv_rule(hdc, s, &RECT { left: tr.left, right: tr.right, top: content_top - gap / 2, bottom: content_top - gap / 2 }, content_top - gap / 2);
 
     let saved = clip(hdc, &RECT { left: body.left, top: content_top, right: body.right, bottom: content_bottom });
     let tk = Tokens::new(s.scale);
-    let bx = body.left + (8.0 * k) as i32;
-    let vr = body.right - (8.0 * k) as i32;
+    let bx = body.left + pad;
+    let vr = body.right - pad;
+    let mut off = 0i32; // 已插的子项行数（眼下只有「背景图片」这一行）
     for (n, (idx, vk)) in keys.iter().enumerate() {
-        let top = content_top + n as i32 * row_h - scroll;
-        let r = RECT { left: bx, top, right: vr, bottom: top + row_h };
+        let top = content_top + (n as i32 + off) * pitch - scroll;
+        let r = RECT { left: bx, top, right: vr, bottom: top + ch };
+        // 「背景图片」子项挂在 sf.bg 这行下面，占一个额外行位：就算这行被卷出可视区，
+        // 偏移也得照加，否则它后面的行会整体往上错一行。
+        let has_sub = vk.key == "sf.bg";
         if r.bottom <= content_top || r.top >= content_bottom {
+            if has_sub {
+                off += 1;
+            }
             continue;
         }
         let full = r.top >= content_top && r.bottom <= content_bottom;
-        let ch = Tokens::new(k).ctrl_h();
-        let cy = r.top + ((r.bottom - r.top - ch).max(0)) / 2;
-        let mid_y = r.top + row_h / 2;
+        let cy = r.top;
+        let mid_y = r.top + ch / 2;
         let cx = r.left + (196.0 * k) as i32;
         let now = theme::visual_value(&draft.visual, vk.key).unwrap_or(vk.def);
         let mark = if theme::visual_is_default(&draft.visual, vk.key) { "（默认）" } else { "" };
         txt(
             hdc,
-            &RECT { left: r.left + (4.0 * k) as i32, top: r.top, right: cx - (6.0 * k) as i32, bottom: r.bottom },
+            &RECT { left: r.left, top: r.top, right: cx - (6.0 * k) as i32, bottom: r.bottom },
             &format!("{} · {}", group, vk.cn),
             s.skin.ink,
             a.font_sm,
@@ -15122,6 +15657,24 @@ unsafe fn paint_vis_group(
                 let br = RECT { left: x, top: cy, right: x + (68.0 * k) as i32, bottom: cy + ch };
                 if full {
                     dlg_button(hdc, a, s, br, id + i, t, true);
+                }
+                x = br.right + (4.0 * k) as i32;
+            }
+        } else if vk.key == "sf.tab_style" {
+            // 四套右栏页签样式，点哪套落哪套，关掉设置窗立刻能看到。
+            let cur = match now { theme::VVal::I(n) => n, _ => 0 };
+            let mut x = cx;
+            for (i, t) in ["现状", "实底", "浮卡", "极简"].iter().enumerate() {
+                let br = RECT { left: x, top: cy, right: x + (52.0 * k) as i32, bottom: cy + ch };
+                if full {
+                    // 四个按钮都必须 enabled=true：这个参数是「能不能点/登不登记命中」，
+                    // 不是选中态。传 cur == i 会把另外三颗禁用掉，点下去自然没反应。
+                    dlg_button(hdc, a, s, br, id + i, t, true);
+                    if cur == i as i32 {
+                        // 当前档仅用一条主题色下划线标记，不动按钮的底与命中。
+                        let ul = RECT { left: br.left + (4.0 * k) as i32, top: br.bottom - (2.0 * k) as i32, right: br.right - (4.0 * k) as i32, bottom: br.bottom };
+                        fill(hdc, &ul, s.skin.accent(AccentRole::Base));
+                    }
                 }
                 x = br.right + (4.0 * k) as i32;
             }
@@ -15184,8 +15737,56 @@ unsafe fn paint_vis_group(
             }
         }
         }
+        if has_sub {
+            // 背景图片子项：紧跟在「背景模式」这行下面，贴图路径 + 选择/清除。
+            let sub_top = top + pitch;
+            let sub = RECT { left: bx, top: sub_top, right: vr, bottom: sub_top + ch };
+            if sub.bottom > content_top && sub.top < content_bottom {
+                let sub_full = sub.top >= content_top && sub.bottom <= content_bottom;
+                let cy = sub.top;
+                let cx = sub.left + (196.0 * k) as i32;
+                txt(
+                    hdc,
+                    &RECT { left: sub.left, top: sub.top, right: cx - (6.0 * k) as i32, bottom: sub.bottom },
+                    "背景图片（空=不贴图）",
+                    s.skin.ink,
+                    a.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+                let fr = RECT { left: cx, top: cy, right: cx + (300.0 * k) as i32, bottom: cy + ch };
+                let path = draft.bg_img.as_deref().unwrap_or("");
+                ui::field::paint(hdc, &tk, &s.skin, &fr, &ui::control::State::default());
+                txt(
+                    hdc,
+                    &fr,
+                    if path.is_empty() { "（未设，点此选择图片）" } else { path },
+                    if path.is_empty() { s.skin.text(TextRole::Secondary) } else { s.skin.ink },
+                    a.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+                let br = RECT {
+                    left: fr.right + (6.0 * k) as i32,
+                    top: cy,
+                    right: fr.right + (6.0 * k) as i32 + (62.0 * k) as i32,
+                    bottom: cy + ch,
+                };
+                let cr = RECT {
+                    left: br.right + (4.0 * k) as i32,
+                    top: cy,
+                    right: br.right + (4.0 * k) as i32 + (62.0 * k) as i32,
+                    bottom: cy + ch,
+                };
+                if sub_full {
+                    dlg_button(hdc, a, s, br, D_BG_IMG, "选择…", true);
+                    dlg_button(hdc, a, s, cr, D_BG_IMG_CLR, "清除", !path.is_empty());
+                    a.dlg_row_ui.push_hit((D_BG_IMG, fr));
+                }
+                conv_rule(hdc, s, &RECT { left: sub.left, right: sub.right, top: sub.bottom + gap / 2, bottom: sub.bottom + gap / 2 }, sub.bottom + gap / 2);
+            }
+            off += 1;
+        }
         if full {
-            frame(hdc, &RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom }, s.skin.line_soft);
+            conv_rule(hdc, s, &RECT { left: r.left, right: r.right, top: r.bottom + gap / 2, bottom: r.bottom + gap / 2 }, r.bottom + gap / 2);
         }
     }
     unclip(hdc, saved);
@@ -16658,24 +17259,34 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 .unwrap_or_default();
             // 底色取皮肤文件那一层，不是当前生效那张：草稿清空时色块要能回到文件默认色。
             let dk = theme::preview(&theme::skin_of(&a.skin), &draft);
-            let tw = (rect.right - rect.left - (24.0 * k) as i32) / D_SKIN_TAB_COUNT as i32;
+            // 皮肤设置页的统一度量：左右同一条内衬（正文外衬 12k + `conv_pad`），
+            // 控件高走 `ctrl_h`，行/块缝统一走 `conv_sec_head`。页签、正文、底栏都从这里取。
+            let pad = conv_pad(k);
+            let gap = conv_sec_head(k);
+            let ch = Tokens::new(k).ctrl_h();
+            let pitch = ch + gap;
+            let bx = rect.left + (12.0 * k) as i32 + pad;
+            let bw2 = rect.right - (12.0 * k) as i32 - pad;
+            let tw = (bw2 - bx) / D_SKIN_TAB_COUNT as i32;
             // 页签做法与右栏那四枚同一套：不铺底色块、不描边框，选中只在底缘压一条主题色，
             // 指上去只把字提一档；整条底缘先铺一条 1px 线，选中那条压在它上面。
             // （2026-11-06 他要求皮肤设置的标签按右栏标签页统一。）
             let strip_bot = rect.top + (66.0 * k) as i32;
-            hline(
-                hdc,
-                rect.left + (12.0 * k) as i32,
-                rect.right - (12.0 * k) as i32,
-                strip_bot - 1,
-                s.skin.line,
-            );
+            // 页签条底缘这条横线也走 `conv_rule`：皮肤设置所有页共用同一支分组线，
+            // 长度与正页分组线同一条左右基线（`bx` / `bw2`）。
+            let strip_rule = RECT {
+                left: bx,
+                right: bw2,
+                top: strip_bot - 1,
+                bottom: strip_bot,
+            };
+            conv_rule(hdc, s, &strip_rule, strip_bot - 1);
             let barh = ((2.0 * k).round() as i32).max(1);
             for (i, name) in SKIN_TABS.iter().enumerate() {
                 let r = RECT {
-                    left: rect.left + (12.0 * k) as i32 + i as i32 * tw,
+                    left: bx + i as i32 * tw,
                     top: rect.top + (40.0 * k) as i32,
-                    right: rect.left + (12.0 * k) as i32 + (i as i32 + 1) * tw,
+                    right: bx + (i as i32 + 1) * tw,
                     bottom: strip_bot,
                 };
                 let on = i == fmt;
@@ -16704,106 +17315,63 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 left: rect.left + (12.0 * k) as i32,
                 top: rect.top + (70.0 * k) as i32,
                 right: rect.right - (12.0 * k) as i32,
-                bottom: rect.bottom - (118.0 * k) as i32,
+                // 正文底缘让给底栏：三行控件 + 行缝 + 底部留白，全部按 `ch/gap` 累加，
+                // 不再写死 118k——控件高变大时底栏不会顶进正文。
+                bottom: rect.bottom - (3 * ch + 4 * gap),
             };
             // 正文底就是对话框壳面（`shell_back` = `glass::of` 的真 alpha，和四栏、
             // 菜单同一支）。这里不铺任何整块底：再铺一块 `canvas` 就是第二层板底，
             // 会把壳面的透明度顶掉，拖动「表面不透明度」时这块也不会跟着变。
             // 正文外围那圈 1px 细方框（`line_soft`）已撤：正文直接接在对话框壳面上。
-            let bx = body.left + (14.0 * k) as i32;
-            let bw2 = body.right - (14.0 * k) as i32;
-            let row = |y: f64| RECT {
-                left: bx,
-                top: body.top + (y * k) as i32,
-                right: bw2,
-                bottom: body.top + ((y + 22.0) * k) as i32,
-            };
+            // 统一度量已在页签之前立好（`pad/gap/ch/pitch/bx/bw2`），这里直接沿用。
             match fmt {
                 0 => {
-                    txt(hdc, &row(14.0), "界面字体", s.skin.ink, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                    let fr = RECT {
-                        left: bx + (110.0 * k) as i32,
-                        top: body.top + (12.0 * k) as i32,
-                        right: bw2 - (8.0 * k) as i32,
-                        bottom: body.top + (40.0 * k) as i32,
-                    };
+                    // 字体页只留标题 + 控件 + 数值，说明文字全部撤掉；
+                    // 四块按 `pitch` 顺排，每块底缘压一条同款分组线。
+                    let mut y = body.top + gap / 2;
+                    txt(
+                        hdc,
+                        &RECT { left: bx, top: y, right: bx + (110.0 * k) as i32, bottom: y + ch },
+                        "界面字体",
+                        s.skin.ink,
+                        a.font,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    let fr = RECT { left: bx + (110.0 * k) as i32, top: y, right: bw2, bottom: y + ch };
                     let fhot = over(&fr, a.pt.0, a.pt.1);
                     // 悬停不铺底（2026-11-07 全场统一）：框底恒为面板色，只换字色。
                     fill(hdc, &fr, s.skin.canvas);
                     frame(hdc, &fr, s.skin.line);
                     txt(hdc, &fr, draft.face(), if fhot { s.skin.accent(AccentRole::Base) } else { s.skin.ink }, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                     a.dlg_row_ui.push_hit((D_FACE, fr));
-                    txt(
-                        hdc,
-                        &RECT { left: bx, top: body.top + (46.0 * k) as i32, right: bw2, bottom: body.top + (64.0 * k) as i32 },
-                        "点击字体名打开系统字体选择；数字与路径固定用 Consolas。",
-                        s.skin.text(TextRole::Secondary),
-                        a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    // 字号只有两档：标准字与标题字。十块不再各自给号，只留加粗和字色。
-                    txt(
-                        hdc,
-                        &row(72.0),
-                        "标准字号（正文 / 列表 / 地址栏 / 状态条，100% 缩放下的像素）",
-                        s.skin.ink,
-                        a.font,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    let colw = (bw2 - bx - (16.0 * k) as i32) / 2;
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
+                    // 字号：两档并排，控件高统一 `ctrl_h`。
+                    let colw = (bw2 - bx - gap) / 2;
                     let bump = if a.density == "loose" { 1 } else { 0 };
-                    let sr1 = RECT {
-                        left: bx,
-                        top: body.top + (92.0 * k) as i32,
-                        right: bx + colw,
-                        bottom: body.top + (114.0 * k) as i32,
-                    };
+                    let sr1 = RECT { left: bx, top: y, right: bx + colw, bottom: y + ch };
                     size_row(hdc, a, s, sr1, "标准", draft.px_std(bump), D_STD_DN, D_STD_UP);
-                    let sr2 = RECT {
-                        left: bx + (16.0 * k) as i32 + colw,
-                        top: sr1.top,
-                        right: bx + colw * 2 + (16.0 * k) as i32,
-                        bottom: sr1.bottom,
-                    };
+                    let sr2 = RECT { left: bx + gap + colw, top: y, right: bx + colw * 2 + gap, bottom: y + ch };
                     size_row(hdc, a, s, sr2, "标题", draft.px_title(bump), D_TITLE_DN, D_TITLE_UP);
-                    txt(
-                        hdc,
-                        &row(122.0),
-                        "两档字号各有一个加粗开关：勾上，全软件用这一档的字一起变粗；取消就一起变细。",
-                        s.skin.text(TextRole::Secondary),
-                        a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    // 字重只有这两项，逐块加粗的旧勾选已撤掉。
-                    let br1 = RECT {
-                        left: bx,
-                        top: body.top + (146.0 * k) as i32,
-                        right: bx + colw,
-                        bottom: body.top + (170.0 * k) as i32,
-                    };
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
+                    // 字重：两项并排。
+                    let br1 = RECT { left: bx, top: y, right: bx + colw, bottom: y + ch };
                     dlg_check(hdc, a, s, br1, D_STD_B, "标准字加粗", draft.std_bold);
-                    let br2 = RECT {
-                        left: bx + colw + (16.0 * k) as i32,
-                        top: br1.top,
-                        right: bx + colw * 2 + (16.0 * k) as i32,
-                        bottom: br1.bottom,
-                    };
+                    let br2 = RECT { left: bx + gap + colw, top: y, right: bx + colw * 2 + gap, bottom: y + ch };
                     dlg_check(hdc, a, s, br2, D_TITLE_B, "标题字加粗", draft.title_bold);
-                    // 字色只有四支笔，不分版块：黑、白、灰、主题色，各绑皮肤里的一支字色键。
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
+                    // 字色只有四支笔，2 列 × 2 行。
                     let four = theme::ink_four(&dk);
                     for (n, (lab, _)) in theme::INK4_KEYS.iter().enumerate() {
                         let col_ix = (n % 2) as i32;
-                        let ln = (n / 2) as f64;
-                        let left = bx + col_ix * (colw + (16.0 * k) as i32);
-                        let top = body.top + ((178.0 + ln * 24.0) * k) as i32;
-                        let r = RECT { left, top, right: left + (112.0 * k) as i32, bottom: top + (22.0 * k) as i32 };
+                        let ln = (n / 2) as i32;
+                        let left = bx + col_ix * (colw + gap);
+                        let top = y + ln * pitch;
+                        let r = RECT { left, top, right: left + (112.0 * k) as i32, bottom: top + ch };
                         txt(hdc, &r, *lab, s.skin.ink, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                        let cr = RECT {
-                            left: left + (120.0 * k) as i32,
-                            top: top - (2.0 * k) as i32,
-                            right: left + (154.0 * k) as i32,
-                            bottom: top + (24.0 * k) as i32,
-                        };
+                        let cr = RECT { left: left + (120.0 * k) as i32, top, right: left + (154.0 * k) as i32, bottom: top + ch };
                         let csw = RECT {
                             left: cr.left + (2.0 * k) as i32,
                             top: cr.top + (2.0 * k) as i32,
@@ -16812,49 +17380,26 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                         };
                         swatch(hdc, &csw, four[n], s, over(&cr, a.pt.0, a.pt.1));
                         a.dlg_row_ui.push_hit((D_INK4 + n, cr));
+                        if col_ix == 1 || n + 1 == theme::INK4_KEYS.len() {
+                            conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: top + ch + gap / 2, bottom: top + ch + gap / 2 }, top + ch + gap / 2);
+                        }
                     }
-                    txt(
-                        hdc,
-                        &RECT {
-                            left: bx,
-                            top: body.top + (232.0 * k) as i32,
-                            right: bw2,
-                            bottom: body.top + (250.0 * k) as i32,
-                        },
-                        "字号全场只有这两档：改标准号，各处正文一起走；改标题号，窗格大标题、对话框标题、小节标题、页签一起走。",
-                        s.skin.text(TextRole::Secondary),
-                        a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
-                    txt(
-                        hdc,
-                        &RECT {
-                            left: bx,
-                            top: body.top + (256.0 * k) as i32,
-                            right: bw2,
-                            bottom: body.top + (274.0 * k) as i32,
-                        },
-                        "字色全场只有这四支笔：黑、白、灰、主题色，不分版块。改哪一支，所有用该档的位置一起变；改动实时叠到界面上，点确定才写进皮肤文件。",
-                        s.skin.text(TextRole::Secondary),
-                        a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
                 }
                 1 => {
                     // 配色契约：五支基色 + 两个独立覆盖色（第 6 空白区 / 第 7 四栏细边框）。
                     // 第 6 色的贴图是它的子项，紧跟在它下面、同一页；「表面」组不再挂这些项。
-                    let step = (30.0 * k) as i32;
-                    let mut y = body.top + (10.0 * k) as i32;
+                    let mut y = body.top + gap / 2;
                     for (i, (key, label)) in theme::BASES.iter().enumerate() {
-                        let r = RECT { left: bx, top: y, right: bw2, bottom: y + step - (4.0 * k) as i32 };
+                        let r = RECT { left: bx, top: y, right: bw2, bottom: y + ch };
                         let c = dk.slot(*key);
                         let shown = format!("0x{c:06x}");
                         paint_color_row(hdc, a, s, r, label, &shown, c, D_COLOR + i);
-                        y += step;
+                        conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                        y += pitch;
                     }
                     for (idx, vk) in vis_keys_of("配色") {
                         let now = theme::visual_value(&draft.visual, vk.key).unwrap_or(vk.def);
-                        let r = RECT { left: bx, top: y, right: bw2, bottom: y + step - (4.0 * k) as i32 };
+                        let r = RECT { left: bx, top: y, right: bw2, bottom: y + ch };
                         match vk.kind {
                             theme::VKind::Color => {
                                 let c = match now {
@@ -16882,16 +17427,16 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                                     if c == 0 { fallback } else { c },
                                     D_VIS + idx * 4 + 3,
                                 );
-                                y += step;
+                                conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: r.bottom + gap / 2, bottom: r.bottom + gap / 2 }, r.bottom + gap / 2);
+                                y += pitch;
                                 if vk.key == "sf.blank" {
                                     // 贴图子项：路径框 + 选择 / 清除
-                                    let ch = Tokens::new(k).ctrl_h();
-                                    let cy = y + ((step - ch).max(0)) / 2;
+                                    let cy = y;
                                     let cx = r.left + (196.0 * k) as i32;
                                     txt(
                                         hdc,
-                                        &RECT { left: r.left + (4.0 * k) as i32, top: y, right: cx - (6.0 * k) as i32, bottom: y + step },
-                                        "空白区贴图（空=不贴图）",
+                                        &RECT { left: r.left, top: y, right: cx - (6.0 * k) as i32, bottom: y + ch },
+                                        "空白区贴图",
                                         s.skin.ink,
                                         a.font_sm,
                                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
@@ -16922,17 +17467,17 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                                     dlg_button(hdc, a, s, br, D_BLANK_IMG, "选择…", true);
                                     dlg_button(hdc, a, s, cr, D_BLANK_IMG_CLR, "清除", !path.is_empty());
                                     a.dlg_row_ui.push_hit((D_BLANK_IMG, fr));
-                                    y += step;
+                                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                                    y += pitch;
                                 }
                             }
                             theme::VKind::Int => {
                                 let id = D_VIS + idx * 4;
-                                let ch = Tokens::new(k).ctrl_h();
-                                let cy = r.top + ((r.bottom - r.top - ch).max(0)) / 2;
+                                let cy = r.top;
                                 let cx = r.left + (196.0 * k) as i32;
                                 txt(
                                     hdc,
-                                    &RECT { left: r.left + (4.0 * k) as i32, top: r.top, right: cx - (6.0 * k) as i32, bottom: r.bottom },
+                                    &RECT { left: r.left, top: r.top, right: cx - (6.0 * k) as i32, bottom: r.bottom },
                                     "空白区贴图缩放",
                                     s.skin.ink,
                                     a.font_sm,
@@ -16964,52 +17509,141 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                                 txt(hdc, &nr, &vis_val_text(now), s.skin.ink, a.font_num, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                                 txt(
                                     hdc,
-                                    &RECT { left: plus.right + (8.0 * k) as i32, top: r.top, right: r.right - (8.0 * k) as i32, bottom: r.bottom },
+                                    &RECT { left: plus.right + (8.0 * k) as i32, top: r.top, right: r.right, bottom: r.bottom },
                                     "0 = 平铺 · 1 = 拉伸 · 2 = 居中按比例",
                                     s.skin.text(TextRole::Secondary),
                                     a.font_sm,
                                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                                 );
                                 a.dlg_row_ui.push_hit((id + 3, r));
-                                y += step;
+                                conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: r.bottom + gap / 2, bottom: r.bottom + gap / 2 }, r.bottom + gap / 2);
+                                y += pitch;
                             }
                             _ => {
-                                y += step;
+                                y += pitch;
                             }
                         }
                     }
-                    txt(
-                        hdc,
-                        &RECT { left: bx, top: y + (4.0 * k) as i32, right: bw2, bottom: y + (58.0 * k) as i32 },
-                        "主题色只有两档：本体 + 加深。其余颜色全部由这五支按固定比例算出来：\
-                         地面、抬面（栏、面板、菜单、弹层、按钮）、控件面（输入框、路径框、数值框、下拉）、\
-                         缩略图区、一条线、正文与次文两支字。悬停与按下往中性那一档掺，不掺主题色。\
-                         空白区底色与四栏细边框是两支独立覆盖色，不设（0x000000）时按上表自动派生。",
-                        s.skin.text(TextRole::Secondary),
-                        a.font_sm,
-                        DT_LEFT | DT_WORDBREAK,
-                    );
-                    txt(
-                        hdc,
-                        &RECT { left: bx, top: body.bottom - (22.0 * k) as i32, right: bw2, bottom: body.bottom - (4.0 * k) as i32 },
-                        "点上面任一行改色，整个界面（四栏、菜单、对话框、查看窗、编辑窗）立刻跟着重算；文字颜色在「字体」页的四支笔里统一调。",
-                        s.skin.text(TextRole::Secondary),
-                        a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                    );
                 }
                 2..=6 => paint_vis_group(hdc, a, s, body, &draft, fmt - 2),
+                7 => {
+                    // 「页签」页：四档样式 + 四条有真实消费者的几何参数 + 一条样张。
+                    // 参数一律直接写进草稿的 `L.slots.right.item.tabs.*`，`apply_draft`
+                    // 之后右栏当场重画，不用重启、也不用手改皮肤文件。
+                    let bump = if a.density == "loose" { 1 } else { 0 };
+                    let mut y = body.top + gap / 2;
+                    let rule = |yy: i32| {
+                        conv_rule(
+                            hdc,
+                            s,
+                            &RECT { left: bx, right: bw2, top: yy + gap / 2, bottom: yy + gap / 2 },
+                            yy + gap / 2,
+                        )
+                    };
+                    // 1) 四档样式：固定号 `D_TABSTYLE + i`，和视觉键表下标彻底脱钩，
+                    //    以后键表再删/再插任何一条，这里的四颗都不会串到别的键上。
+                    let cur = match theme::visual_value(&draft.visual, "sf.tab_style") {
+                        Some(theme::VVal::I(n)) => n,
+                        _ => 0,
+                    };
+                    txt(
+                        hdc,
+                        &RECT { left: bx, top: y, right: bx + (120.0 * k) as i32, bottom: y + ch },
+                        "样式",
+                        s.skin.ink,
+                        a.font,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    let mut sx = bx + (120.0 * k) as i32;
+                    for (i, t) in ["现状", "实底", "浮卡", "极简"].iter().enumerate() {
+                        let br = RECT { left: sx, top: y, right: sx + (62.0 * k) as i32, bottom: y + ch };
+                        // `enabled=true` 是「能不能点」，不是选中态；选中只靠底缘那条主题色。
+                        dlg_button(hdc, a, s, br, D_TABSTYLE + i, t, true);
+                        if cur == i as i32 {
+                            let ul = RECT {
+                                left: br.left + (4.0 * k) as i32,
+                                top: br.bottom - (2.0 * k) as i32,
+                                right: br.right - (4.0 * k) as i32,
+                                bottom: br.bottom,
+                            };
+                            fill(hdc, &ul, s.skin.accent(AccentRole::Base));
+                        }
+                        sx = br.right + (4.0 * k) as i32;
+                    }
+                    rule(y + ch);
+                    y += pitch;
+                    // 2) 样张紧跟样式行：切档、拖参数的第一眼就落在这一条上。
+                    //    和右栏用的是同一支绘制函数，`hit=false` 只画不认鼠标。
+                    let sh = s.layout.tabs_h_px(k);
+                    let rowh = ch.max(sh);
+                    txt(
+                        hdc,
+                        &RECT { left: bx, top: y, right: bx + (120.0 * k) as i32, bottom: y + rowh },
+                        "样张",
+                        s.skin.ink,
+                        a.font,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    let st = y + (rowh - sh) / 2;
+                    let strip = RECT {
+                        left: bx + (120.0 * k) as i32,
+                        top: st,
+                        right: bw2,
+                        bottom: st + sh,
+                    };
+                    paint_dock_tabs_ex(hdc, a, s, &strip, 1, false, true);
+                    rule(y + rowh);
+                    y += rowh;
+                    // 3) 页签字号 + 四条几何参数，2 列 × 3 行；数值框交互与字体页同一条 `size_row`。
+                    let colw = (bw2 - bx - gap) / 2;
+                    let ncell = (1 + TAB_Q.len()) as i32;
+                    for row in 0..(ncell + 1) / 2 {
+                        for col in 0..2 {
+                            let cell = row * 2 + col;
+                            if cell >= ncell {
+                                continue;
+                            }
+                            let rr = RECT {
+                                left: bx + col * (colw + gap),
+                                top: y,
+                                right: bx + col * (colw + gap) + colw,
+                                bottom: y + ch,
+                            };
+                            if cell == 0 {
+                                size_row(hdc, a, s, rr, "页签字号", draft.tab_px(bump), D_TABF_DN, D_TABF_UP);
+                            } else {
+                                let q = (cell - 1) as usize;
+                                let (_, lab, _, _, _) = TAB_Q[q];
+                                size_row(
+                                    hdc,
+                                    a,
+                                    s,
+                                    rr,
+                                    lab,
+                                    tab_q_eff(&draft, q).round() as i32,
+                                    D_TABQ + q * 2,
+                                    D_TABQ + q * 2 + 1,
+                                );
+                            }
+                        }
+                        rule(y + ch);
+                        y += pitch;
+                    }
+                }
                 _ => {
                     // 目录页：皮肤从哪里读。选完立刻重扫，不等"确定"——
                     // 它不是一个颜色草稿，换的就是下次从哪里开门。
                     let cur = theme::skin_dir();
-                    txt(hdc, &row(14.0), "皮肤文件夹", s.skin.ink, a.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                    let fr = RECT {
-                        left: bx + (110.0 * k) as i32,
-                        top: body.top + (12.0 * k) as i32,
-                        right: bw2 - (8.0 * k) as i32,
-                        bottom: body.top + (40.0 * k) as i32,
-                    };
+                    let mut y = body.top + gap / 2;
+                    txt(
+                        hdc,
+                        &RECT { left: bx, top: y, right: bx + (110.0 * k) as i32, bottom: y + ch },
+                        "皮肤文件夹",
+                        s.skin.ink,
+                        a.font,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    let fr = RECT { left: bx + (110.0 * k) as i32, top: y, right: bw2, bottom: y + ch };
                     let fhot = over(&fr, a.pt.0, a.pt.1);
                     // 悬停不铺底（2026-11-07 全场统一）：框底恒为面板色，只换字色。
                     fill(hdc, &fr, s.skin.canvas);
@@ -17023,14 +17657,14 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                         DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
                     a.dlg_row_ui.push_hit((D_SKIN_DIR, fr));
-                    let fy = body.top + (52.0 * k) as i32;
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
                     // 目录页这两个按钮同样走统一控件高度。
-                    let bh = Tokens::new(k).ctrl_h();
                     dlg_button(
                         hdc,
                         a,
                         s,
-                        RECT { left: bx, top: fy, right: bx + (150.0 * k) as i32, bottom: fy + bh },
+                        RECT { left: bx, top: y, right: bx + (150.0 * k) as i32, bottom: y + ch },
                         D_SKIN_DIR,
                         "选择文件夹…",
                         true,
@@ -17039,31 +17673,37 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                         hdc,
                         a,
                         s,
-                        RECT { left: bx + (158.0 * k) as i32, top: fy, right: bx + (294.0 * k) as i32, bottom: fy + bh },
+                        RECT { left: bx + (158.0 * k) as i32, top: y, right: bx + (294.0 * k) as i32, bottom: y + ch },
                         D_SKIN_DIR_DEF,
                         "用默认目录",
                         !theme::skin_dir_is_default(),
                     );
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
                     let n = theme::skins().len();
                     txt(
                         hdc,
-                        &row(92.0),
+                        &RECT { left: bx, top: y, right: bw2, bottom: y + ch },
                         &format!("现在读到 {n} 套皮肤（含程序自带的那一套），换目录会立刻按新文件夹重扫。"),
                         s.skin.text(TextRole::Secondary),
                         a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
                     txt(
                         hdc,
-                        &row(118.0),
+                        &RECT { left: bx, top: y, right: bw2, bottom: y + ch },
                         "这个选择会记住；程序不会主动去建文件夹，目录里没有 .skin 也能用。",
                         s.skin.text(TextRole::Secondary),
                         a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
+                    y += pitch;
                     txt(
                         hdc,
-                        &row(144.0),
+                        &RECT { left: bx, top: y, right: bw2, bottom: y + ch },
                         if theme::skin_dir_is_default() {
                             "默认先看 exe 旁边的 skins，那里没有才用系统目录 %LOCALAPPDATA%\\xsee\\skins。"
                         } else {
@@ -17071,17 +17711,19 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                         },
                         s.skin.text(TextRole::Secondary),
                         a.font_sm,
-                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                     );
+                    conv_rule(hdc, s, &RECT { left: bx, right: bw2, top: y + ch + gap / 2, bottom: y + ch + gap / 2 }, y + ch + gap / 2);
                 }
             }
-            // 底部从上到下三行：另存为的名字框（只在编辑时亮）、皮肤文件动作一排、确定/取消一排。
+            // 底栏三行从下往上按 `ch + gap` 累加：确定取消 / 皮肤动作 / 名字行。
             // 覆盖与否的那一问不占这一排，是压在窗上的弹窗。
+            let foot_top = rect.bottom - (3 * ch + 3 * gap);
             let nb = RECT {
-                left: rect.left + (16.0 * k) as i32,
-                top: rect.bottom - (112.0 * k) as i32,
-                right: rect.right - (16.0 * k) as i32,
-                bottom: rect.bottom - (86.0 * k) as i32,
+                left: bx,
+                top: foot_top,
+                right: bw2,
+                bottom: foot_top + ch,
             };
             if save_as {
                 fill(hdc, &nb, s.skin.canvas);
@@ -17097,9 +17739,9 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                 );
             }
-            // 皮肤文件动作那一排：底缘不动，高度走统一控件高度往上长。
-            let bh1 = Tokens::new(k).ctrl_h();
-            let by1 = rect.bottom - (52.0 * k) as i32 - bh1;
+            // 皮肤文件动作那一排：紧接名字行下一条行缝，高度同 `ch`。
+            let bh1 = ch;
+            let by1 = foot_top + ch + gap;
             let mut px = bx;
             let mut slot = |w: f64| {
                 let r = RECT { left: px, top: by1, right: px + (w * k) as i32, bottom: by1 + bh1 };
@@ -17128,13 +17770,14 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
             );
             dlg_button(hdc, a, s, slot(74.0), D_VIS_IMPORT, "导入…", true);
             dlg_button(hdc, a, s, slot(74.0), D_VIS_EXPORT, "导出…", true);
-            let bh = Tokens::new(k).ctrl_h();
-            let by = rect.bottom - (14.0 * k) as i32 - bh;
+            let bh = ch;
+            let by = by1 + ch + gap;
             let cw = (74.0 * k) as i32;
             let gap = (8.0 * k) as i32;
+            // 说明字右缘停在两颗按钮左边，按钮右缘与正页同一条右基线。
             txt(
                 hdc,
-                &RECT { left: bx, top: by, right: rect.right - (200.0 * k) as i32, bottom: by + bh },
+                &RECT { left: bx, top: by, right: bw2 - cw * 2 - gap - (8.0 * k) as i32, bottom: by + bh },
                 if save_as {
                     "输入新皮肤的名字，Enter 或点「确定」存成一套新皮肤。"
                 } else {
@@ -17148,7 +17791,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 hdc,
                 a,
                 s,
-                RECT { left: rect.right - (16.0 * k) as i32 - cw, top: by, right: rect.right - (16.0 * k) as i32, bottom: by + bh },
+                RECT { left: bw2 - cw, top: by, right: bw2, bottom: by + bh },
                 D_LOOK_OK,
                 "确定",
                 true,
@@ -17157,7 +17800,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 hdc,
                 a,
                 s,
-                RECT { left: rect.right - (16.0 * k) as i32 - cw * 2 - gap, top: by, right: rect.right - (16.0 * k) as i32 - cw - gap, bottom: by + bh },
+                RECT { left: bw2 - cw * 2 - gap, top: by, right: bw2 - cw - gap, bottom: by + bh },
                 D_CANCEL,
                 "取消",
                 true,
@@ -18205,13 +18848,13 @@ unsafe fn pick_skin_file(hwnd: HWND, save: bool) -> Option<PathBuf> {
     Some(p)
 }
 
-/// 第 6 色选一张贴图：只返回路径，真正落笔统一在 `glass::blank`（按整屏铺一次再取景）。
-unsafe fn pick_blank_image(hwnd: HWND) -> Option<PathBuf> {
+/// 第 6 色选一张贴图 / 窗口背景选一张图：只返回路径，落笔分别在 `glass::blank`、`glass::photo_ground`。
+unsafe fn pick_image(hwnd: HWND, title: &str) -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
     let filter: Vec<u16> = "图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0所有文件 (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title_w = pw("选择空白区贴图");
+    let title_w = pw(title);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -18228,6 +18871,16 @@ unsafe fn pick_blank_image(hwnd: HWND) -> Option<PathBuf> {
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+}
+
+/// 第 6 色选一张贴图。
+unsafe fn pick_blank_image(hwnd: HWND) -> Option<PathBuf> {
+    pick_image(hwnd, "选择空白区贴图")
+}
+
+/// 窗口背景选一张图（背景模式选「图片」时铺整窗）。
+unsafe fn pick_bg_image(hwnd: HWND) -> Option<PathBuf> {
+    pick_image(hwnd, "选择背景图片")
 }
 
 /// 导入一套 .skin：只读成草稿，点确定/另存为才真正落盘；读不懂就只报一句。
@@ -20976,6 +21629,12 @@ unsafe fn paint_now(hwnd: HWND) {
         let _ = DeleteDC(mem);
         PAINTED.store(true, Ordering::Relaxed);
     } else {
+        // 悬停预览换图标档走的就是这条同步直画：`paint` 开头会把当帧图标库记进
+        // `ICON_SET`，这里漏了这一句，画图标的那几层还按上一套库出图，指上去
+        // 看着纹丝不动；`refresh_ctx_pop_backdrop` 随后又把排队的 WM_PAINT
+        // 核销掉，新库一直等不到下一次整帧——只有点中（`restyle` 重排一次）
+        // 才换成新的。必须和 `paint` 同一口径在这里也记一次。
+        ICON_SET.set(app().lock().unwrap().th.art);
         render_into(hwnd, hdc, false, &rc);
     }
     let _ = ReleaseDC(Some(hwnd), hdc);
@@ -21017,16 +21676,26 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         right: upd.right.min(rc.right),
         bottom: upd.bottom.min(rc.bottom),
     };
-    // 临时回退（2026-11-07）：成品底图 + 悬停静音那条快路整体关闭，回到 13:06 那版
-    // 的「整块栏并入 rd → 从墙/空白层重建 → 重画栏面」。`BASE_FAST = false` 时
-    // 不建底片、不拷回、不静音，底片相关变量也不参与 `full` 判定。
+    // 成品底图 `base` 的作废代号：尺寸之外再并上皮肤/背景签名 + 缩放。换皮肤（底色/布局
+    // 一起换）、改缩放时底图里装的是旧成品，悬停帧会把它拷回屏上（换皮肤残留旧背景的
+    // 前科），所以代号一变就把 base 作废重建，并强制本帧整窗重画（见 full）。
+    // 注意不能用各栏的**瞬时矩形**做签名：左栏/右栏摊开收起时 `z.rail`/`z.insp` 每帧都在
+    // 变，会让 base 每帧作废、动画退化成整窗重画。皮肤/缩放才是悬停帧要拷贝的静态面。
+    // `bg_signature` 复用 glass 现成那份。
     let (bw, bh) = (rc.right - rc.left, rc.bottom - rc.top);
+    let base_sig = if BASE_FAST {
+        Some(glass::bg_signature(&s.skin) ^ s.scale.to_bits())
+    } else {
+        None
+    };
     let base_ok = if BASE_FAST {
-        let ok = matches!(&g.base, Some((_, w, h)) if *w == bw && *h == bh);
+        let ok = matches!(&g.base, Some((_, w, h)) if *w == bw && *h == bh)
+            && matches!(&g.base_sig, Some(sg) if *sg == base_sig.unwrap_or(0));
         if !ok {
             if let Some((old, _, _)) = g.base.take() {
                 let _ = DeleteObject(HGDIOBJ(old.0));
             }
+            g.base_sig = base_sig;
             g.base = Some((CreateCompatibleBitmap(hdc, bw.max(1), bh.max(1)), bw, bh));
         }
         ok
@@ -21060,7 +21729,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && g.pop_dy_tree == 0
         && g.rail_t == 0.0
         && g.rail_em_t == 0.0
-        && !g.rail_hot
         && !cross(&gzc, &z.insp)
         && !cross(&gzc, &z.bar)
         && !cross(&gzc, &RECT { left: z.path.left, top: rc.top, right: rc.right, bottom: z.path.bottom })
@@ -21095,11 +21763,18 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && (ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
             <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100
         && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
+    // 底图刚作废/重建（尺寸或皮肤/布局签名变了）：这一帧强制整窗重画，帧尾把成品
+    // 抄回 base。条带/局部快路这一刻都不能接——base 是空的，接了下一帧悬停就从
+    // 空底图拷出旧皮肤（换皮肤残留旧背景的前科）。
+    let (only_grid, pane_frame) = if base_ok {
+        (only_grid, pane_frame)
+    } else {
+        (false, false)
+    };
     if !only_grid && !pane_frame {
         ur = rc;
     }
     let full = !only_grid && !pane_frame;
-    let _ = base_ok;
     // 局部帧只画内容、不再合成栏面：栏面已经在成品底图 `base` 里（整窗画完那一刻
     // 抄下来的完整画面，见帧尾）。这里先算出 `ur` 里**属于栏**的那几块，随后
     // （网格画完之后、栏开画之前）从 `base` 整块拷回。悬停帧因此一根栏面线条都不重画，
@@ -21235,7 +21910,14 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 追帧限速只对条带路径有意义：条带帧要一行一行搬位图。条带路径关掉以后
     // 每帧本来就是整块网格重画，再限成一行高，等于把一次滚动拆成十几帧、每帧
     // 都付一次整网格的钱（实测 80 毫秒 × 10 帧）；直接画到目标位，一帧到位。
-    let max_step = if band_scroll() && only_grid && ANIM_ON.load(Ordering::Relaxed) {
+    // 拖滑块也纳入限速：快拖时一次 move 就能挪几百像素，露出的带子高过一屏，
+    // 条带判据（dy<一屏）失效，整帧退化成整网格重画（实测 85ms、一秒拖不出 8 帧）。
+    // 限速后每帧只追一行高，条带帧恒 13~16ms；拖动是一路连续的 move 流，跟动量
+    // 滚动同一份账。轨道点击/PageDown 这类一次到位的跳变不带 grid_drag，照旧直画。
+    let max_step = if band_scroll()
+        && only_grid
+        && (ANIM_ON.load(Ordering::Relaxed) || g.grid_drag.is_some())
+    {
         g.row_h().max(1)
     } else {
         i32::MAX
@@ -21244,6 +21926,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let scroll_target = g.scroll;
     if dy != dy_raw {
         g.scroll = g.paint_scroll + dy;
+        // 这一笔没追到目标位：挂上帧节拍，让 beat 一拍一拍把剩下的追完——
+        // 拖住不动、松手后都不靠鼠标消息续命（anim_tick 的追帧项会一直 refresh_grid）。
+        unsafe { start_anim(hwnd) };
     }
     // §5：更新矩形不是整窗时，这一帧的绘制与上屏全部裁进更新矩形。后备位图里
     // 裁外那块保留上一帧内容（墙、浮片本来就是静态的），GDI 会把裁外的每一笔
@@ -21275,6 +21960,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let mut force: Vec<RECT> = Vec::new();
     if only_grid && band_ok {
         let _ = ScrollDC(mem, 0, -dy, Some(&z.grid), Some(&z.grid), None, None);
+        // 跳缝口径：这一帧没有贴缝，缝里那截墙差着搬运量，记一笔，
+        // 停滚收尾（anim_tick 的 done）看到就强制整格重画还原。
+        if seam_skip() {
+            g.seam_dirty = true;
+        }
         // 搬完空出来的那一条：往下滚露在底下，往上滚露在顶上
         band = Some(if dy > 0 {
             RECT { left: z.grid.left, top: (z.grid.bottom - dy).max(z.grid.top), right: z.grid.right, bottom: z.grid.bottom }
@@ -21291,29 +21981,62 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         //   被同一色填满，只有四个圆角缺口（实底铺不进去）会露出被搬偏的上一帧，
         //   重铺那四个小方块就够，不碰整条树带里几十张卡片。
         // - 树半透明（`sf.opacity<1`）会二次合成、树浮起会有影残差：这两种才整条重铺。
-        let m = glass::shadow_reach(s.scale);
+        // 影宽按烘焙位图的实际 alpha>1 外扩量（四边分开量），不再拿 3σ 估：
+        // σ=44 那套 3σk+lift 算出来每边两百多像素，四条带合计盖掉大半网格，
+        // 条带快路等于白做。量一次缓存住，滚动帧只读。
+        let bl = glass::shadow_bleed(s.scale, true);
+        // bl 是相对**本体**（烘焙时本体已下移 lift）的外扩；相对面板矩形 r 还要
+        // 再补一次 lift：上栅的影向下多伸 lift，下栅向上伸的距离相应短 lift。
+        let lift = glass::lift_px(s.scale);
         let gcl = RECT {
             left: z.grid.left.max(rc.left),
             top: z.grid.top.max(rc.top),
             right: z.grid.right.min(rc.right),
             bottom: z.grid.bottom.min(rc.bottom),
         };
-        let mut push = |r: RECT| {
+        // 只重铺与新露出那条带相交的部分：不相交的边这一帧根本没被搬动。
+        let band_r = band.unwrap_or(z.grid);
+        let mut push = |mut r: RECT| {
+            r.left = r.left.max(band_r.left);
+            r.top = r.top.max(band_r.top);
+            r.right = r.right.min(band_r.right);
+            r.bottom = r.bottom.min(band_r.bottom);
             if r.right > r.left && r.bottom > r.top {
                 force.push(r);
             }
         };
+        // 每条边 +2 是安全余量：宁可多铺两像素，也不能在影的尾巴上留一条暗边。
         if s.layout.top.float() {
-            push(RECT { left: gcl.left, top: gcl.top, right: gcl.right, bottom: (gcl.top + m).min(gcl.bottom) });
+            push(RECT {
+                left: gcl.left,
+                top: gcl.top,
+                right: gcl.right,
+                bottom: (gcl.top + bl[3] + lift + 2).min(gcl.bottom),
+            });
         }
         if s.layout.bottom.float() {
-            push(RECT { left: gcl.left, top: (gcl.bottom - m).max(gcl.top), right: gcl.right, bottom: gcl.bottom });
+            push(RECT {
+                left: gcl.left,
+                top: (gcl.bottom - (bl[1] - lift).max(0) - 2).max(gcl.top),
+                right: gcl.right,
+                bottom: gcl.bottom,
+            });
         }
         if s.layout.left.float() {
-            push(RECT { left: gcl.left, top: gcl.top, right: (gcl.left + m).min(gcl.right), bottom: gcl.bottom });
+            push(RECT {
+                left: gcl.left,
+                top: gcl.top,
+                right: (gcl.left + bl[2] + 2).min(gcl.right),
+                bottom: gcl.bottom,
+            });
         }
         if s.layout.right.float() {
-            push(RECT { left: (gcl.right - m).max(gcl.left), top: gcl.top, right: gcl.right, bottom: gcl.bottom });
+            push(RECT {
+                left: (gcl.right - bl[0] - 2).max(gcl.left),
+                top: gcl.top,
+                right: gcl.right,
+                bottom: gcl.bottom,
+            });
         }
         if z.tree.right > z.tree.left {
             let tree_pane = glass::of(&s.skin, s.scale);
@@ -21340,8 +22063,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
                 push(RECT {
                     left: gcl.left,
                     top: gcl.top,
-                    right: (z.tree.right + m).min(gcl.right),
-                    bottom: (z.tree.bottom + m + dy.abs()).min(gcl.bottom),
+                    right: (z.tree.right + bl[2] + 2).min(gcl.right),
+                    bottom: (z.tree.bottom + bl[3] + lift + 2 + dy.abs()).min(gcl.bottom),
                 });
             }
         }
@@ -21436,6 +22159,10 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     };
     let grid_skip = if full { None } else { Some(ur) };
     paint_grid(mem, &mut g, &z, &st_grid, band.as_ref(), grid_skip.as_ref(), &new_cells, &force);
+    // 没走条带、而且更新区盖住整张网格 = 缝里那截墙这一帧全画过了，跳缝的账清零。
+    if band.is_none() && covers {
+        g.seam_dirty = false;
+    }
     // 条带帧只搬了网格那一块：压在网格上的**栏落地影**跟着一起搬了位，而栏本体
     // 这一帧不重画。画完网格把影按原矩形重贴一遍——用的就是整窗帧同一张环形
     // 烘焙位图（`shadow_clip` 的缓存），只走 AlphaBlend，不经过模糊/合成入口，
@@ -22341,7 +23068,9 @@ unsafe fn anim_tick(hwnd: HWND) {
         || g.pill_to > 0 && g.pill_t < 1.0
         // 换脸淡入那一段：脏区是上下两条带子（见下面 `FLIP_RIDE`）
         || flip_moving
-        // 追帧没追完（条带限速的尾差）也算在动：继续拍把剩下的条带画完
+        // 追帧没追完（条带限速的尾差，动量尾段和拖滑块都有）也算在动：
+        // 继续拍、一拍一拍把剩下的条带画完。泵修好之后（每拍主动 Peek，
+        // 生成型消息不再被饿死）这个条件不会死人——ps 每拍都在前进，到账即摘钟。
         || g.scroll != g.paint_scroll;
     let done = v == 0.0 && !glass_moving;
     let moved = g.scroll != before || g.scroll != g.paint_scroll;
@@ -22428,6 +23157,7 @@ unsafe fn anim_tick(hwnd: HWND) {
         g.anim_dirty_prev = None;
     }
     let lagging = g.scroll != g.paint_scroll;
+    let seam_dirty = g.seam_dirty;
     drop(g);
     if done {
         stop_anim(hwnd);
@@ -22437,7 +23167,9 @@ unsafe fn anim_tick(hwnd: HWND) {
         } else if deferred {
             refresh(hwnd);
         } else {
-            if moved {
+            // moved 之外还要看 seam_dirty：跳缝口径下最后一条带帧留下的错位缝，
+            // paint 追平时 moved 已经是假，不补这一笔错位亮度的缝就一直留在屏上。
+            if moved || seam_dirty {
                 refresh_grid(hwnd);
             }
             // 栏刚落到 0/1 的这一帧：那一条带子必须自己补一次。它多半就是整段动画的
@@ -22580,7 +23312,15 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
     // 指针压在左侧图标栏上、或者落在已经浮出的目录树里：这一条决定树面板在不在。
     // 只认这两块本体的矩形——以前还留了一条 250px 宽的"走廊"，指针离栏老远
     // 就把栏摊开了，和稿子 .rail:hover 不是一回事。
-    let hot = over(&z.rail, x, y) || over(&z.tree, x, y);
+    // 树浮片现在离栏有一道 `POP_GAP` 的缝（2026-11-08）：那几像素也得算"在栏/树上"，
+    // 否则指针从栏滑进树时穿不过去，一进缝 `hot` 翻假，整棵树当场收掉。
+    let bridge = RECT {
+        left: z.rail.right,
+        top: z.tree.top,
+        right: z.tree.left,
+        bottom: z.tree.bottom,
+    };
+    let hot = over(&z.rail, x, y) || over(&z.tree, x, y) || over(&bridge, x, y);
     if g.rail_hot != hot {
         g.rail_hot = hot;
         start_anim(hwnd);
@@ -22847,7 +23587,7 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
     if let Some((sid, l, rr)) = g.conv_sdrag {
         drop(g);
         // 拖动一路走的是 conv_command 里那同一条换算，值只可能从一处来
-        conv_command(hwnd, sid, x, &RECT { left: l, top: 0, right: rr, bottom: 0 });
+        conv_command(hwnd, sid, x, &RECT { left: l, top: 0, right: rr, bottom: 0 }, false);
         return;
     }
     if let Some((_cid, x0, y0)) = g.org_cat_drag {
@@ -23077,7 +23817,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
         };
         if let Some(id) = tab_hit {
             let r = RECT { left: x, top: y, right: x + 1, bottom: y + 1 };
-            if !conv_command(hwnd, id, x, &r) {
+            if !conv_command(hwnd, id, x, &r, dbl) {
                 command(hwnd, id);
             }
             return;
@@ -23418,10 +24158,14 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                     refresh(hwnd);
                 } else {
                     let mut g = app().lock().unwrap();
+                    let mut changed = false;
                     if let Some(d) = g.dlg.as_mut() {
                         let now = theme::visual_value(&d.look_draft.visual, vk.key).unwrap_or(vk.def);
                         let next = if vk.key == "sf.sel_bg_mode" && part < 3 {
                             // 三档分段各自一段，点哪一段直接落哪一档。
+                            Some(theme::VVal::I(part as i32))
+                        } else if vk.key == "sf.tab_style" && part < 4 {
+                            // 四套页签样式，点哪一段直接落哪一档。
                             Some(theme::VVal::I(part as i32))
                         } else {
                         match (vk.kind, part) {
@@ -23452,10 +24196,17 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                         if let Some(v) = next {
                             theme::visual_set(&mut d.look_draft.visual, vk.key, v);
                             g.apply_draft(hwnd);
+                            changed = true;
                         }
                     }
+                    let poke = if changed {
+                        Some((g.zf[theme::Z_POPUP].f, g.zf[theme::Z_POPUP].sm))
+                    } else {
+                        None
+                    };
                     drop(g);
-                    refresh(hwnd);
+                    // 浮层若开着，按新皮肤/新字号同步重合成一次（必须在 `app()` 锁外）。
+                    draft_done(hwnd, poke);
                 }
             }
             D_VIS_IMPORT => skin_import(hwnd),
@@ -23475,6 +24226,28 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 let mut g = app().lock().unwrap();
                 if let Some(d) = g.dlg.as_mut() {
                     d.look_draft.blank_img = None;
+                }
+                g.apply_draft(hwnd);
+                drop(g);
+                refresh(hwnd);
+            }
+            D_BG_IMG => {
+                if let Some(p) = pick_bg_image(hwnd) {
+                    let mut g = app().lock().unwrap();
+                    if let Some(d) = g.dlg.as_mut() {
+                        d.look_draft.bg_img = Some(p.to_string_lossy().to_string());
+                        // 选图即切到「图片」背景档（0），不然贴图铺不上纯色/渐变墙。
+                        theme::visual_set(&mut d.look_draft.visual, "sf.bg", theme::VVal::I(0));
+                    }
+                    g.apply_draft(hwnd);
+                    drop(g);
+                    refresh(hwnd);
+                }
+            }
+            D_BG_IMG_CLR => {
+                let mut g = app().lock().unwrap();
+                if let Some(d) = g.dlg.as_mut() {
+                    d.look_draft.bg_img = None;
                 }
                 g.apply_draft(hwnd);
                 drop(g);
@@ -23698,6 +24471,23 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             D_STD_UP => step_std(hwnd, 1),
             D_TITLE_DN => step_title(hwnd, -1),
             D_TITLE_UP => step_title(hwnd, 1),
+            D_TABF_DN => step_tab(hwnd, -1),
+            D_TABF_UP => step_tab(hwnd, 1),
+            i if i >= D_TABSTYLE && i < D_TABSTYLE + 4 => {
+                // 「页签」页四档样式：固定号，不再跟视觉键表下标一起漂。
+                let st = (i - D_TABSTYLE) as i32;
+                let mut g = app().lock().unwrap();
+                if let Some(d) = g.dlg.as_mut() {
+                    theme::visual_set(&mut d.look_draft.visual, "sf.tab_style", theme::VVal::I(st));
+                }
+                g.apply_draft(hwnd);
+                let poke = Some((g.zf[theme::Z_POPUP].f, g.zf[theme::Z_POPUP].sm));
+                drop(g);
+                draft_done(hwnd, poke);
+            }
+            i if i >= D_TABQ && i < D_TABQ + TAB_Q.len() * 2 => {
+                step_tab_q(hwnd, (i - D_TABQ) / 2, if (i - D_TABQ) % 2 == 0 { -1.0 } else { 1.0 });
+            }
             i if i >= D_COLOR && i < D_COLOR + theme::BASES.len() => {
                 let slot = theme::BASES[i - D_COLOR].0.to_string();
                 let cur = {
@@ -23904,8 +24694,9 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 app().lock().unwrap().rail_look_press = true;
                 return;
             }
-            // 右栏批量转换页上的控件先走自己那一套（页签、滑条、开始/停止…）
-            if conv_command(hwnd, id, x, &r) {
+            // 右栏批量转换页上的控件先走自己那一套（页签、滑条、开始/停止…）。
+            // 双击页签在这里就转成"关那一页"，不会再落到下面的通用命令表。
+            if conv_command(hwnd, id, x, &r, dbl) {
                 return;
             }
             // 第二下会连着发一个 DBLCLK，不挡掉就是同一个命令跑两遍（看整夹会开出两个窗口）。
@@ -23956,7 +24747,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
     {
         let mut g = app().lock().unwrap();
         let (sb_hit, line_x) = sb_geom(&z, g.scale);
-        if over(&sb_hit, x, y) {
+            if over(&sb_hit, x, y) {
             let maxs = g.max_scroll(z.grid);
             let k = g.scale;
             if let Some((track, thumb, _)) = grid_sb(z.gsb, line_x, maxs, g.scroll, k) {
@@ -24973,8 +25764,97 @@ static MENU_DEPTH: AtomicUsize = AtomicUsize::new(0);
 /// 这次菜单里到底穿上去看过没有。没看过就一个字都不动，免得开个"文件"菜单也重排一遍。
 static MENU_PREV: AtomicBool = AtomicBool::new(false);
 
+/// 换肤这一下把开着的菜单浮层**当场**重合成一遍（父层 + 子层，逐层都不漏）。
+///
+/// 浮层画的时候读的是主窗 `g.th`（`ctx_draw` 现取），但换皮肤不会给浮层窗口发重绘。
+/// 上一版只发了 `InvalidateRect` 指望后面的 `WM_PAINT`：浮层此刻正攥着鼠标捕获、一直在
+/// 收移动消息，那一帧不一定轮得到，父层就停在上一套皮肤的成品上（截图里那半黑半白的
+/// 菜单）。这里直接 `ctx_frame` 画完再整块贴上，不依赖消息泵；顺带换掉 `font`/`font_sm`，
+/// `refresh_visual` 刚把旧句柄删了，子层再拿它量字会量出空宽。
+///
+/// 调用方**不许持着 `app()` 锁**：`ctx_draw` 自己会加锁。
+unsafe fn repaint_ctx_pop(font: HFONT, font_sm: HFONT) {
+    CTX_POP.with(|c| {
+        let Ok(mut b) = c.try_borrow_mut() else { return };
+        let Some(p) = b.as_mut() else { return };
+        p.font = font;
+        p.font_sm = font_sm;
+        // 同一时刻只有一扇 `CTX_POP`，它最多两层：父菜单 `main` 与子列表 `sub`。
+        for hw in [p.main, p.sub] {
+            if hw.is_invalid() {
+                continue;
+            }
+            let hdc = GetDC(Some(hw));
+            if hdc.is_invalid() {
+                let _ = InvalidateRect(Some(hw), None, false);
+                continue;
+            }
+            if ctx_frame(p, hw, hdc) {
+                let _ = ValidateRect(Some(hw), None);
+            } else {
+                let _ = InvalidateRect(Some(hw), None, false);
+            }
+            let _ = ReleaseDC(Some(hw), hdc);
+        }
+    });
+}
+
+/// 换肤这一下，浮层外圈那张"桌面快照"也要一起换。
+///
+/// 浮层窗口四周给落地影留的那一圈余量（`margin`）不归面板自己画：`ctx_draw` 每帧先把
+/// **打开菜单时**抓的桌面快照整块铺进缓冲，再在上面压影、压面板。快照抓的是旧皮肤的
+/// 主窗，换肤后面板已经是新脸，外圈却还留着旧皮肤的亮/暗——上一版只重画了面板，
+/// 没换这张快照，所以截图里菜单看着"只重画了一半"（里新外旧）。
+///
+/// 这里先把主窗按新皮肤**同步**画一遍（`restyle_preview` 只排了 `WM_PAINT`，排队期间
+/// 抄过去还是旧像素），再把主窗此刻的表面抄回快照的对应位置——浮层背后本来就是主窗，
+/// 抄回来即新底。只抄主窗那一块，屏上别处（任务栏、别的窗口）仍用原快照。
+///
+/// 调用方**不许持着 `app()` 锁**：`paint_now` → `render_into` 自己要加锁。
+unsafe fn refresh_ctx_pop_backdrop(owner: HWND) {
+    if owner.is_invalid() || IsIconic(owner).as_bool() {
+        return;
+    }
+    paint_now(owner);
+    // 这一帧已经把整窗画完贴上了，把 `restyle_preview` 排的那条 `WM_PAINT` 核销掉：
+    // 不核销的话消息泵空下来还会再整窗画一遍，一次预览白白多算一帧。
+    let _ = ValidateRect(Some(owner), None);
+    let mut wr = RECT::default();
+    if GetWindowRect(owner, &mut wr).is_err() {
+        return;
+    }
+    let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    // 整扇窗一起抄（含菜单条那条非客户区）；快照用的是屏幕坐标，按 `snap_org` 换算。
+    let src = GetWindowDC(Some(owner));
+    if src.is_invalid() {
+        return;
+    }
+    CTX_POP.with(|c| {
+        let Ok(mut b) = c.try_borrow_mut() else { return };
+        let Some(p) = b.as_mut() else { return };
+        let _ = BitBlt(
+            p.snap,
+            wr.left - p.snap_org.x,
+            wr.top - p.snap_org.y,
+            w,
+            h,
+            Some(src),
+            0,
+            0,
+            SRCCOPY,
+        );
+    });
+    let _ = ReleaseDC(Some(owner), src);
+}
+
 /// 鼠标停在皮肤/版式菜单项上：当场换上给他看，只动内存，不写注册表也不写文件。
 unsafe fn menu_preview(hwnd: HWND, id: usize) {
+    // 换肤/换版式这次重排完，把浮层要用的字句柄带出来，出了锁再当场重画浮层：
+    // `repaint_ctx_pop` 里 `ctx_draw` 要自己加 `app()` 锁，攥着锁调就会自锁。
+    let mut poke: Option<(HFONT, HFONT)> = None;
     if id >= M_SKIN && id - M_SKIN < theme::skins().len() {
         let names = theme::skins();
         let Some(n) = names.get(id - M_SKIN).cloned() else { return };
@@ -24984,15 +25864,23 @@ unsafe fn menu_preview(hwnd: HWND, id: usize) {
             g.look = theme::Look::load(&g.skin);
             MENU_PREV.store(true, Ordering::SeqCst);
             g.restyle_preview(hwnd);
+            poke = Some((g.zf[theme::Z_POPUP].f, g.zf[theme::Z_POPUP].sm));
         }
     } else if id > M_LAYOUT && id < M_LAYOUT + 1 + glyphs::all().len() {
         let key = glyphs::all()[id - M_LAYOUT - 1].key;
         let mut g = app().lock().unwrap();
         if g.layout.as_deref() != Some(key) {
-            g.layout = Some(key.to_string());
+            g.apply_icon_set(key, hwnd, true);
             MENU_PREV.store(true, Ordering::SeqCst);
-            g.restyle_preview(hwnd);
+            poke = Some((g.zf[theme::Z_POPUP].f, g.zf[theme::Z_POPUP].sm));
         }
+    }
+    // 指针停在同一条上不会再进来（`g.skin != n` / 版式比对就是那道边沿守卫），
+    // 所以这里**一项一次**：先把主窗按新皮肤同步画完、抄进浮层的桌面快照，
+    // 再把开着的父层与子层一起换成新脸（里外两层都得换，缺一层就留一圈旧色）。
+    if let Some((f, fs)) = poke {
+        refresh_ctx_pop_backdrop(hwnd);
+        repaint_ctx_pop(f, fs);
     }
 }
 
@@ -25002,8 +25890,27 @@ unsafe fn menu_restore(hwnd: HWND) {
         *MENU_SNAP.lock().unwrap() = None;
         return;
     }
-    let Some((skin, look, layout)) = MENU_SNAP.lock().unwrap().take() else { return };
-    {
+    let snap = MENU_SNAP.lock().unwrap().take();
+    menu_apply_snap(hwnd, snap);
+    check_menu(hwnd);
+}
+
+/// 指针离开菜单本身（菜单还开着）时先把预览退回打开前那一套。
+/// 快照**不清**：重进菜单再指一项还要能预览，真正关菜单时由 `menu_restore` 取走。
+unsafe fn menu_revert(hwnd: HWND) {
+    if !MENU_PREV.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // 全部克隆出来再放锁：下面 `restyle_preview` / `paint_now` 要拿 `app()` 锁。
+    let snap = MENU_SNAP.lock().unwrap().clone();
+    menu_apply_snap(hwnd, snap);
+}
+
+/// `menu_restore` / `menu_revert` 共用的一步：把快照里那套皮肤、版式重新穿上，
+/// 主窗当面重画一帧，开着的父层子层一起换脸。
+unsafe fn menu_apply_snap(hwnd: HWND, snap: Option<(String, theme::Look, Option<String>)>) {
+    let Some((skin, look, layout)) = snap else { return };
+    let (font, font_sm) = {
         let mut g = app().lock().unwrap();
         g.skin = skin;
         g.look = look;
@@ -25011,8 +25918,12 @@ unsafe fn menu_restore(hwnd: HWND) {
         // 预览这趟没动过缩略图池，回来也只换外观：池子跟着重开一次
         // 会把刚解好的缩略图全清掉，菜单一关就看着缩略图整屏重刷。
         g.restyle_preview(hwnd);
-    }
-    check_menu(hwnd);
+        (g.zf[theme::Z_POPUP].f, g.zf[theme::Z_POPUP].sm)
+    };
+    // 退回这一下浮层多数已经拆了（关菜单时先 `DestroyWindow` 再退皮肤），但换 ▾、
+    // Esc 这些入口里窗口还可能在：照样父层子层一起按退回的皮肤重画，不留旧脸。
+    refresh_ctx_pop_backdrop(hwnd);
+    repaint_ctx_pop(font, font_sm);
 }
 
 /// 名单文件不存在就先落一份带说明的模板，再交给系统默认编辑器打开：/// 为三行文本做一个对话框不值当，直接在编辑器里改更快。
@@ -26356,7 +27267,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
         M_ORG | M_ORG_CLOSE => {
             let mut g = app().lock().unwrap();
             // 左栏那枚是开关：已经开着就关这一页（右栏正显示哪页都照关、不切过去）；
-            // 没开才打开并把它翻到前面。页签上的 ✕ 走的也是这一支（必定关）。
+            // 没开才打开并把它翻到前面。页签上双击走的也是这一支（必定关）。
             let closing = if id == M_ORG { g.org_open } else { true };
             if !closing {
                 rail_untree(&mut g);
@@ -26551,8 +27462,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
             {
                 let mut g = app().lock().unwrap();
                 if g.layout.as_deref() != Some(key) || previewed {
-                    g.layout = Some(key.to_string());
-                    g.restyle(hwnd);
+                    g.apply_icon_set(key, hwnd, false);
                 }
             }
             theme::save_layout(Some(key));
@@ -27820,6 +28730,8 @@ unsafe fn ctx_move() {
     let mut owner = HWND::default();
     let mut preview: Option<usize> = None;
     let mut swap: Option<usize> = None;
+    // 指针还压在浮层这一块（父窗或子窗，含影余量）里没有：离开菜单就把预览退回去。
+    let mut in_pop = false;
     CTX_POP.with(|c| {
         let Ok(mut b) = c.try_borrow_mut() else { return };
         let Some(p) = b.as_mut() else { return };
@@ -27827,6 +28739,8 @@ unsafe fn ctx_move() {
         main = p.main;
         sub = p.sub;
         owner = p.owner;
+        in_pop = over(&p.main_win, cur.x, cur.y)
+            || (!p.sub.is_invalid() && over(&p.sub_win, cur.x, cur.y));
         let old_hover = p.hover;
         let old_sub = p.sub_hover;
         let old_open = p.sub_open;
@@ -27903,6 +28817,10 @@ unsafe fn ctx_move() {
         if id != 0 {
             menu_preview(owner, id);
         }
+    } else if !in_pop {
+        // 指针离开菜单本身（菜单还开着）：预览退回打开前那一套。
+        // 快照留着，重进菜单再指一项还能预览，真正关菜单那一下由 `menu_restore` 收尾。
+        menu_revert(owner);
     }
 }
 
@@ -28940,6 +29858,15 @@ fn band_fix() -> bool {
     *B.get_or_init(|| std::env::var("XSEE_BAND").map(|v| v != "0").unwrap_or(true))
 }
 
+/// 条带帧贴缝实验开关：`XSEE_SEAM=0` 时滑动中不贴缝、不重铸影子（缺省关，
+/// 行为与定稿口径一致）。省的是 ground_gaps 的列缝/行缝贴墙（~1.5ms）加上
+/// 跳过格逐格重铸落地影（~6ms）；代价是滑动进行中缝里那截墙比真实墙面
+/// 差一个搬运量，停滚那一拍整格重画还原。给用户看实际错位样子用的。
+fn seam_skip() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("XSEE_SEAM").map(|v| v == "0").unwrap_or(false))
+}
+
 /// 滚动条带快路径（`ScrollDC` 搬位图 + 只补新露出的那一条）的开关，缺省**关**。
 ///
 /// 它只在对"整张网格都在更新区里、且这一帧没有别的局部帧"时成立，可滚动时总会有
@@ -28981,18 +29908,12 @@ fn dirty_band(
         // 根本不在栏子底下，一帧白花四五毫秒。
         let rail_max = z.rail.left + (118.0 * k).round() as i32 + m;
         union_rect(&mut d, RECT { right: rail_max, ..z.rail });
-        // 目录树浮着的时候，展开的左栏会从它下面穿过：树那一块得跟着重画，
-        // 不然栏子盖掉的左半边没人补回来。树没开就不要这一条。
+        // 目录树浮着的时候，它现在锚在栏右缘 + `POP_GAP`，栏宽一动树就跟着左右挪：
+        // 每帧整块树都得重画，旧位置与新位置只差几像素，`m` 这一圈正好兜住
+        // （`anim_dirty_prev` 还会把上一帧的带子再并进来）。以前树是钉死的，
+        // 只需补"栏子从它底下穿过"的那一条，所以只并到 `rail_max` 就够。
         if z.tree.right > z.tree.left {
-            union_rect(
-                &mut d,
-                RECT {
-                    left: z.tree.left - m,
-                    top: z.grid.top - m,
-                    right: rail_max.min(z.tree.right + m),
-                    bottom: z.grid.bottom + m,
-                },
-            );
+            union_rect(&mut d, inflate_rect(z.tree, m));
         }
     }
     // 图标放大：哪一枚在长、气泡浮到哪一块，上一笔画的时候已经替这一帧圈好了整块
@@ -29976,6 +30897,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         E_WM => g.conv_wm_text = text,
                         E_RN => g.conv_rn_tpl = text,
+                        // 起始编号：非数字就保留原值（输入中途的空串不该把编号清掉）
+                        E_RS => g.conv_rn_start = text.trim().parse().unwrap_or(g.conv_rn_start),
                         _ => {}
                     }
                 } else {
@@ -30362,10 +31285,12 @@ fn main() {
                 let due = -((next - now) as i64 * 10_000);
                 let _ = SetWaitableTimer(h, &due, 0, None, None, false);
                 let r = MsgWaitForMultipleObjects(Some(&[h]), false, INFINITE, QS_ALLINPUT);
-                // 计时器先到就回循环补帧；等来的若是消息（WAIT_OBJECT_0+1）才落到下面去取
-                if r.0 != 1 {
-                    continue;
-                }
+                // 计时器到点（r=0）也要落到下面取一次消息，不能 continue 跳过去：
+                // WM_PAINT/WM_TIMER 这类生成型消息不会把 MsgWait 叫醒（实测只有
+                // PostMessage 的投递能），anim_tick 每拍 InvalidateRect 攒出来的
+                // 无效区会一直没人取——动量滚到一半就停笔，追帧永远追不上，
+                // 动画也因"还没追上"摘不了钟，整个界面卡死到下一条投递消息。
+                // 每拍主动 Peek 一次把生成型消息带上；没有消息就照旧回顶补帧。
             } else if !GetMessageW(&mut m, None, 0, 0).as_bool() {
                 break;
             } else {

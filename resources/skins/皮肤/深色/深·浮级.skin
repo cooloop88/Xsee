@@ -35,11 +35,6 @@ g.slider_thumb=7
 g.tree_row_h=26
 g.card_pad=16
 # 控件高：.ck 28 / .wbtn 32 / .fmt u 34 / .go 46
-g.size_xs=28
-g.size_sm=30
-g.size_md=32
-g.size_lg=38
-g.size_xl=46
 # 图标：.segv·.wbtn 18 / 左栏 24 / 底坞 18
 # 间距：body 16·18 / 卡片缝 16 / 菜单内衬 6 / 段内缝 2
 g.space_xs=4

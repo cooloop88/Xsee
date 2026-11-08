@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::anim::{MOTION, ease_css, ease_rail, step_t};
 use crate::ui::menu;
 use crate::ui::palette::{AccentRole, SkinRoles, StateRole, icon_ink};
-use crate::ui::tokens::{Size, Space, Tokens};
+use crate::ui::tokens::{Space, Tokens};
 use crate::theme::{self, cref, Look, Theme};
 use crate::{edit, encode, glass};
 use image::RgbaImage;
@@ -812,10 +812,10 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
     };
     let z = th.layout.zone_rects(rc, k, &zi);
     let title = z.pill;
-    // 窗钮方块：和主窗右上角那枚胶囊同一档（`Size::Lg` 见方 ×3，左右各 6）。
+    // 窗钮方块：和主窗右上角那枚胶囊同一档（固定 38 见方 ×3，左右各 6）。
     // 它永远贴在顶条右端的内衬里：通栏时坐在顶条上（不再单独一枚胶囊），
     // 浮起时才是并排的第二枚——两种摆法主窗也是这么分的。
-    let side = tk.size(Size::Lg);
+    let side = tk.item_side();
     let cap_w = px(6.0) * 2 + side * 3;
     let pad_r = th.layout.slots.top.pad(crate::ui::layout::Pad::R, k, px(14.0));
     let cr = (rc.right - pad_r).max(title.left + cap_w);
@@ -1760,10 +1760,13 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     if th.layout.top.float() {
         crate::glass::bar_body(hdc, &l.cap, &s, &th.layout.top, k, crate::glass::Sides::NONE);
     }
-    let side = Tokens::new(k).size(Size::Lg);
+    let side = Tokens::new(k).item_side();
     let by = l.cap.top + (l.cap.bottom - l.cap.top - side) / 2;
     let mut bx = l.cap.left + (6.0 * k).round() as i32;
-    for (id, gl) in [(T_MIN, "─"), (T_MAX, "□"), (T_CLOSE, "✕")] {
+    // 三枚窗钮的字形大小只认 `g.icon`，钮方块只是上限（位置/方块不随图标尺寸变）。
+    let gsz = Tokens::new(k).icon_fit(side);
+    let garm = ((gsz as f64 * 0.34).round() as i32).max(2);
+    for id in [T_MIN, T_MAX, T_CLOSE] {
         let r = RECT { left: bx, top: by, right: bx + side, bottom: by + side };
         g.title_ui.add_front(id, crate::ui::control::Role::IconButton, crate::ui::control::Variant::Ghost, r, crate::ui::control::State::default());
         let pt = g.pt;
@@ -1772,7 +1775,21 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         // 关闭那枚原先悬停一圈红雾、字退浅红——按定案红全撤，它和另两枚同档。
         let ink = if hot { s.ink_hot() } else { st.dim };
         // 图标悬停只换图标颜色，不垫底块。
-        txt(hdc, &r, gl, ink, g.font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        match id {
+            T_MIN => hline(hdc, cx - garm, cx + garm + 1, cy, ink),
+            T_MAX => frame(
+                hdc,
+                &RECT {
+                    left: cx - garm,
+                    top: cy - garm,
+                    right: cx + garm + 1,
+                    bottom: cy + garm + 1,
+                },
+                ink,
+            ),
+            _ => xmark(hdc, cx, cy, garm, ink),
+        }
         bx = r.right + (2.0 * k).round() as i32;
     }
     let name = if g.path.as_os_str().is_empty() {
@@ -1832,7 +1849,7 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     // 悬停底与"正在用"那档底都由 `Role::ListRow` 的角色表给出，不再手写掺色比例。
     g.mb_ui.clear();
     let tk = Tokens::new(k);
-    let side = tk.size(Size::Lg);
+    let side = tk.item_side();
     let rr = tk.radius(side);
     let hov_spec = crate::ui::paint_gdi::resolve(
         crate::ui::control::Role::ListRow,
@@ -1855,8 +1872,9 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let hov_ink = hov_spec.text;
     let on_bg = on_spec.bg.unwrap_or(gp.pane);
     let on_ink = on_spec.text;
-    let isz = tk.icon();
-    let gapr = (4.0 * k).round() as i32;
+    let isz = tk.icon_fit(side);
+    // 左栏菜单图标的竖缝：基准 6 设计像素（旧 4 + 整体加 2），再叠图标增量。
+    let gapr = tk.icon_gap(6.0);
     // 图标列钉在栏左缘（稿子 .rk 的内衬 9），栏展宽只往右长：收起 56 时 9+38 正好
     // 居中，展开后图标不跟着挪，标签才有整条右半边可用。
     let x0 = l.rail.left + (9.0 * k).round() as i32;
@@ -1944,11 +1962,12 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         .pad_l
         .map(|v| (v * k).round() as i32)
         .unwrap_or((8.0 * k).round() as i32);
-    // 钮高、圆角与主窗左栏/底坞同一个数（`Size::Lg` / `Tokens::radius`）。
-    let bh = Tokens::new(k).size(Size::Lg);
+    // 钮高、圆角与主窗左栏/底坞同一个数（固定 38 / `Tokens::radius`）。
+    let bh = Tokens::new(k).item_side();
     let bp = (11.0 * k).round() as i32;
-    let disz = Tokens::new(k).icon();
-    let dgp = ((2.0 * k).round() as i32).max(1);
+    let disz = Tokens::new(k).icon_fit(bh);
+    // 底坞按钮图标之间的缝：基准 4 设计像素，再叠 `g.icon` 超过 18 的那一截。
+    let dgp = Tokens::new(k).icon_gap(4.0).max(1);
     let sepm = (5.0 * k).round() as i32;
     let sepw = (1.0 * k).round().max(1.0) as i32 + sepm * 2;
     let car = (12.0 * k).round() as i32;

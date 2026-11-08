@@ -14,7 +14,7 @@ use crate::{
     View,
 };
 use crate::ui::palette::{SkinRoles, Surface, TextRole, icon_ink};
-use crate::ui::tokens::{Size, Space, Tokens};
+use crate::ui::tokens::{Space, Tokens};
 use windows::core::{PCWSTR, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -1099,7 +1099,10 @@ pub fn set_host(hwnd: HWND) {
 pub fn set_theme(t: &Theme) {
     // 分块字色不在 Theme 里，是皮肤文件自己那几行 `zc.`：换皮肤时一并读回来，
     // 这一扇窗才不会再画回皮肤的原色。读不到文件就当没设过。
-    *look().lock().unwrap() = Look::load(&t.name);
+    // 用无副作用的 `Look::of`：`Look::load` 会顺手 set_visual，皮肤设置窗里改草稿
+    // 时宿主刚把草稿装进全局，这里再 load 一次就把草稿洗回盘上那套了
+    // （他 2026-11-08：设置窗点页签样式，下划线动了、样张和右栏不动）。
+    *look().lock().unwrap() = Look::of(&t.name);
     *theme().lock().unwrap() = Some(t.clone());
 }
 
@@ -1842,10 +1845,11 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
         .item("icon")
         .and_then(|i| i.h)
         .map(pxk)
-        .unwrap_or(Tokens::new(k).size(Size::Lg));
+        .unwrap_or(Tokens::new(k).item_side());
     let bp = (11.0 * k).round() as i32;
-    let isz = Tokens::new(k).icon();
-    let gp = ((2.0 * k).round() as i32).max(1);
+    let isz = Tokens::new(k).icon_fit(bh);
+    // 底坞按钮图标之间的缝：基准 4 设计像素，再叠 `g.icon` 超过 18 的那一截。
+    let gp = Tokens::new(k).icon_gap(4.0).max(1);
     // 分隔线一族（高、左右留白、占宽）与主窗底坞同一个判据：稿子档 .dsep 是
     // 18 高、左右各 8；老皮肤仍是 24 高、各 5。占宽 `sepw` 必须跟实排用同一组数，
     // 否则算总宽与实际排出来的位置对不上，整条坞会左右偏。
@@ -2155,7 +2159,9 @@ unsafe fn paint_nav(hdc: HDC, z: &Zones) {
         crate::glass::pane(hdc, &r, &crate::glass::of(s, k));
         // 悬停只换箭头颜色，玻璃底盘本来就是它那一层，不再叠第二层。
         let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        let kk = (NAV_H / 8).max(7);
+        // 箭头的字形大小只认 `g.icon`（玻璃底盘只是上限，位置/底盘不随图标变）。
+        let nav_sz = Tokens::new(k).icon_fit((r.right - r.left).min(r.bottom - r.top));
+        let kk = ((nav_sz as f64 * 11.0 / 18.0).round() as i32).max(7);
         let tip = if d < 0 { cx - kk / 2 } else { cx + kk / 2 };
         let back = if d < 0 { cx + kk / 2 } else { cx - kk / 2 };
         let pts = [

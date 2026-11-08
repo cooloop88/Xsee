@@ -211,8 +211,9 @@ pub unsafe fn draw_close(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, st: Sta
     let spec = paint_gdi::resolve(Role::IconButton, Variant::Ghost, &st, skin, tk,
         rect.bottom - rect.top, on);
     paint_gdi::paint(hdc, &rect, &spec, None, HFONT::default());
-    let d = ((rect.right - rect.left) as f64 * 0.42).min((rect.bottom - rect.top) as f64 * 0.42);
-    let u = (d / 7.0).max(0.5);
+    // ✕ 大小唯一来源 `g.icon`，方框只作上限（默认 18 → 与原 0.42×框逐像素一致）。
+    let gsz = tk.icon_fit((rect.right - rect.left).min(rect.bottom - rect.top));
+    let u = (gsz as f64 * 0.68 / 6.0).max(0.5);
     let x = (rect.left + rect.right) / 2 - (u * 3.5) as i32;
     let y = (rect.top + rect.bottom) / 2 - (u * 3.5) as i32;
     let ink = if st.disabled { skin.icon(IconRole::Disabled) } else { spec.icon.unwrap_or(spec.text) };

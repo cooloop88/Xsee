@@ -19,10 +19,11 @@ use windows::Win32::System::Registry::{
     RegQueryValueExW,
 };
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION,
     BitBlt, COLORONCOLOR, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DIB_RGB_COLORS, ExtSelectClipRgn, FillRect, GdiFlush,
-    GetClipRgn, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ, HRGN, RGN_AND,
+    GetClipRgn, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ, HRGN, RGN_AND,
     RestoreDC, SRCCOPY, SaveDC, SelectClipRgn, SelectObject,
     SetBrushOrgEx, SetStretchBltMode, SetViewportOrgEx, StretchBlt,
 };
@@ -55,12 +56,8 @@ thread_local! {
 }
 
 /// 打开/关闭"悬停帧只画元素"这一档。成对调用，帧开始处再兜底关一次。
-///
-/// 临时回退（2026-11-07）：整条静音链路停用——`base` 快路关掉后，局部帧必须
-/// 重新合成栏面，静音会让内容缺笔（选中纱、卡片、对话框）。这里保留函数只为
-/// 调用点不改名，永远不打开；恢复时把这一行换回 `MUTED.with(|c| c.set(on));`。
-pub fn mute(_on: bool) {
-    // 故意空实现：见上。
+pub fn mute(on: bool) {
+    MUTED.with(|c| c.set(on));
 }
 
 fn muted() -> bool {
@@ -343,9 +340,6 @@ unsafe fn pixel(c: u32) -> Option<HBITMAP> {
 /// 把纯色 `c` 按 `alpha` 混到目标上（AlphaBlend，源是一枚 1×1 的常量色）。
 /// 不裁圆角、不留边：外面已经有裁剪的调用点直接用，没裁的自己在外面收。
 pub unsafe fn blend(hdc: HDC, r: &RECT, c: u32, alpha: u8) {
-    if muted() {
-        return;
-    }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || h <= 0 || alpha == 0 {
         return;
@@ -1227,17 +1221,17 @@ unsafe fn bake_live(hdc: HDC, p: &Pane, maxr: &RECT, m: i32) -> Option<HBITMAP> 
     face
 }
 
-/// 地面贴图：先写死一张本地图看观感（不压暗、不改口径），定了再换成注册表那条。
-/// 铺法是"等比放大到两边都盖住、居中裁"，不拉变形。整张图烘一次，之后每帧只贴。
+/// 地面贴图：背景模式选「图片」时，按 `theme::bg_img()`（皮肤设置里选的那张）铺整窗。
+/// 没设图、图读不出来，调用方退回去铺纯色/渐变墙。铺法是"等比放大到两边都盖住、居中裁"，
+/// 不拉变形。按「路径 + 尺寸」各烘/解一次，之后每帧只贴；换一张图就自动作废重烘。
 /// 主窗、编辑窗、查看窗共用这一份：同一个来源、同一张烘好的图，别各画一套。
-pub const WALL_PHOTO: &str = "G:\\AI_World\\我的项目\\Xsee\\src_glass\\wall_test.jpg";
 
 thread_local! {
-    /// 解码出来的原图（32 位 DIB），只解一次。
-    static PHOTO_SRC: std::cell::RefCell<Option<(HBITMAP, i32, i32)>> =
+    /// 解码出来的原图（32 位 DIB），按路径只解一次。
+    static PHOTO_SRC: std::cell::RefCell<Option<(String, HBITMAP, i32, i32)>> =
         const { std::cell::RefCell::new(None) };
-    /// 按窗口尺寸铺满之后的那一张，尺寸一变就重烘。
-    static PHOTO_WALL: std::cell::RefCell<Option<(i32, i32, HBITMAP)>> =
+    /// 按窗口尺寸铺满之后的那一张，按「路径 + 尺寸」烘，一样变了就重烘。
+    static PHOTO_WALL: std::cell::RefCell<Option<(String, i32, i32, HBITMAP)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1266,12 +1260,15 @@ unsafe fn dib32(w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
     Some((dib, bits as *mut u8))
 }
 
-/// 解那张图（只解一次）。解码器出的是 RGBA，DIB 要的是 BGRA。
+/// 解当前那张背景图（按路径只解一次）。解码器出的是 RGBA，DIB 要的是 BGRA。
 unsafe fn photo_src() -> Option<(HBITMAP, i32, i32)> {
-    if let Some(v) = PHOTO_SRC.with(|c| c.borrow().as_ref().copied()) {
-        return Some(v);
+    let path = crate::theme::bg_img()?;
+    if let Some((b, w, h)) = PHOTO_SRC.with(|c| {
+        c.borrow().as_ref().and_then(|(p, b, w, h)| (*p == path).then_some((*b, *w, *h)))
+    }) {
+        return Some((b, w, h));
     }
-    let img = crate::encode::decode(WALL_PHOTO, false).ok()?;
+    let img = crate::encode::decode(&path, false).ok()?;
     let (w, h) = (img.width() as i32, img.height() as i32);
     if w < 2 || h < 2 {
         return None;
@@ -1285,9 +1282,12 @@ unsafe fn photo_src() -> Option<(HBITMAP, i32, i32)> {
         *bits.add(o + 2) = px[o];
         *bits.add(o + 3) = 255;
     }
-    let v = (dib, w, h);
-    PHOTO_SRC.with(|c| *c.borrow_mut() = Some(v));
-    Some(v)
+    PHOTO_SRC.with(|c| {
+        if let Some((_, o, ..)) = c.borrow_mut().replace((path, dib, w, h)) {
+            let _ = DeleteObject(HGDIOBJ(o.0));
+        }
+    });
+    Some((dib, w, h))
 }
 
 unsafe fn photo_blit(hdc: HDC, r: &RECT, b: HBITMAP) -> bool {
@@ -1302,15 +1302,15 @@ unsafe fn photo_blit(hdc: HDC, r: &RECT, b: HBITMAP) -> bool {
 
 /// 把贴图铺满 `r`（盖住地面）。没图、图坏了返回 false，调用方退回原墙色。
 pub unsafe fn photo_ground(hdc: HDC, r: &RECT) -> bool {
-    if muted() {
-        return false;
-    }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w < 8 || h < 8 {
         return false;
     }
+    let Some(path) = crate::theme::bg_img() else {
+        return false;
+    };
     let hit = PHOTO_WALL.with(|c| match c.borrow().as_ref() {
-        Some((pw, ph, b)) if *pw == w && *ph == h => Some(*b),
+        Some((p, pw, ph, b)) if *p == path && *pw == w && *ph == h => Some(*b),
         _ => None,
     });
     if let Some(b) = hit {
@@ -1336,7 +1336,7 @@ pub unsafe fn photo_ground(hdc: HDC, r: &RECT) -> bool {
     SelectObject(mem, old);
     let _ = DeleteDC(mem);
     PHOTO_WALL.with(|c| {
-        if let Some((_, _, o)) = c.borrow_mut().replace((w, h, dst)) {
+        if let Some((_, _, _, o)) = c.borrow_mut().replace((path, w, h, dst)) {
             let _ = DeleteObject(HGDIOBJ(o.0));
         }
     });
@@ -1366,7 +1366,8 @@ pub fn bg_colors(skin: &crate::theme::Skin) -> (u32, u32) {
     (skin.canvas, crate::theme::mix(skin.canvas, skin.ink, 0.08))
 }
 
-/// 背景缓存的作废代号：模式、颜色、角度、地面与文字色任何一项变了都要重烘。
+/// 背景缓存的作废代号：模式、颜色、角度、地面与文字色，以及背景图片路径，任何一项变了
+/// 都要重烘（换皮肤、把底色从图片改成纯色、或换了一张背景图都不能再贴旧的那一张）。
 pub fn bg_signature(skin: &crate::theme::Skin) -> u64 {
     let v = crate::theme::visual();
     let (a, b) = bg_colors(skin);
@@ -1376,15 +1377,27 @@ pub fn bg_signature(skin: &crate::theme::Skin) -> u64 {
     s ^= b as u64;
     s ^= (skin.canvas as u64) << 8;
     s ^= skin.ink as u64;
+    // 背景图片路径折进代号：FNV-1a 一把，换图即换签名。没图也折（与"设了图"区分）。
+    let mut ph: u64 = 0xcbf29ce484222325;
+    match crate::theme::bg_img() {
+        Some(p) => {
+            for byte in p.as_bytes() {
+                ph ^= *byte as u64;
+                ph = ph.wrapping_mul(0x100000001b3);
+            }
+        }
+        None => {
+            ph ^= 0xff;
+            ph = ph.wrapping_mul(0x100000001b3);
+        }
+    }
+    s ^= ph.rotate_left(17);
     s
 }
 
 /// 按当前皮肤铺一层窗口底。返回 false 表示"这一档铺不出来"（图片缺文件），
 /// 调用方退回自己的墙色。纯色 / 渐变永远铺得出来。
 pub unsafe fn bg_ground(hdc: HDC, r: &RECT, skin: &crate::theme::Skin) -> bool {
-    if muted() {
-        return false;
-    }
     let (from, to) = bg_colors(skin);
     match crate::theme::visual().bg() {
         BG_SOLID => {
@@ -1825,6 +1838,80 @@ pub unsafe fn body_shadow(hdc: HDC, r: &RECT, radius: i32, lift: i32) {
     shadow_clip(hdc, r, w, h, radius.max(1), lift, true);
 }
 
+thread_local! {
+    /// 落地影**实际**外扩的缓存（左/上/右/下），键与 `SHADOWS` 同口径：
+    /// σ 的 3σ 截断量、下沉、圆角、浓度、是否挖空。
+    static BLEEDS: RefCell<HashMap<(i32, i32, i32, i32, bool), [i32; 4]>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 落地影相对面板本体四边的**实际**外扩（物理像素，alpha > 1/255 的最远一格）。
+///
+/// `shadow_reach` 的 3σ 是模糊核的截断，不是可见影的边界：σ=44、k=2 时它算出来
+/// 每边两百多像素，四条带合计能把网格盖掉大半。这里直接量烘出来的那张位图
+/// （同一套盒模糊 + 半色调），一套皮肤 / 一档 k 只量一次，之后滚动帧只读缓存。
+/// 返回 `[左, 上, 右, 下]`；量不出来时退回 3σ（宁可大，不能小）。
+pub fn shadow_bleed(k: f64, hole: bool) -> [i32; 4] {
+    let s = shadow_reach(k);
+    let lift = lift_px(k);
+    let rad = Tokens::new(k).radius_of().max(1);
+    let a = (crate::theme::visual().shadow_alpha().clamp(0.0, 1.0) * 1000.0).round() as i32;
+    let key = (s, lift, rad, a, hole);
+    if let Some(v) = BLEEDS.with(|m| m.borrow().get(&key).copied()) {
+        return v;
+    }
+    // 面板取远大于 3σk：外扩只由模糊核决定，量一次对任意尺寸都成立。
+    let (w, h) = (480, 480);
+    let mut out = [s; 4];
+    if let Some(bmp) = unsafe { shadow_bmp(w, h, rad, lift, s, hole) } {
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                HGDIOBJ(bmp.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut core::ffi::c_void),
+            )
+        };
+        if got != 0 && !bm.bmBits.is_null() && bm.bmBitsPixel == 32 {
+            let ew = bm.bmWidth.max(1);
+            let eh = bm.bmHeight.max(1);
+            let stride = bm.bmWidthBytes.max(ew * 4);
+            let px = bm.bmBits as *const u8;
+            // 本体在缓冲里的位置：四周让出 s，再按 `lift` 下移。
+            let (bl, bt, br, bb) = (s, s + lift, s + w, s + lift + h);
+            let (mut x0, mut x1, mut y0, mut y1) = (br, bl, bb, bt);
+            let mut any = false;
+            for y in 0..eh {
+                for x in 0..ew {
+                    let off = (y * stride + x * 4 + 3) as usize;
+                    if unsafe { *px.add(off) } > 1 {
+                        any = true;
+                        x0 = x0.min(x);
+                        x1 = x1.max(x + 1);
+                        y0 = y0.min(y);
+                        y1 = y1.max(y + 1);
+                    }
+                }
+            }
+            if any {
+                out = [
+                    (bl - x0).max(0),
+                    (bt - y0).max(0),
+                    (x1 - br).max(0),
+                    (y1 - bb).max(0),
+                ];
+            }
+        }
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+        }
+    }
+    BLEEDS.with(|m| {
+        m.borrow_mut().insert(key, out);
+    });
+    out
+}
+
 /// 板块边缘那一圈：走 C/D 那两套方案（照 CSS 的图层模型画，见 frame.rs）。
 ///
 /// 外描会落在 `r` 外面 1 CSS px（×2 后是 2 CSS px），所以调用方给的是**板块矩形本身**，
@@ -2101,21 +2188,36 @@ pub fn bar_edge(skin: &crate::theme::Skin) -> u32 {
 /// 上下栏那条竖向分割线的一整套参数（他 2026-11-07：上栏要跟下栏一个样）。
 /// 返回 `(整格宽, 线宽, 线高)`：整格宽 = 线宽 + 两侧留白，排布局时按它扣位置；
 /// 线本身由 [`vsep`] 画。各处**不许**再自己算第二份数值。
-pub fn vsep_metrics(s: &crate::theme::Theme) -> (i32, i32, i32) {
+///
+/// `tall` 选线高档：`false` 是图标档（下栏、面包屑段间，线高 18/24——和 18 的
+/// 图标一个头）；`true` 是胶囊档（上栏组间，线高 26——查找胶囊多高线就多高。
+/// 上栏比下栏高，组边的胶囊/槽都在 26 这档，还按图标档画就显得断了，他 2026-11-08）。
+pub fn vsep_metrics(s: &crate::theme::Theme, tall: bool) -> (i32, i32, i32) {
     let k = s.scale;
     let clean = crate::frame::style().is_none();
     let lw = (1.0 * k).round().max(1.0) as i32;
     // 两侧留白：干净版式按稿子 .dsep 的 8，其余按 5；线高 18 / 24。
-    let m = if clean { (8.0 * k).round() as i32 } else { (5.0 * k).round() as i32 };
-    let h = if clean { (18.0 * k).round() as i32 } else { (24.0 * k).round() as i32 };
+    // 图标侧再整体加 2 设计像素，并叠 `g.icon` 超过 18 的那一截——线居中，两边一起长，
+    // 不会因为图标变大而压到图标上（他 2026-11-08 要的图标间距联动）。
+    let base = if clean { (8.0 * k).round() as i32 } else { (5.0 * k).round() as i32 };
+    let grow = (2.0 * k).round() as i32
+        + (((crate::theme::visual().icon() - crate::ui::tokens::ICON_LOGIC).max(0.0)) * k)
+            .round()
+            .max(0.0) as i32;
+    let m = base + grow;
+    let h = match (tall, clean) {
+        (true, _) => (26.0 * k).round() as i32,
+        (false, true) => (18.0 * k).round() as i32,
+        (false, false) => (24.0 * k).round() as i32,
+    };
     (lw + m * 2, lw, h)
 }
 
 /// 一条竖向分割线：1 物理像素、直角端点，在 `top..bottom` 里竖直取中，`x` 是线左缘。
 /// 颜色与底坞同口径：干净版式取皮肤 `line`，其余取玻璃面的 `pal.tint(pane, 0.14)`。
-/// 上下栏都调这一支，参数只有 [`vsep_metrics`] 一份。
-pub unsafe fn vsep(hdc: HDC, s: &crate::theme::Theme, x: i32, top: i32, bottom: i32) {
-    let (_, lw, h) = vsep_metrics(s);
+/// 上下栏都调这一支，参数只有 [`vsep_metrics`] 一份；`tall` 选线高档（见那边）。
+pub unsafe fn vsep(hdc: HDC, s: &crate::theme::Theme, x: i32, top: i32, bottom: i32, tall: bool) {
+    let (_, lw, h) = vsep_metrics(s, tall);
     let y0 = top + (bottom - top - h) / 2;
     let c = if crate::frame::style().is_none() {
         s.skin.line
@@ -2355,9 +2457,6 @@ pub unsafe fn blank_overlay(hdc: HDC, r: &RECT) {
 /// 所以窗口缩放 / 移动 / 多窗口并存时图案不缩放、不重排。缩放方式 `sf.blank_mode`：
 /// 0 平铺 / 1 拉伸 / 2 居中按比例。
 pub unsafe fn blank(hdc: HDC, r: &RECT, skin: &crate::theme::Skin, fallback: u32) {
-    if muted() {
-        return;
-    }
     let color = blank_color(fallback, skin);
     blank_tex(hdc, r, color);
 }

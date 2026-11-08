@@ -32,24 +32,11 @@ pub const SPACE_LOGIC: [f64; 7] = [
     Space::Xxl.logic(),
     Space::Xxxl.logic(),
 ];
-pub const SIZE_LOGIC: [f64; 5] = [
-    Size::Xs.logic(),
-    Size::Sm.logic(),
-    Size::Md.logic(),
-    Size::Lg.logic(),
-    Size::Xl.logic(),
-];
+/// 条目方块/行高固定逻辑值（原 `Size::Lg` 下沉）：左栏方块/展开宽、底坞项高、
+/// 编辑窗窗钮与菜单行、参考窗菜单行、查看窗底栏按钮缺省、主窗窗钮胶囊缺省格。
+pub const ITEM_SIDE: f64 = 38.0;
 /// 全软件一枚图标档（chrome 图标统一从这里取）。
 pub const ICON_LOGIC: f64 = crate::theme::Visual::DEFAULTS.icon();
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Size {
-    Xs,
-    Sm,
-    Md,
-    Lg,
-    Xl,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Space {
@@ -89,32 +76,6 @@ impl Space {
     }
 
     /// 默认视觉设定下的逻辑像素（乘缩放前）。
-    pub const fn logic(self) -> f64 {
-        self.logic_of(&crate::theme::Visual::DEFAULTS)
-    }
-}
-
-impl Size {
-    pub const fn idx(self) -> usize {
-        match self {
-            Size::Xs => 0,
-            Size::Sm => 1,
-            Size::Md => 2,
-            Size::Lg => 3,
-            Size::Xl => 4,
-        }
-    }
-
-    pub const fn logic_of(self, v: &crate::theme::Visual) -> f64 {
-        match self {
-            Size::Xs => v.size_xs(),
-            Size::Sm => v.size_sm(),
-            Size::Md => v.size_md(),
-            Size::Lg => v.size_lg(),
-            Size::Xl => v.size_xl(),
-        }
-    }
-
     pub const fn logic(self) -> f64 {
         self.logic_of(&crate::theme::Visual::DEFAULTS)
     }
@@ -160,14 +121,40 @@ impl Tokens {
         self.px(s.logic_of(&self.v))
     }
 
-    pub fn size(&self, s: Size) -> i32 {
-        self.px(s.logic_of(&self.v))
+    /// 条目方块/行高（原 `Size::Lg` 的值，固定 38 逻辑像素）。
+    pub fn item_side(&self) -> i32 {
+        self.px(ITEM_SIDE)
     }
 
     /// 全软件一枚图标档：chrome 图标（底坞/菜单/树/左栏/分段钮/窗钮…）都从这取，
     /// 皮肤设置「排版 · 图标」一键调（`g.icon`）。内容区随格子走的图标不走这档。
     pub fn icon(&self) -> i32 {
         self.px(self.v.icon())
+    }
+
+    /// 图标在盒子内的实际边长：`g.icon` 是唯一来源，盒子是上限。
+    /// 盒子写死过大不会溢出、写死过小也不会把图标缩没（`g.icon` 下限 12 已由设置页兜住）。
+    pub fn icon_fit(&self, box_min: i32) -> i32 {
+        self.icon().min(box_min.max(1))
+    }
+
+    /// `g.icon` 超过基准 18 的那一截（物理像素）。图标间距按它同步放大，
+    /// 免得调大图标之后相邻两枚贴在一起。
+    pub fn icon_delta(&self) -> i32 {
+        (self.icon() - self.px(ICON_LOGIC)).max(0)
+    }
+
+    /// 图标间距：`base_logic` 是已加过「整体 +2」的基准逻辑值（乘缩放）+
+    /// 图标增量。盒子/行高/栏高都不参与，只影响图标之间的缝。
+    pub fn icon_gap(&self, base_logic: f64) -> i32 {
+        self.px(base_logic) + self.icon_delta()
+    }
+
+    /// 菜单图标列到文字起点：基准档整体 +2 设计像素，并与图标增量联动。
+    /// 弹层面板量与判齐都走这一处，`theme::menu_text_x` 也转调它。
+    pub fn menu_text_x(&self) -> i32 {
+        self.px(crate::theme::MENU_IC_X + crate::theme::MENU_IC_W + crate::theme::MENU_IC_GAP + 2.0)
+            + self.icon_delta()
     }
 
     /// 全软件统一控件高度：按钮、路径/目录框、输入框、数值框都从这一处取。
@@ -247,7 +234,7 @@ mod tests {
         let t = Tokens::new(1.0);
         assert_eq!(t.space(Space::Sm), 8);
         assert_eq!(t.space(Space::Xxxl), 32);
-        assert_eq!(t.size(Size::Xl), 44);
+        assert_eq!(t.item_side(), 38); // 原 Size::Lg 下沉的固定值
         assert_eq!(t.dlg_btn_h(), 28); // 按钮与输入框同高（统一控件高度默认 28）
         assert_eq!(t.field_h(), 28);
         assert_eq!(t.ctrl_h(), 28);
@@ -258,9 +245,13 @@ mod tests {
         let t = Tokens::new(1.0);
         assert_eq!(t.bar_h(), 56); // 原 glass::BAR_H
         assert_eq!(t.space(Space::Md), 12); // 原 glass::INSET
-        assert_eq!(t.size(Size::Lg), 38); // 原 theme::REF_ITEM_H
+        assert_eq!(t.item_side(), 38); // 原 theme::REF_ITEM_H
+        assert_eq!(t.icon_fit(30), 18); // 图标取 g.icon，盒子只作上限
+        assert_eq!(t.icon_fit(12), 12); // 盒子小于图标时跟随盒子，避免溢出
         assert_eq!(t.radius(38), 10); // 全软件唯一圆角值
         assert_eq!(t.icon(), 18); // 全软件一枚图标档（g.icon）
+        assert_eq!(t.icon_delta(), 0); // 默认档不额外拉间距
+        assert_eq!(t.icon_gap(4.0), 4); // 基准间距原样
         assert_eq!(t.seg_slot(), 26); // 图标 + 两侧 XS 间距，档位推出
     }
 

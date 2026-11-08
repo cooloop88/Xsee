@@ -1245,7 +1245,7 @@ unsafe fn paint_menu(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         ("删除这张", "Del", MI_DEL, true, "trash"),
     ];
     let tk = Tokens::new(k);
-    let rh = tk.size(crate::ui::tokens::Size::Lg).max(1);
+    let rh = tk.item_side().max(1);
     let sep_h = tk.px(th::MENU_SEP_H);
     let seps = items.iter().filter(|(_, _, _, sp, _)| *sp).count() as i32;
     let inset = tk.px(th::MENU_INSET);

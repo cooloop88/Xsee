@@ -88,7 +88,7 @@ pub unsafe fn draw_items(
         }
         paint_gdi::paint(hdc, &r, &spec, None, font);
 
-        let isz0 = tk.icon();
+        let isz0 = tk.icon_fit(h);
         let isz = if st.pressed {
             (isz0 as f64 * spec.icon_scale).round() as i32
         } else if st.hover && !it.disabled {
@@ -96,7 +96,8 @@ pub unsafe fn draw_items(
             (isz0 as f64 * 1.18).round() as i32
         } else {
             isz0
-        };
+        }
+        .min(h);
         let ink = if it.disabled {
             icon_ink(skin, Fill::Disabled, on)
         } else if it.current && !st.hover && !st.pressed {

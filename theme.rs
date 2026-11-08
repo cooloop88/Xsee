@@ -557,7 +557,7 @@ pub struct Skin {
     pub menu_radius: u32,
     /// 弹层描边。0 = 回落板块那一支 `edge`。
     pub menu_edge: u32,
-    /// 菜单行高（逻辑 px）。0 = 回落 `Size::Lg`。
+    /// 菜单行高（逻辑 px）。0 = 回落 `ui::tokens::ITEM_SIDE`（38）。
     pub menu_row_h: u32,
     /// 菜单行左右/上下内衬（逻辑 px）。0 = 回落 `MENU_INSET`（行横贯整条，老观感）。
     pub menu_inset: u32,
@@ -682,11 +682,6 @@ pub struct Visual {
     pub slider_thumb: Option<i32>,
     pub tree_row_h: Option<i32>,
     pub card_pad: Option<i32>,
-    pub size_xs: Option<f64>,
-    pub size_sm: Option<f64>,
-    pub size_md: Option<f64>,
-    pub size_lg: Option<f64>,
-    pub size_xl: Option<f64>,
     /// 全软件一枚图标尺寸：chrome 图标（底坞/菜单/树/左栏/分段钮/窗钮…）全从这一档取。
     /// 内容区随格子走的（列表行图标、小图卡、预览占位）不走这档，照旧布局驱动。
     pub icon: Option<f64>,
@@ -734,6 +729,10 @@ pub struct Visual {
     /// 只作用于图标钮的选中态（上栏视图组 / 底坞 / 左栏 / 对话框图标钮），
     /// 悬停仍不铺底。缺省 1，与现在的观感一致。
     pub sel_bg_mode: Option<i32>,
+    /// 右栏四枚页签的画法：0 = 现状（干净版式是下划线选中、老版式是色块），
+    /// 1 = 主题色实底块，2 = 栏同色浮卡，3 = 极简竖分隔 + 主题色字。
+    /// 缺省 0，老皮肤不写这一行时逐像素保持原样。
+    pub tab_style: Option<i32>,
 }
 
 impl Visual {
@@ -756,11 +755,6 @@ impl Visual {
         slider_thumb: Some(3),
         tree_row_h: Some(26),
         card_pad: Some(3),
-        size_xs: Some(26.0),
-        size_sm: Some(28.0),
-        size_md: Some(32.0),
-        size_lg: Some(38.0),
-        size_xl: Some(44.0),
         icon: Some(18.0),
         space_xs: Some(4.0),
         space_sm: Some(8.0),
@@ -791,6 +785,7 @@ impl Visual {
         blank_mode: Some(0),
         hair: Some(0x000000),
         sel_bg_mode: Some(1),
+        tab_style: Some(0),
     };
 }
 
@@ -823,7 +818,6 @@ visual_getters! {
     radius: i32, field_h: i32, bar_h: i32, path_h: i32, path_h_loose: i32,
     tab_pad: i32, tab_gap: i32, check: i32, sb_w: i32, sb_min: i32,
     slider_track: i32, slider_thumb: i32, tree_row_h: i32, card_pad: i32,
-    size_xs: f64, size_sm: f64, size_md: f64, size_lg: f64, size_xl: f64,
     icon: f64,
     space_xs: f64, space_sm: f64, space_md: f64, space_lg: f64, space_xl: f64,
     space_xxl: f64, space_xxxl: f64,
@@ -832,6 +826,7 @@ visual_getters! {
     hover_mix: f64, press_mix: f64, badge_ink: u32, ink_off: u32,
     bg: i32, bg_angle: f64, bg_from: u32, bg_to: u32,
     frame: i32, blank: u32, blank_mode: i32, hair: u32, sel_bg_mode: i32,
+    tab_style: i32,
 }
 
 impl Visual {
@@ -869,6 +864,21 @@ pub fn set_blank_img(p: Option<&str>) {
 /// 当前空白区贴图路径（没设 = None）。
 pub fn blank_img() -> Option<String> {
     BLANK_IMG.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 窗口背景图片路径（`sf.bg_img`，背景模式选「图片」时铺）。与 `Visual` 同理是进程内
+/// 唯一一份：`glass::photo_ground` 每帧读它，换皮肤 / 设置页实时预览都只改这一处。
+static BG_IMG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// 皮肤读完后跟着 `set_visual` 一起调；`None` 或空串 = 不贴图（退回纯色/渐变墙）。
+pub fn set_bg_img(p: Option<&str>) {
+    let v = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    *BG_IMG.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+/// 当前窗口背景图片路径（没设 = None）。
+pub fn bg_img() -> Option<String> {
+    BG_IMG.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// 设置界面用的键表：一条键对应一个 `Visual` 字段，解析与写出都按这张表走。
@@ -911,7 +921,7 @@ impl VVal {
     }
 }
 
-static VISUAL_KEYS: [VKey; 50] = [
+static VISUAL_KEYS: [VKey; 46] = [
     VKey { group: "几何", key: "g.radius", cn: "圆角", kind: VKind::Int, def: VVal::I(10) },
     VKey { group: "几何", key: "g.field_h", cn: "输入框高", kind: VKind::Int, def: VVal::I(28) },
     VKey { group: "几何", key: "g.bar_h", cn: "顶条高", kind: VKind::Int, def: VVal::I(56) },
@@ -926,11 +936,6 @@ static VISUAL_KEYS: [VKey; 50] = [
     VKey { group: "几何", key: "g.slider_thumb", cn: "滑块头宽", kind: VKind::Int, def: VVal::I(3) },
     VKey { group: "几何", key: "g.tree_row_h", cn: "树行高", kind: VKind::Int, def: VVal::I(26) },
     VKey { group: "几何", key: "g.card_pad", cn: "卡片内衬", kind: VKind::Int, def: VVal::I(3) },
-    VKey { group: "排版", key: "g.size_xs", cn: "尺寸 XS", kind: VKind::Float, def: VVal::F(26.0) },
-    VKey { group: "排版", key: "g.size_sm", cn: "尺寸 SM", kind: VKind::Float, def: VVal::F(28.0) },
-    VKey { group: "排版", key: "g.size_md", cn: "尺寸 MD", kind: VKind::Float, def: VVal::F(32.0) },
-    VKey { group: "排版", key: "g.size_lg", cn: "尺寸 LG", kind: VKind::Float, def: VVal::F(38.0) },
-    VKey { group: "排版", key: "g.size_xl", cn: "尺寸 XL", kind: VKind::Float, def: VVal::F(44.0) },
     // 全软件一枚图标档：chrome 图标统一从这取（见 Visual::icon）。
     VKey { group: "排版", key: "g.icon", cn: "图标", kind: VKind::Float, def: VVal::F(18.0) },
     VKey { group: "排版", key: "g.space_xs", cn: "间距 XS", kind: VKind::Float, def: VVal::F(4.0) },
@@ -964,6 +969,7 @@ static VISUAL_KEYS: [VKey; 50] = [
     VKey { group: "配色", key: "sf.blank_mode", cn: "空白区贴图缩放（0平铺 / 1拉伸 / 2居中）", kind: VKind::Int, def: VVal::I(0) },
     VKey { group: "配色", key: "sf.hair", cn: "四栏细边框色（不设则自动派生）", kind: VKind::Color, def: VVal::C(0x000000) },
     VKey { group: "状态", key: "sf.sel_bg_mode", cn: "选中底（0不画 1主题色 2与栏同色）", kind: VKind::Int, def: VVal::I(1) },
+    VKey { group: "状态", key: "sf.tab_style", cn: "右栏页签样式（现状/实底/浮卡/极简）", kind: VKind::Int, def: VVal::I(0) },
 ];
 
 /// 设置界面用的完整键表。分组顺序：排版 / 颜色 / 表面 / 几何 / 状态。
@@ -973,7 +979,10 @@ pub fn visual_keys() -> &'static [VKey] {
 
 /// 某一键当前生效的值（没设过就是默认值）。
 pub fn visual_value(v: &Visual, key: &str) -> Option<VVal> {
-    VISUAL_KEYS.iter().position(|e| e.key == key).map(|i| visual_read(v, i))
+    VISUAL_KEYS
+        .iter()
+        .find(|e| e.key == key)
+        .map(|_| visual_read(v, key))
 }
 
 /// 按表写入某一键。键不认识返回 false；值越界由 `visual_apply` 钳制。
@@ -1004,7 +1013,7 @@ pub fn visual_reset_all(v: &mut Visual) {
     }
 }
 
-/// 把某一键置回「没设过」。与 `visual_apply` 同一张下标表，新增字段两处一起补。
+/// 把某一键置回「没设过」。与 `visual_apply` 同一套键名分支，新增字段三处一起补。
 fn visual_clear(v: &mut Visual, key: &str) {
     match key {
         "g.radius" => v.radius = None,
@@ -1021,11 +1030,6 @@ fn visual_clear(v: &mut Visual, key: &str) {
         "g.slider_thumb" => v.slider_thumb = None,
         "g.tree_row_h" => v.tree_row_h = None,
         "g.card_pad" => v.card_pad = None,
-        "g.size_xs" => v.size_xs = None,
-        "g.size_sm" => v.size_sm = None,
-        "g.size_md" => v.size_md = None,
-        "g.size_lg" => v.size_lg = None,
-        "g.size_xl" => v.size_xl = None,
         "g.icon" => v.icon = None,
         "g.space_xs" => v.space_xs = None,
         "g.space_sm" => v.space_sm = None,
@@ -1057,6 +1061,7 @@ fn visual_clear(v: &mut Visual, key: &str) {
         "sf.blank_mode" => v.blank_mode = None,
         "sf.hair" => v.hair = None,
         "sf.sel_bg_mode" => v.sel_bg_mode = None,
+        "sf.tab_style" => v.tab_style = None,
         _ => {}
     }
 }
@@ -1076,53 +1081,49 @@ fn f64_range(s: &str, lo: f64, hi: f64) -> Option<f64> {
     s.trim().parse::<f64>().ok().map(|n| n.clamp(lo, hi))
 }
 
-/// 按下标写入一项。下标就是 `VISUAL_KEYS` 的位置，顺序一一对应。
-fn visual_apply(v: &mut Visual, i: usize, s: &str) {
-    match i {
-        0 => v.radius = i32_range(s, 0, 40),
-        1 => v.field_h = i32_range(s, 8, 80),
-        2 => v.bar_h = i32_range(s, 16, 200),
-        3 => v.path_h = i32_range(s, 8, 80),
-        4 => v.path_h_loose = i32_range(s, 8, 80),
-        5 => v.tab_pad = i32_range(s, 0, 20),
-        6 => v.tab_gap = i32_range(s, 0, 20),
-        7 => v.check = i32_range(s, 6, 32),
-        8 => v.sb_w = i32_range(s, 2, 24),
-        9 => v.sb_min = i32_range(s, 6, 80),
-        10 => v.slider_track = i32_range(s, 1, 40),
-        11 => v.slider_thumb = i32_range(s, 1, 20),
-        12 => v.tree_row_h = i32_range(s, 8, 80),
-        13 => v.card_pad = i32_range(s, 0, 24),
-        14 => v.size_xs = f64_range(s, 8.0, 80.0),
-        15 => v.size_sm = f64_range(s, 8.0, 80.0),
-        16 => v.size_md = f64_range(s, 8.0, 80.0),
-        17 => v.size_lg = f64_range(s, 8.0, 80.0),
-        18 => v.size_xl = f64_range(s, 8.0, 80.0),
+/// 按键名写入一项。键名就是 `VISUAL_KEYS` 的 `key`，
+/// 与表内顺序解耦——删/插中间键不会再让后面的键读写错位。
+fn visual_apply(v: &mut Visual, key: &str, s: &str) {
+    match key {
+        "g.radius" => v.radius = i32_range(s, 0, 40),
+        "g.field_h" => v.field_h = i32_range(s, 8, 80),
+        "g.bar_h" => v.bar_h = i32_range(s, 16, 200),
+        "g.path_h" => v.path_h = i32_range(s, 8, 80),
+        "g.path_h_loose" => v.path_h_loose = i32_range(s, 8, 80),
+        "g.tab_pad" => v.tab_pad = i32_range(s, 0, 20),
+        "g.tab_gap" => v.tab_gap = i32_range(s, 0, 20),
+        "g.check" => v.check = i32_range(s, 6, 32),
+        "g.sb_w" => v.sb_w = i32_range(s, 2, 24),
+        "g.sb_min" => v.sb_min = i32_range(s, 6, 80),
+        "g.slider_track" => v.slider_track = i32_range(s, 1, 40),
+        "g.slider_thumb" => v.slider_thumb = i32_range(s, 1, 20),
+        "g.tree_row_h" => v.tree_row_h = i32_range(s, 8, 80),
+        "g.card_pad" => v.card_pad = i32_range(s, 0, 24),
         // 图标档 12..40：再小笔画糊、再大树行/菜单行装不下，落盘前 vis_bounds 同一区间。
-        19 => v.icon = f64_range(s, 12.0, 40.0),
-        20 => v.space_xs = f64_range(s, 0.0, 80.0),
-        21 => v.space_sm = f64_range(s, 0.0, 80.0),
-        22 => v.space_md = f64_range(s, 0.0, 80.0),
-        23 => v.space_lg = f64_range(s, 0.0, 80.0),
-        24 => v.space_xl = f64_range(s, 0.0, 80.0),
-        25 => v.space_xxl = f64_range(s, 0.0, 80.0),
-        26 => v.space_xxxl = f64_range(s, 0.0, 80.0),
-        27 => v.opacity = f64_range(s, 0.0, 1.0),
-        28 => v.blur_sigma = f64_range(s, 0.0, 100.0),
-        29 => v.blur_radius = f64_range(s, 0.0, 400.0),
-        30 => v.tint = parse_hex(s).ok(),
-        31 => v.shadow_alpha = f64_range(s, 0.0, 1.0),
-        32 => v.shadow_blur = f64_range(s, 0.0, 100.0),
-        33 => v.shadow_dy = f64_range(s, 0.0, 60.0),
-        34 => v.hi = f64_range(s, 0.0, 1.0),
-        35 => v.stroke_w = i32_range(s, 0, 8),
-        36 => v.hover_mix = f64_range(s, 0.0, 1.0),
-        37 => v.press_mix = f64_range(s, 0.0, 1.0),
-        38 => v.badge_ink = parse_hex(s).ok(),
-        39 => v.ink_off = parse_hex(s).ok(),
+        "g.icon" => v.icon = f64_range(s, 12.0, 40.0),
+        "g.space_xs" => v.space_xs = f64_range(s, 0.0, 80.0),
+        "g.space_sm" => v.space_sm = f64_range(s, 0.0, 80.0),
+        "g.space_md" => v.space_md = f64_range(s, 0.0, 80.0),
+        "g.space_lg" => v.space_lg = f64_range(s, 0.0, 80.0),
+        "g.space_xl" => v.space_xl = f64_range(s, 0.0, 80.0),
+        "g.space_xxl" => v.space_xxl = f64_range(s, 0.0, 80.0),
+        "g.space_xxxl" => v.space_xxxl = f64_range(s, 0.0, 80.0),
+        "sf.opacity" => v.opacity = f64_range(s, 0.0, 1.0),
+        "sf.blur_sigma" => v.blur_sigma = f64_range(s, 0.0, 100.0),
+        "sf.blur_radius" => v.blur_radius = f64_range(s, 0.0, 400.0),
+        "sf.tint" => v.tint = parse_hex(s).ok(),
+        "sf.shadow_alpha" => v.shadow_alpha = f64_range(s, 0.0, 1.0),
+        "sf.shadow_blur" => v.shadow_blur = f64_range(s, 0.0, 100.0),
+        "sf.shadow_dy" => v.shadow_dy = f64_range(s, 0.0, 60.0),
+        "sf.hi" => v.hi = f64_range(s, 0.0, 1.0),
+        "sf.stroke_w" => v.stroke_w = i32_range(s, 0, 8),
+        "st.hover_mix" => v.hover_mix = f64_range(s, 0.0, 1.0),
+        "st.press_mix" => v.press_mix = f64_range(s, 0.0, 1.0),
+        "badge_ink" => v.badge_ink = parse_hex(s).ok(),
+        "ui_ink_off" => v.ink_off = parse_hex(s).ok(),
         // 背景模式允许写成词（image/solid/linear）也允许写成 0/1/2：
         // 皮肤正文里写词更好读，设置页按数字存。
-        40 => {
+        "sf.bg" => {
             v.bg = match s.trim().to_ascii_lowercase().as_str() {
                 "image" | "图片" => Some(0),
                 "solid" | "纯色" => Some(1),
@@ -1130,91 +1131,88 @@ fn visual_apply(v: &mut Visual, i: usize, s: &str) {
                 other => i32_range(other, 0, 2),
             }
         }
-        41 => v.bg_angle = f64_range(s, 0.0, 360.0),
-        42 => v.bg_from = parse_hex(s).ok(),
-        43 => v.bg_to = parse_hex(s).ok(),
-        44 => v.frame = i32_range(s, 0, 2),
+        "sf.bg_angle" => v.bg_angle = f64_range(s, 0.0, 360.0),
+        "sf.bg_from" => v.bg_from = parse_hex(s).ok(),
+        "sf.bg_to" => v.bg_to = parse_hex(s).ok(),
+        "sf.frame" => v.frame = i32_range(s, 0, 2),
         // 统一控件高度：16..40 逻辑像素，避免调成 0 或过高把页脚/设置行挤破。
-        45 => v.ctrl_h = i32_range(s, 16, 40),
-        46 => v.blank = parse_hex(s).ok().filter(|c| *c != 0),
-        47 => v.blank_mode = i32_range(s, 0, 2),
-        48 => v.hair = parse_hex(s).ok().filter(|c| *c != 0),
-        49 => v.sel_bg_mode = i32_range(s, 0, 2),
+        "g.ctrl_h" => v.ctrl_h = i32_range(s, 16, 40),
+        "sf.blank" => v.blank = parse_hex(s).ok().filter(|c| *c != 0),
+        "sf.blank_mode" => v.blank_mode = i32_range(s, 0, 2),
+        "sf.hair" => v.hair = parse_hex(s).ok().filter(|c| *c != 0),
+        "sf.sel_bg_mode" => v.sel_bg_mode = i32_range(s, 0, 2),
+        "sf.tab_style" => v.tab_style = i32_range(s, 0, 3),
         _ => {}
     }
 }
 
-/// 下标对应的当前值（未设过时是默认值）。
-fn visual_read(v: &Visual, i: usize) -> VVal {
-    match i {
-        0 => VVal::I(v.radius()),
-        1 => VVal::I(v.field_h()),
-        2 => VVal::I(v.bar_h()),
-        3 => VVal::I(v.path_h()),
-        4 => VVal::I(v.path_h_loose()),
-        5 => VVal::I(v.tab_pad()),
-        6 => VVal::I(v.tab_gap()),
-        7 => VVal::I(v.check()),
-        8 => VVal::I(v.sb_w()),
-        9 => VVal::I(v.sb_min()),
-        10 => VVal::I(v.slider_track()),
-        11 => VVal::I(v.slider_thumb()),
-        12 => VVal::I(v.tree_row_h()),
-        13 => VVal::I(v.card_pad()),
-        14 => VVal::F(v.size_xs()),
-        15 => VVal::F(v.size_sm()),
-        16 => VVal::F(v.size_md()),
-        17 => VVal::F(v.size_lg()),
-        18 => VVal::F(v.size_xl()),
-        19 => VVal::F(v.icon()),
-        20 => VVal::F(v.space_xs()),
-        21 => VVal::F(v.space_sm()),
-        22 => VVal::F(v.space_md()),
-        23 => VVal::F(v.space_lg()),
-        24 => VVal::F(v.space_xl()),
-        25 => VVal::F(v.space_xxl()),
-        26 => VVal::F(v.space_xxxl()),
-        27 => VVal::F(v.opacity()),
-        28 => VVal::F(v.blur_sigma()),
-        29 => VVal::F(v.blur_radius()),
-        30 => VVal::C(v.tint()),
-        31 => VVal::F(v.shadow_alpha()),
-        32 => VVal::F(v.shadow_blur()),
-        33 => VVal::F(v.shadow_dy()),
-        34 => VVal::F(v.hi()),
-        35 => VVal::I(v.stroke_w()),
-        36 => VVal::F(v.hover_mix()),
-        37 => VVal::F(v.press_mix()),
-        38 => VVal::C(v.badge_ink()),
-        39 => VVal::C(v.ink_off()),
-        40 => VVal::I(v.bg()),
-        41 => VVal::F(v.bg_angle()),
-        42 => VVal::C(v.bg_from()),
-        43 => VVal::C(v.bg_to()),
-        44 => VVal::I(v.frame()),
-        45 => VVal::I(v.ctrl_h()),
-        46 => VVal::C(v.blank()),
-        47 => VVal::I(v.blank_mode()),
-        48 => VVal::C(v.hair()),
-        49 => VVal::I(v.sel_bg_mode()),
+/// 键名对应的当前值（未设过时是默认值）。
+fn visual_read(v: &Visual, key: &str) -> VVal {
+    match key {
+        "g.radius" => VVal::I(v.radius()),
+        "g.field_h" => VVal::I(v.field_h()),
+        "g.bar_h" => VVal::I(v.bar_h()),
+        "g.path_h" => VVal::I(v.path_h()),
+        "g.path_h_loose" => VVal::I(v.path_h_loose()),
+        "g.tab_pad" => VVal::I(v.tab_pad()),
+        "g.tab_gap" => VVal::I(v.tab_gap()),
+        "g.check" => VVal::I(v.check()),
+        "g.sb_w" => VVal::I(v.sb_w()),
+        "g.sb_min" => VVal::I(v.sb_min()),
+        "g.slider_track" => VVal::I(v.slider_track()),
+        "g.slider_thumb" => VVal::I(v.slider_thumb()),
+        "g.tree_row_h" => VVal::I(v.tree_row_h()),
+        "g.card_pad" => VVal::I(v.card_pad()),
+        "g.icon" => VVal::F(v.icon()),
+        "g.space_xs" => VVal::F(v.space_xs()),
+        "g.space_sm" => VVal::F(v.space_sm()),
+        "g.space_md" => VVal::F(v.space_md()),
+        "g.space_lg" => VVal::F(v.space_lg()),
+        "g.space_xl" => VVal::F(v.space_xl()),
+        "g.space_xxl" => VVal::F(v.space_xxl()),
+        "g.space_xxxl" => VVal::F(v.space_xxxl()),
+        "sf.opacity" => VVal::F(v.opacity()),
+        "sf.blur_sigma" => VVal::F(v.blur_sigma()),
+        "sf.blur_radius" => VVal::F(v.blur_radius()),
+        "sf.tint" => VVal::C(v.tint()),
+        "sf.shadow_alpha" => VVal::F(v.shadow_alpha()),
+        "sf.shadow_blur" => VVal::F(v.shadow_blur()),
+        "sf.shadow_dy" => VVal::F(v.shadow_dy()),
+        "sf.hi" => VVal::F(v.hi()),
+        "sf.stroke_w" => VVal::I(v.stroke_w()),
+        "st.hover_mix" => VVal::F(v.hover_mix()),
+        "st.press_mix" => VVal::F(v.press_mix()),
+        "badge_ink" => VVal::C(v.badge_ink()),
+        "ui_ink_off" => VVal::C(v.ink_off()),
+        "sf.bg" => VVal::I(v.bg()),
+        "sf.bg_angle" => VVal::F(v.bg_angle()),
+        "sf.bg_from" => VVal::C(v.bg_from()),
+        "sf.bg_to" => VVal::C(v.bg_to()),
+        "sf.frame" => VVal::I(v.frame()),
+        "g.ctrl_h" => VVal::I(v.ctrl_h()),
+        "sf.blank" => VVal::C(v.blank()),
+        "sf.blank_mode" => VVal::I(v.blank_mode()),
+        "sf.hair" => VVal::C(v.hair()),
+        "sf.sel_bg_mode" => VVal::I(v.sel_bg_mode()),
+        "sf.tab_style" => VVal::I(v.tab_style()),
         _ => VVal::I(0),
     }
 }
 
 /// 认得的键返回 true（值非法时保留原值，但键仍算认得）。
 fn parse_visual_key(v: &mut Visual, key: &str, s: &str) -> bool {
-    let Some(i) = VISUAL_KEYS.iter().position(|e| e.key == key) else {
+    if !VISUAL_KEYS.iter().any(|e| e.key == key) {
         return false;
-    };
-    visual_apply(v, i, s);
+    }
+    visual_apply(v, key, s);
     true
 }
 
 /// 只写和默认值不同的项：老皮肤没写过的键读回来仍是默认，不往文件里塞冗余行。
 fn visual_lines(v: &Visual) -> String {
     let mut out = String::new();
-    for (i, k) in VISUAL_KEYS.iter().enumerate() {
-        let val = visual_read(v, i);
+    for k in VISUAL_KEYS.iter() {
+        let val = visual_read(v, k.key);
         if val != k.def {
             out.push_str(&format!("{}={}\n", k.key, val.text()));
         }
@@ -1232,6 +1230,9 @@ pub struct Look {
     pub std: Option<i32>,
     /// 标题字号（逻辑值）。None = [`FONT_TITLE_DEF`]（松版式 +1）。
     pub title: Option<i32>,
+    /// 右栏页签字号（逻辑值）。None = 跟着标题字号走（老皮肤行为逐像素不变）。
+    /// 四档页签样式一律读它，任何一档都不许另设字号或加粗。
+    pub tab: Option<i32>,
     /// 标准字加粗：正文、列表、地址栏、状态条这一类全部一起变粗/变细。
     pub std_bold: bool,
     /// 标题字加粗：窗格大标题、对话框标题、小节标题、页签这一类全部一起变粗/变细。
@@ -1254,6 +1255,9 @@ pub struct Look {
     /// 第 6 色的贴图：图片路径（空 = 不贴图，走纯色 `sf.blank`）。
     /// 与 `sf.blank` / `sf.blank_mode` 写在同一个皮肤文件里，落笔统一在 `glass::blank`。
     pub blank_img: Option<String>,
+    /// 窗口背景图片路径（`sf.bg_img`，背景模式选「图片」时铺整窗）。空 = 不贴图，
+    /// 退回纯色/渐变墙（`sf.bg`）。与 `sf.bg` 写到同一个皮肤文件里，落笔在 `glass::photo_ground`。
+    pub bg_img: Option<String>,
     /// 版式微调层：五块板的宽高 / gap / 圆角 / 描边 / 浮起，以及栏内顺序与提示。
     /// 缺省 = 现状常量，老皮肤不带 `L.*` 时逐像素不变。
     pub layout: Layout,
@@ -1280,9 +1284,10 @@ impl Look {
         // 格式牌字色也归四档：老皮肤里的近白/近灰色就近落回黑或白。
         ink_snap(self.badge_c.unwrap_or_else(|| visual().badge_ink()))
     }
-    /// 页签是标题类，字号就是标题字号；这一支只是给老调用点留的别名。
+    /// 页签字号：设过 `font_tab` 就用它，缺键回落标题字号——老皮肤不带这一行，
+    /// 读进来仍是原来的数，四档页签一个像素都不变。
     pub fn tab_px(&self, bump: i32) -> i32 {
-        self.px_title(bump)
+        self.tab.unwrap_or_else(|| self.px_title(bump)).clamp(8, 40)
     }
     pub fn tab_color(&self, sk: &Skin) -> u32 {
         sk.snap4(self.tab_c.unwrap_or_else(|| sk.bar(B_RIGHT)))
@@ -1307,6 +1312,9 @@ impl Look {
     pub fn set_px_title(&mut self, v: i32) {
         self.title = Some(v);
     }
+    pub fn set_px_tab(&mut self, v: i32) {
+        self.tab = Some(v.clamp(8, 40));
+    }
     /// 加粗关掉时直接不写这一行，读回来就是不勾。
     pub fn flip_std_bold(&mut self) {
         self.std_bold = !self.std_bold;
@@ -1319,12 +1327,25 @@ impl Look {
     }
     /// 这套皮肤自带的字体与字号。它们和颜色写在同一个 `.skin` 里——一张脸不分两处，
     /// 皮肤设置窗点「覆盖」就一次改到位。内置那套盘上没有文件，用编译进来的那一份。
+    /// 读完顺手把视觉三件套（visual / 第 6 色贴图 / 背景图）立成进程内当前值。
     pub fn load(skin: &str) -> Look {
+        let look = Look::of(skin);
+        set_visual(look.visual.clone());
+        set_blank_img(look.blank_img.as_deref());
+        set_bg_img(look.bg_img.as_deref());
+        look
+    }
+
+    /// [`Look::load`] 的无副作用版：只解析，**不碰**进程内的 visual / 贴图三件全局。
+    /// 皮肤设置窗改草稿时宿主刚把草稿装进全局，谁再 load 一次谁就把草稿盖回文件值
+    /// （他 2026-11-08：设置窗里点页签样式，下划线动了、样张和右栏纹丝不动，就是
+    /// viewer 的 set_theme 走 load 把全局洗回了盘上那套）——只要解析结果的调用方走这里。
+    pub fn of(skin: &str) -> Look {
         let text = match skin_path(skin) {
             Some(p) => std::fs::read_to_string(&p).unwrap_or_default(),
             None => String::new(),
         };
-        let look = if text.trim().is_empty() {
+        if text.trim().is_empty() {
             if skin == builtin_name() {
                 look_from_text(BUILTIN_LOOK)
             } else {
@@ -1332,12 +1353,7 @@ impl Look {
             }
         } else {
             look_from_text(&text)
-        };
-        // 读完之后把这一份数值设为进程内的当前设定：全工程的 `Tokens::new(k)` 自动跟上。
-        set_visual(look.visual);
-        // 第 6 色的贴图路径也一并立起来：所有窗口的 `glass::blank` 读同一处。
-        set_blank_img(look.blank_img.as_deref());
-        look
+        }
     }
 }
 
@@ -1376,6 +1392,8 @@ fn look_from_text(text: &str) -> Look {
                 // 缺键就是不勾（老皮肤读进来照旧是细体，逐像素不变）。
                 "font_std" => l.std = num().filter(|v| (8..=40).contains(v)),
                 "font_title" => l.title = num().filter(|v| (8..=40).contains(v)),
+                // 页签专用字号：缺这一行就回落 `font_title`，旧皮肤行为不变。
+                "font_tab" => l.tab = num().filter(|v| (8..=40).contains(v)),
                 "font_std_bold" => l.std_bold = on,
                 "font_title_bold" => l.title_bold = on,
                 // 皮肤文件格式版本：只用于说明，缺省按 1 看待。新增键都是「可选 + 默认」，
@@ -1385,6 +1403,12 @@ fn look_from_text(text: &str) -> Look {
                 "sf.blank_img" => {
                     let p = v.trim();
                     l.blank_img = if p.is_empty() { None } else { Some(p.to_string()) };
+                }
+                // 窗口背景图片路径（`sf.bg_img`）。背景模式选「图片」时铺整窗，落笔统一在
+                // `glass::photo_ground`；空 = 不贴图，退回纯色/渐变墙。
+                "sf.bg_img" => {
+                    let p = v.trim();
+                    l.bg_img = if p.is_empty() { None } else { Some(p.to_string()) };
                 }
                 // 退场的旧键：静默认下，不再当成"没写过的块"。逐块字号（`z.`、
                 // `badge_px`、`tab_px`、`sim_px`）和三档老字号都并进了那两档，
@@ -1499,6 +1523,10 @@ fn look_lines(look: &Look) -> String {
     if let Some(v) = look.title {
         out.push_str(&format!("font_title={v}\n"));
     }
+    // 只有设过页签字号才写这一行；不设就不写，读回来回落标题字号。
+    if let Some(v) = look.tab {
+        out.push_str(&format!("font_tab={v}\n"));
+    }
     // 两档字重各一行；不勾就整行不写，读回来就是不勾。
     if look.std_bold {
         out.push_str("font_std_bold=1\n");
@@ -1519,6 +1547,9 @@ fn look_lines(look: &Look) -> String {
     // 下次启动又把删掉的图贴回来。
     let img = look.blank_img.as_deref().map(str::trim).unwrap_or("");
     out.push_str(&format!("sf.blank_img={img}\n"));
+    // 窗口背景图片路径：同样是"永远写一行"，设了写路径、清空写空值，别让旧路径复活。
+    let bg = look.bg_img.as_deref().map(str::trim).unwrap_or("");
+    out.push_str(&format!("sf.bg_img={bg}\n"));
     // 版式微调层：只写和默认不同的项；默认皮肤一行 `L.` 都不出。
     out.push_str(&look.layout.lines());
     out
@@ -2131,10 +2162,19 @@ pub const MENU_INSET: f64 = 2.0;
 /// 原样留着，免得某个缩放下差出一像素。
 pub const MENU_INSET_Y: f64 = 4.0;
 
+/// 弹层贴着父面板（左栏那条 ☰ 菜单、目录树浮片）往外开时留的那道缝（设计像素）。
+/// 原来这个 6 只写在 `paint_menu_bar` 里；树浮片也挂在左栏旁边，两处必须同一个数，
+/// 否则"菜单与栏的缝"和"树与栏的缝"看着就差一档。谁都不许再就地写一个 6。
+pub const POP_GAP: f64 = 6.0;
+
+pub fn pop_gap(k: f64) -> i32 {
+    (POP_GAP * k).round() as i32
+}
+
 /// 图标列之后的文字起点。勾选记号和图标共用左边这一列，没登记图标、没勾选的
 /// 行也照这一套缩进，同一菜单里的字才对得齐。
 pub fn menu_text_x(k: f64) -> i32 {
-    ((MENU_IC_X + MENU_IC_W + MENU_IC_GAP) * k) as i32
+    crate::ui::tokens::Tokens::new(k).menu_text_x()
 }
 
 /// 一层面板的宽度：图标列 + 最宽那行字 + 间距 + 快捷键 + 右缘两条 `MENU_RIGHT`
@@ -2975,11 +3015,13 @@ impl Theme {
         let bump = if density == "loose" { 1 } else { 0 };
         let std_px = (look.px_std(bump) as f64 * scale).round() as i32;
         let title_px = (look.px_title(bump) as f64 * scale).round() as i32;
+        // 页签有自己的字号键（缺键回落标题字号）；四档样式一律读这一支。
+        let tab_px = (look.tab_px(bump) as f64 * scale).round() as i32;
         // 十块的正文一律标准档，字重也只认那一个开关。
         t.zf = [(std_px, look.std_bold); NZ];
-        // 格式牌算标准档，页签算标题档；上面这三个数只拿来算排版高度。
+        // 格式牌算标准档，页签算自己那一档；上面这三个数只拿来算排版高度。
         t.badge_px = std_px;
-        t.tab_px = title_px;
+        t.tab_px = tab_px;
         t.font = std_px;
         t.font_sm = std_px;
         t.font_path = std_px;
@@ -3124,11 +3166,6 @@ mod tests {
         assert_eq!(v.slider_thumb(), 3);
         assert_eq!(v.tree_row_h(), 26);
         assert_eq!(v.card_pad(), 3);
-        assert_eq!(v.size_xs(), 26.0);
-        assert_eq!(v.size_sm(), 28.0);
-        assert_eq!(v.size_md(), 32.0);
-        assert_eq!(v.size_lg(), 38.0);
-        assert_eq!(v.size_xl(), 44.0);
         assert_eq!(v.icon(), 18.0);
         assert_eq!(v.space_xs(), 4.0);
         assert_eq!(v.space_sm(), 8.0);
@@ -3163,7 +3200,7 @@ mod tests {
         assert_eq!(crate::ui::tokens::TAB_PAD, 5);
         assert_eq!(crate::ui::tokens::TAB_GAP, 3);
         assert_eq!(crate::ui::tokens::SPACE_LOGIC, [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0]);
-        assert_eq!(crate::ui::tokens::SIZE_LOGIC, [26.0, 28.0, 32.0, 38.0, 44.0]);
+        assert_eq!(crate::ui::tokens::ITEM_SIDE, 38.0);
         assert_eq!(crate::ui::tokens::ICON_LOGIC, 18.0);
     }
 
@@ -3317,7 +3354,7 @@ mod tests {
                 k.key
             );
         }
-        assert_eq!(keys.len(), 50);
+        assert_eq!(keys.len(), 51);
     }
 
     /// 五色口径：整张脸只有地面、文字、主题色、主题色加深、主题色上的字这五支。

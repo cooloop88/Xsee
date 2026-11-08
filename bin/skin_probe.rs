@@ -27,7 +27,7 @@ use xsee_host::ui::kit;
 use xsee_host::ui::layout::{Layout, ZoneIn};
 use xsee_host::ui::menu::{self, Chrome, Row, Style};
 use xsee_host::ui::paint_gdi;
-use xsee_host::ui::tokens::{Size, Tokens};
+use xsee_host::ui::tokens::Tokens;
 
 const W: i32 = 1280;
 const H: i32 = 800;
@@ -351,7 +351,7 @@ unsafe fn menu_shot(name: &str, path: &str) -> String {
     let mut layout = Vec::new();
     let mut y = rect.top + tk.px(theme::MENU_INSET);
     for (i, row) in rows.iter().enumerate() {
-        let h = if row.sep { tk.px(theme::MENU_SEP_H) } else { tk.size(Size::Lg) };
+        let h = if row.sep { tk.px(theme::MENU_SEP_H) } else { tk.item_side() };
         layout.push((i, RECT { left: rect.left + 1, top: y, right: rect.right - 1, bottom: y + h }));
         y += h;
     }
