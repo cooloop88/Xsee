@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     BLENDFUNCTION,
     BitBlt, COLORONCOLOR, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DIB_RGB_COLORS, ExtSelectClipRgn, FillRect, GdiFlush,
-    GetClipRgn, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HGDIOBJ, HRGN, RGN_AND,
+    GetClipRgn, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, RGN_AND,
     RestoreDC, SRCCOPY, SaveDC, SelectClipRgn, SelectObject,
     SetBrushOrgEx, SetStretchBltMode, SetViewportOrgEx, StretchBlt,
 };
@@ -1906,6 +1906,102 @@ pub unsafe fn drop_shadow_ring(hdc: HDC, r: &RECT, radius: i32, k: f64) {
     shadow_clip(hdc, r, w, h, radius.max(1), lift, true);
 }
 
+/// 主题色光晕：稿子里 `radial-gradient(circle at …, rgba(主色,.42), transparent 70%)`
+/// 那一层。GDI 没有径向渐变，就逐像素按到圆心的距离线性衰减出一张预乘点阵再贴。
+/// `reach` 是圆心到最远角那一段（稿子里 `circle` 的默认尺寸），`zero` 是衰减到全透明处
+/// 占它的比例（稿子里那个 70%），`a0` 是圆心的不透明度。
+/// 面积只有一枚钮那么大、一帧最多两枚，所以不烘缓存。
+pub unsafe fn glow_radial(
+    hdc: HDC,
+    r: &RECT,
+    rad: i32,
+    cx: f64,
+    cy: f64,
+    reach: f64,
+    zero: f64,
+    col: u32,
+    a0: f64,
+) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w < 2 || h < 2 || reach <= 0.0 || a0 <= 0.001 {
+        return;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(dib) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        return;
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        return;
+    }
+    let buf = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+    let (fr, fg, fb) = (
+        ((col >> 16) & 255) as f64,
+        ((col >> 8) & 255) as f64,
+        (col & 255) as f64,
+    );
+    // 圆角内才落笔，弧上按覆盖率渐隐（和 shadow_bmp 那一段同一个 SDF）。
+    let hw = w as f64 * 0.5;
+    let hh = h as f64 * 0.5;
+    let radf = (rad as f64).min(hw).min(hh).max(0.0);
+    let zr = (reach * zero).max(1.0);
+    for y in 0..h {
+        for x in 0..w {
+            let qx = (x as f64 + 0.5 - hw).abs() - (hw - radf);
+            let qy = (y as f64 + 0.5 - hh).abs() - (hh - radf);
+            let ox = qx.max(0.0);
+            let oy = qy.max(0.0);
+            let d = (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - radf;
+            if d > 0.5 {
+                continue;
+            }
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let t = (dx * dx + dy * dy).sqrt() / zr;
+            if t >= 1.0 {
+                continue;
+            }
+            let mut a = a0 * (1.0 - t);
+            if d > -0.5 {
+                a *= (0.5 - d).clamp(0.0, 1.0);
+            }
+            let ai = (a * 255.0).round().clamp(0.0, 255.0) as u32;
+            if ai == 0 {
+                continue;
+            }
+            let i = ((y * w + x) * 4) as usize;
+            buf[i] = (fb * ai as f64 / 255.0).round() as u8;
+            buf[i + 1] = (fg * ai as f64 / 255.0).round() as u8;
+            buf[i + 2] = (fr * ai as f64 / 255.0).round() as u8;
+            buf[i + 3] = ai as u8;
+        }
+    }
+    let src = CreateCompatibleDC(Some(hdc));
+    let old = SelectObject(src, HGDIOBJ(dib.0));
+    let bf = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = AlphaBlend(hdc, r.left, r.top, w, h, src, 0, 0, w, h, bf);
+    SelectObject(src, old);
+    let _ = DeleteObject(HGDIOBJ(dib.0));
+    let _ = DeleteDC(src);
+}
+
 /// 只补一圈落地影（环形烘焙位图 + AlphaBlend），不碰本体。
 /// 条带帧把网格整体搬了位置，压在网格上的栏影会被一起搬走；用这个入口在网格
 /// 重画之后把影原位再铺一遍，像素与整窗帧一致，也不经过模糊/合成入口。
@@ -2267,6 +2363,17 @@ pub fn bar_edge(skin: &crate::theme::Skin) -> u32 {
     }
 }
 
+/// 四栏那道 1px 细边框这一帧画不画：皮肤 `L.<栏>.stroke=0` 时默认不画；
+/// 但**显式设了第 7 色就要画**——设置页那枚「四栏细边框色」不能调了没反应
+/// （他 2026-11-09 报的：那些皮肤全写着 `stroke=0`，颜色调了也看不见）。
+pub fn bar_edge_on(stroke: i32, skin: &crate::theme::Skin) -> u32 {
+    if stroke == 0 && crate::theme::visual().hair() == 0 {
+        0
+    } else {
+        bar_edge(skin)
+    }
+}
+
 /// 上下栏那条竖向分割线的一整套参数（他 2026-11-07：上栏要跟下栏一个样）。
 /// 返回 `(整格宽, 线宽, 线高)`：整格宽 = 线宽 + 两侧留白，排布局时按它扣位置；
 /// 线本身由 [`vsep`] 画。各处**不许**再自己算第二份数值。
@@ -2309,6 +2416,77 @@ pub unsafe fn vsep(hdc: HDC, s: &crate::theme::Theme, x: i32, top: i32, bottom: 
     };
     let r = RECT { left: x, top: y0, right: x + lw, bottom: (y0 + h).max(y0 + 1) };
     fill_solid(hdc, &r, c);
+}
+
+thread_local! {
+    /// 字标那支字（24 设计像素加粗）按字面缓存：三扇窗每帧都画，不能每帧重建。
+    static BRAND_FONTS: RefCell<Vec<(String, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe fn brand_font(face: &str, px: i32) -> HFONT {
+    let key = format!("{face}|{px}");
+    if let Some(h) = BRAND_FONTS.with(|c| {
+        c.borrow().iter().find(|(k, _)| *k == key).map(|(_, h)| *h)
+    }) {
+        return HFONT(h as *mut core::ffi::c_void);
+    }
+    let f = crate::ui::fonts::make(face, px, true);
+    BRAND_FONTS.with(|c| c.borrow_mut().push((key, f.0 as isize)));
+    f
+}
+
+/// 字标那一段占多宽：`Xsee` 的字宽 + 右侧组间分隔线的一整格（线宽 + 两侧留白）。
+/// 条高参与运算是因为分隔线两侧的留白随顶条高度走，和主窗那一段同一个口径。
+pub unsafe fn brand_w(hdc: HDC, t: &crate::theme::Theme, bar_h: i32) -> i32 {
+    let k = t.scale;
+    let u = ((bar_h as f64) / (44.0 * k)).clamp(0.75, 1.8);
+    let font = brand_font(&t.face, (24.0 * k).round() as i32);
+    let w = crate::ui::paint_gdi::measure(hdc, "Xsee", font).0
+        .max(crate::ui::paint_gdi::measure(hdc, "X", font).0)
+        .max(8);
+    let (sep_w, _, _) = vsep_metrics(t, false);
+    let dash = (5.0 * u * k).round() as i32;
+    w + sep_w + 2 * dash
+}
+
+/// 左上角字标（Xsee）：软件名当 logo 用。主窗、查看窗、编辑窗共用这一支——
+/// 位置从 `bar.left + pad_l` 起、24 设计像素恒加粗；X 走主题色本体、see 走正文黑档；
+/// 右边一道组间分隔线。返回整段占用的宽度（含分隔线右侧留白），
+/// 调用方后头的面包屑/文件名一律从 `bar.left + pad_l + 返回值` 起排。
+pub unsafe fn brand(
+    hdc: HDC,
+    t: &crate::theme::Theme,
+    bar: RECT,
+    pad_l: i32,
+) -> i32 {
+    use crate::ui::palette::{AccentRole, SkinRoles, TextRole};
+    use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER};
+    let k = t.scale;
+    let u = (((bar.bottom - bar.top) as f64) / (44.0 * k)).clamp(0.75, 1.8);
+    let font = brand_font(&t.face, (24.0 * k).round() as i32);
+    let x = bar.left + pad_l;
+    let xw = crate::ui::paint_gdi::measure(hdc, "X", font).0.max(1);
+    let w = crate::ui::paint_gdi::measure(hdc, "Xsee", font).0.max(xw);
+    let (sep_w, sep_lw, _) = vsep_metrics(t, false);
+    let dash = (5.0 * u * k).round() as i32;
+    crate::ui::paint_gdi::text(
+        hdc,
+        &RECT { left: x, top: bar.top, right: x + xw, bottom: bar.bottom },
+        "X",
+        t.skin.accent(AccentRole::Base),
+        font,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    crate::ui::paint_gdi::text(
+        hdc,
+        &RECT { left: x + xw, top: bar.top, right: x + w, bottom: bar.bottom },
+        "see",
+        t.skin.text(TextRole::Primary),
+        font,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    vsep(hdc, t, x + w + dash + (sep_w - sep_lw) / 2, bar.top, bar.bottom, false);
+    w + sep_w + 2 * dash
 }
 
 thread_local! {
@@ -2986,6 +3164,25 @@ pub unsafe fn scratch_blit(hdc: HDC, x: i32, y: i32, w: i32, h: i32, bmp: HBITMA
     };
     let ok = AlphaBlend(hdc, x, y, w, h, src, 0, 0, w, h, bf).as_bool();
     SelectObject(src, old);
+    ok
+}
+
+/// 同 [`scratch_blit`]，但源位图边长与目标宽高分开给：果冻按压把正方形图标瓷砖
+/// 横向拉宽、纵向压扁，源仍是那枚烘好的方图，靠 AlphaBlend 拉伸落到不等边的格子里。
+pub unsafe fn scratch_blit_box(hdc: HDC, x: i32, y: i32, w: i32, h: i32, bmp: HBITMAP, src: i32) -> bool {
+    if bmp.is_invalid() || w <= 0 || h <= 0 || src <= 0 {
+        return false;
+    }
+    let dc = scratch_dc(hdc);
+    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+    let bf = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let ok = AlphaBlend(hdc, x, y, w, h, dc, 0, 0, src, src, bf).as_bool();
+    SelectObject(dc, old);
     ok
 }
 

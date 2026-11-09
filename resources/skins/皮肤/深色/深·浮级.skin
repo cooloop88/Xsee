@@ -11,6 +11,7 @@ ver=2
 name=深·浮级·浮影R20
 style=precision
 order=38
+default=1
 face=Segoe UI
 # 字号只有两档：标准字（正文/控件/列表/页签/按钮/菜单/提示） / 标题字（板块、对话框、页面标题）
 font_std=12

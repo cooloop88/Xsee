@@ -116,11 +116,19 @@ static G_LUCIDE_9: Glyph = Glyph {
         Part { d: "M 8 7.5 A 0.5 0.5 0 1 0 9 7.5 A 0.5 0.5 0 1 0 8 7.5", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
     ],
 };
-/// 编译进 exe 的出厂默认那一套（theme::DEFAULT_LAYOUT 指向的 key）。
-/// 单独拷一个 exe、skins\图标\ 不在或认不出来时，靠它顶住，版式菜单不至于空。
-static BUILTIN: &[Set] = &[
-    Set { key: "lucide", label: "Lucide · 线", glyphs: [Some(&G_LUCIDE_0), Some(&G_LUCIDE_1), Some(&G_LUCIDE_2), Some(&G_LUCIDE_3), Some(&G_LUCIDE_4), Some(&G_LUCIDE_5), Some(&G_LUCIDE_6), Some(&G_LUCIDE_7), Some(&G_LUCIDE_8), Some(&G_LUCIDE_9)], named: &[] },
-];
+/// 编译进 exe 的出厂默认那一套（theme::DEFAULT_LAYOUT 指向的 key）：
+/// 当前在用的那份 Phosphor 粗图标库，整份编进来。
+/// 单独拷一个 exe、skins\图标\ 不在或认不出来时靠它顶住，版式菜单不至于空。
+const BUILTIN_ICONS: &str = include_str!("resources/skins/图标/05-ph_bold.icons");
+
+/// 解析编译进来的那一套；文件万一坏了就退回手写的 Lucide 线稿，
+/// 界面不至于落到一枚图标都画不出来的地步。
+fn builtin_default() -> Set {
+    if let Some(s) = parse_set_text(BUILTIN_ICONS) {
+        return s;
+    }
+    Set { key: "lucide", label: "Lucide · 线", glyphs: [Some(&G_LUCIDE_0), Some(&G_LUCIDE_1), Some(&G_LUCIDE_2), Some(&G_LUCIDE_3), Some(&G_LUCIDE_4), Some(&G_LUCIDE_5), Some(&G_LUCIDE_6), Some(&G_LUCIDE_7), Some(&G_LUCIDE_8), Some(&G_LUCIDE_9)], named: &[] }
+}
 
 /// 全部可用的图标库：skins\图标\ 下的 *.icons 一套一个文件，按文件名开头的序号排；
 /// 文件里没有出厂默认那套时把它插回去。进程内只装一次。
@@ -156,7 +164,7 @@ fn load_all() -> Vec<Set> {
         }
     }
     if !loaded.iter().any(|(_, e)| e.key == crate::theme::DEFAULT_LAYOUT) {
-        loaded.push((2, BUILTIN[0].clone()));
+        loaded.push((2, builtin_default()));
     }
     loaded.sort_by_key(|(o, _)| *o);
     loaded.into_iter().map(|(_, s)| s).collect()
@@ -167,6 +175,12 @@ fn load_all() -> Vec<Set> {
 /// （路径|fill|even|alpha|笔宽|dx|dy）。解析不动就整份跳过。
 fn parse_set_file(p: &std::path::Path) -> Option<Set> {
     let text = std::fs::read_to_string(p).ok()?;
+    parse_set_text(&text)
+}
+
+/// 解析一份图库文本。盘上的 `.icons` 与编译进 exe 的那份走同一条，
+/// 保证"盘上没有时用内置"和读盘得到的是同一套东西。
+fn parse_set_text(text: &str) -> Option<Set> {
     let mut label = String::new();
     let mut key = String::new();
     let mut glyphs: [Option<&'static Glyph>; 10] = [None; 10];
@@ -631,8 +645,127 @@ pub unsafe fn ell_stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64,
 }
 
 
+thread_local! {
+    /// 图标抗锯齿瓷砖：键 = (图形地址, 边长, 墨色)。图标是静止的，同键只烘一次；
+    /// 悬停/换肤的颜色尺寸组合有限，涨过上限整表丢掉重建（同文字瓷砖的口径）。
+    static AA_TILES: std::cell::RefCell<HashMap<(usize, i32, u32), HBITMAP>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// 烘一枚图标瓷砖：4× 超采样画进灰度覆盖图（GDI 还是那支笔，台阶缩到 1/4 像素），
+/// 盒式平均缩回目标尺寸，边缘自带覆盖率，再按墨色预乘成 alpha 瓷砖。
+/// 实心零件的 opacity 折进灰度，不再拿 bg 现混——叠在玻璃上也是对的。
+unsafe fn aa_tile(hdc: HDC, g: &Glyph, sz: i32, col: u32) -> Option<HBITMAP> {
+    const SS: i32 = 4;
+    if sz <= 0 || sz > 256 {
+        return None;
+    }
+    let key = (g as *const Glyph as usize, sz, col);
+    if let Some(b) = AA_TILES.with(|m| m.borrow().get(&key).copied()) {
+        return Some(b);
+    }
+    let big = sz * SS;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: big,
+            biHeight: -big,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cover_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let cover = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut cover_bits, None, 0).ok()?;
+    if cover_bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(cover.0));
+        return None;
+    }
+    let mem = crate::glass::scratch_dc(hdc);
+    let old = SelectObject(mem, HGDIOBJ(cover.0));
+    {
+        let px = cover_bits as *mut u32;
+        for i in 0..(big * big) as usize {
+            *px.add(i) = 0xff000000;
+        }
+    }
+    let u = big as f64 / g.grid as f64;
+    for p in g.parts {
+        let px = (p.dx as f64 * u).round() as i32;
+        let py = (p.dy as f64 * u).round() as i32;
+        // 描边零件原本就不吃 opacity（paint 的描边支没传 alpha），只有实心零件折灰度。
+        let gray = if p.fill { (p.alpha.clamp(0.0, 1.0) * 255.0).round() as u32 } else { 255 };
+        let gc = gray | (gray << 8) | (gray << 16);
+        if p.fill {
+            fill_svg_rule(mem, px, py, u, gc, 0, 1.0, p.even, p.d);
+        } else {
+            stroke_svg(mem, px, py, u, gc, p.w as f64, p.d);
+        }
+    }
+    SelectObject(mem, old);
+    let bmi_t = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biWidth: sz,
+            biHeight: -sz,
+            ..bmi.bmiHeader
+        },
+        ..Default::default()
+    };
+    let mut tile_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let tile = match CreateDIBSection(Some(hdc), &bmi_t, DIB_RGB_COLORS, &mut tile_bits, None, 0) {
+        Ok(t) if !tile_bits.is_null() => t,
+        Ok(t) => {
+            let _ = DeleteObject(HGDIOBJ(t.0));
+            let _ = DeleteObject(HGDIOBJ(cover.0));
+            return None;
+        }
+        Err(_) => {
+            let _ = DeleteObject(HGDIOBJ(cover.0));
+            return None;
+        }
+    };
+    let (cr, cg, cb) = ((col >> 16) & 255, (col >> 8) & 255, col & 255);
+    let src = cover_bits as *const u32;
+    let dst = tile_bits as *mut u32;
+    for ty in 0..sz {
+        for tx in 0..sz {
+            let mut sum = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    sum += *src.add(((ty * SS + sy) * big + tx * SS + sx) as usize) & 255;
+                }
+            }
+            let a = (sum + 8) / (SS * SS) as u32;
+            *dst.add((ty * sz + tx) as usize) = (a << 24)
+                | (((cr * a + 127) / 255) << 16)
+                | (((cg * a + 127) / 255) << 8)
+                | ((cb * a + 127) / 255);
+        }
+    }
+    let _ = DeleteObject(HGDIOBJ(cover.0));
+    AA_TILES.with(|m| {
+        let mut t = m.borrow_mut();
+        if t.len() >= 512 {
+            for (_, b) in t.drain() {
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+        }
+        t.insert(key, tile);
+    });
+    Some(tile)
+}
+
 /// 按图标自带的网格把一枚 Glyph 画进 sz×sz 的方格里。工具栏和菜单共用这一份算法。
 pub unsafe fn paint(hdc: HDC, g: &Glyph, x: i32, y: i32, sz: i32, col: u32, bg: u32) {
+    // GDI 的 Polyline/Polygon 没有抗锯齿，斜线圆弧一步一个台阶（他 2026-11-09 报
+    // 栏上图标锯齿）。改贴超采样瓷砖；烘不出来退回直画，宁可锯齿也不画空。
+    if let Some(b) = aa_tile(hdc, g, sz, col) {
+        if crate::glass::scratch_blit(hdc, x, y, sz, sz, b) {
+            return;
+        }
+    }
     let u = sz as f64 / g.grid as f64;
     for p in g.parts {
         let px = x + (p.dx as f64 * u).round() as i32;
@@ -643,4 +776,47 @@ pub unsafe fn paint(hdc: HDC, g: &Glyph, x: i32, y: i32, sz: i32, col: u32, bg: 
             stroke_svg(hdc, px, py, u, col, p.w as f64, p.d);
         }
     }
+}
+
+/// 把一枚 Glyph 画进**不等边**的格子里：先按最长边烘一枚正方形瓷砖，再拉伸贴过去。
+/// 果冻按压把图标挤宽压扁时走这里；长宽差几个像素，拉伸看不出来，瓷砖的 AA 也保住了。
+/// 贴不动就退回正方形居中直画，宁可形状差一档也不画空。
+pub unsafe fn paint_box(hdc: HDC, g: &Glyph, x: i32, y: i32, w: i32, h: i32, col: u32, bg: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if w == h {
+        paint(hdc, g, x, y, w, col, bg);
+        return;
+    }
+    let sz = w.max(h);
+    if let Some(b) = aa_tile(hdc, g, sz, col) {
+        if crate::glass::scratch_blit_box(hdc, x, y, w, h, b, sz) {
+            return;
+        }
+    }
+    let m = w.min(h);
+    paint(hdc, g, x + (w - m) / 2, y + (h - m) / 2, m, col, bg);
+}
+
+/// 手绘矢量图标画进不等边格子：给一支世界变换，把 `draw` 画的 w×w 正方形
+/// （`draw` 收到的边长就是 w）纵向拉伸到 h。果冻按压那档手绘图标走这里；
+/// 字形/文字不吃 GDI 变换，别拿它套。
+pub unsafe fn vector_box(hdc: HDC, x: i32, y: i32, w: i32, h: i32, draw: impl FnOnce(HDC, i32, i32, i32)) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if w == h {
+        draw(hdc, x, y, w);
+        return;
+    }
+    let saved = SaveDC(hdc);
+    let _ = SetGraphicsMode(hdc, GM_ADVANCED);
+    let xf = XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: h as f32 / w as f32, eDx: x as f32, eDy: y as f32 };
+    if SetWorldTransform(hdc, &xf).as_bool() {
+        draw(hdc, 0, 0, w);
+    } else {
+        draw(hdc, x, y, w);
+    }
+    let _ = RestoreDC(hdc, saved);
 }

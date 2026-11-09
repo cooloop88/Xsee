@@ -306,8 +306,8 @@ mod tests {
             let tk = Tokens::new(k);
             let row = r(10, 100, 260, 122);
             let cb = r(10, 100, 260, 122);
-            // 勾选方框在 kit 里由 draw_checkbox_at 的入参给出；这里钉同一算法：
-            let d = tk.px(13.0).max(9);
+            // 勾选方框与单选圈都从 `list::check_size` 这一支取边长（他 2026-11-09 收的统一档）
+            let d = crate::ui::list::check_size(&tk);
             let top = (cb.top + cb.bottom - d) / 2;
             let b = RECT { left: cb.left, top, right: cb.left + d, bottom: top + d };
             assert_eq!(b.bottom - b.top, d, "k={k}");

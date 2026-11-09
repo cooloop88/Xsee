@@ -33,7 +33,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -80,6 +80,8 @@ const M_DESPECKLE: usize = 552;
 const M_BG: usize = 560;
 const M_ABOUT: usize = 570;
 
+// 右上角三枚窗钮。命中 id 与主窗同一套语义（最小化/最大化/关闭），
+// 字形、格子、悬停放大与气泡全部照主窗那张脸。
 const T_MIN: usize = 600;
 const T_MAX: usize = 601;
 const T_CLOSE: usize = 602;
@@ -407,7 +409,7 @@ struct Ed {
     ui: crate::ui::control::Ui,
     /// 工具条那一行。
     tb_ui: crate::ui::control::Ui,
-    /// 标题栏那一条（无边框窗自己画的拖动区与窗钮）。
+    /// 标题栏右上角那三枚窗钮（最小化/最大化/关闭）的命中表。
     title_ui: crate::ui::control::Ui,
     dlg: Option<Dlg>,
     /// 参数框那张表：按钮、标题条、数值框、勾选、滑块全在这。登记走 `add_front`，
@@ -420,8 +422,6 @@ struct Ed {
     /// 按住第几行滑块在拖
     row_drag: Option<usize>,
     pt: (i32, i32),
-    hint: String,
-    status: String,
     notify: Option<isize>,
     dirty: bool,
     /// 调整大小输入框的软件光标可见性（闪烁用）：true 时画竖条、false 时藏起。
@@ -483,8 +483,6 @@ fn ed() -> &'static Mutex<Ed> {
             dlg_drag: None,
             row_drag: None,
             pt: (-1, -1),
-            hint: String::new(),
-            status: String::new(),
             notify: None,
             dirty: false,
             caret_on: false,
@@ -590,6 +588,23 @@ unsafe fn xmark(hdc: HDC, cx: i32, cy: i32, d: i32, col: u32) {
     line(hdc, col, 1, b[0].x, b[0].y, b[1].x, b[1].y);
 }
 
+/// 窗钮字形：最小化一道横、最大化一个框、关闭一个叉。笔画尺寸按主窗 `wbtn_glyph`
+/// 的同一组比例从图标实际边长推，换 DPI 与主窗同形。
+unsafe fn wbtn_glyph(hdc: HDC, id: usize, cx: i32, cy: i32, sz: i32, col: u32) {
+    let arm = ((sz as f64 * 5.0 / 18.0).round() as i32).max(2);
+    let fs = ((sz as f64 * 4.0 / 18.0).round() as i32).max(1);
+    let fb = ((sz as f64 * 3.0 / 18.0).round() as i32).max(1);
+    match id {
+        T_MIN => hline(hdc, cx - arm, cx + arm, cy, col),
+        T_MAX => frame(
+            hdc,
+            &RECT { left: cx - fs, top: cy - fs, right: cx + fs, bottom: cy + fb },
+            col,
+        ),
+        _ => xmark(hdc, cx, cy, arm, col),
+    }
+}
+
 
 /// 画字与量字都转给统一层：编辑窗原来自己抄了一份，字色与量宽口径容易跟主窗漂开。
 unsafe fn txt(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT, extra: DRAW_TEXT_FORMAT) {
@@ -643,8 +658,24 @@ unsafe fn ell_stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64, cx:
 /// 工具条图标：24 格网 + SVG 折线，工艺照主窗口 browse.rs 的 icon()。
 /// 线宽以格为单位，随按钮尺寸缩放；实心块用 alpha 叠到底色上，和设计稿的 opacity 对齐。
 unsafe fn icon(hdc: HDC, code: u8, r: &RECT, bg: u32, c: u32) {
-    let (x, y) = (r.left, r.top);
-    let u = (r.right - r.left).min(r.bottom - r.top) as f64 / 24.0;
+    icon_sq(hdc, code, r.left, r.top, (r.right - r.left).min(r.bottom - r.top), bg, c);
+}
+
+/// [`icon`] 的不等边版本：编辑器的图标全是矢量笔，果冻按压直接套世界变换压扁。
+unsafe fn icon_box(hdc: HDC, code: u8, x: i32, y: i32, w: i32, h: i32, bg: u32, c: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    if w == h {
+        icon(hdc, code, &RECT { left: x, top: y, right: x + w, bottom: y + h }, bg, c);
+        return;
+    }
+    crate::glyphs::vector_box(hdc, x, y, w, h, |dc, gx, gy, s| icon_sq(dc, code, gx, gy, s, bg, c));
+}
+
+/// 方形格子里的原画法（边长 `sz`，左上角 `(x, y)`）。
+unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) {
+    let u = sz as f64 / 24.0;
     match code {
         0 => {
             // 保存：软盘
@@ -768,7 +799,7 @@ struct Lay {
     client: RECT,
     /// 顶上那枚标题胶囊
     title: RECT,
-    /// 右上那枚窗钮胶囊（和标题胶囊并排坐着，同一条中线、同一个高度）
+    /// 右上角三枚窗钮占的那一格（坐在顶条本体上，不再单独铺胶囊）
     cap: RECT,
     /// 左边那条图标栏：菜单的入口全搬到这里了
     rail: RECT,
@@ -811,15 +842,22 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
         row: 0,
     };
     let z = th.layout.zone_rects(rc, k, &zi);
-    let title = z.pill;
-    // 窗钮方块：和主窗右上角那枚胶囊同一档（固定 38 见方 ×3，左右各 6）。
-    // 它永远贴在顶条右端的内衬里：通栏时坐在顶条上（不再单独一枚胶囊），
-    // 浮起时才是并排的第二枚——两种摆法主窗也是这么分的。
-    let side = tk.item_side();
-    let cap_w = px(6.0) * 2 + side * 3;
-    let pad_r = th.layout.slots.top.pad(crate::ui::layout::Pad::R, k, px(14.0));
-    let cr = (rc.right - pad_r).max(title.left + cap_w);
-    let cap = RECT { left: cr - cap_w, top: title.top, right: cr, bottom: title.bottom };
+    let mut title = z.pill;
+    // 关闭栏并进上栏本体，和主窗同一条规则：顶条的面一直铺到窗钮右缘（同一个圆角、
+    // 同一条边）。右缘位置与三枚钮的格子/内衬/缝全部取同一批皮肤槽
+    // `L.slots.top.item.cap.*`，缺省值与主窗那张表逐项一致，任何皮肤都跟着主窗走。
+    let cap_slot = th.layout.slots.top.item("cap");
+    let side = cap_slot.and_then(|i| i.cell).map(|v| px(v)).unwrap_or_else(|| tk.item_side());
+    let cpad = cap_slot.and_then(|i| i.pad).map(|v| px(v)).unwrap_or(px(6.0));
+    let cgap = cap_slot.and_then(|i| i.gap).map(|v| px(v)).unwrap_or(0);
+    let gaps = if cap_slot.and_then(|i| i.gap).is_some() { cgap * 2 } else { 0 };
+    let cap_w = cpad * 2 + side * 3 + gaps;
+    let right = (rc.right - th.layout.slots.top.pad(crate::ui::layout::Pad::R, k, m))
+        .max(title.left + cap_w);
+    let cap = RECT { left: right - cap_w, top: title.top, right, bottom: title.bottom };
+    if cap.right > title.right {
+        title.right = cap.right;
+    }
     let rail = z.rail;
     let bar = z.dock;
     Lay {
@@ -1071,68 +1109,66 @@ unsafe fn set_img(g: &mut Ed, img: RgbaImage) {
     g.crop_mode = false;
 }
 
-/// 把这一页的参数算到 base 那张上：还回新图 + 一句要说的话。
-/// 图为 None 表示这一下不该动图（角度归 0、尺寸没变、目标过大那一类），话照样得说。
+/// 把这一页的参数算到 base 那张上：还回新图。
+/// 图为 None 表示这一下不该动图（角度归 0、尺寸没变、目标过大那一类）。
 /// 确定时算一次、拖滑块预览时也走这一趟，两边看到的效果必然同一份。
-fn render_param(base: &RgbaImage, d: &Dlg) -> (Option<RgbaImage>, String) {
+/// 下栏的状态文字整段撤了，这里不再顺手回一句提示（他 2026-11-09 定）。
+fn render_param(base: &RgbaImage, d: &Dlg) -> Option<RgbaImage> {
     let v = d.vals;
     match d.kind {
         PK::Resize => {
             let w = v[0].round().clamp(1.0, 20000.0) as u32;
             let h = v[1].round().clamp(1.0, 20000.0) as u32;
             if w == base.width() && h == base.height() {
-                return (None, "尺寸没有变化".to_string());
+                return None;
             }
             if w as u64 * h as u64 > 200_000_000 {
-                return (None, "目标尺寸过大，没有执行".to_string());
+                return None;
             }
-            let img = edit::resize(base, w, h);
-            (Some(img), format!("已调整为 {w} × {h}"))
+            Some(edit::resize(base, w, h))
         }
         PK::Rotate => {
             let a = v[0].rem_euclid(360.0);
             if (a - 90.0).abs() < 0.01 || (a - 180.0).abs() < 0.01 || (a - 270.0).abs() < 0.01 {
-                (Some(edit::rotate90(base, (a / 90.0).round() as u8)), String::new())
+                Some(edit::rotate90(base, (a / 90.0).round() as u8))
             } else if a.abs() > 0.01 {
-                (Some(edit::rotate_any(base, a)), String::new())
+                Some(edit::rotate_any(base, a))
             } else {
-                (None, String::new())
+                None
             }
         }
         PK::Exposure => {
             let mut img = base.clone();
             edit::exposure(&mut img, v[0], v[1]);
-            (Some(img), String::new())
+            Some(img)
         }
         PK::Hue => {
             let mut img = base.clone();
             edit::hue_sat(&mut img, v[0], v[1], v[2]);
-            (Some(img), String::new())
+            Some(img)
         }
         PK::Threshold => {
             let mut img = base.clone();
             edit::threshold(&mut img, v[0].clamp(0.0, 255.0) as u8);
-            (Some(img), String::new())
+            Some(img)
         }
         PK::Blur => {
             let mut img = base.clone();
             edit::blur(&mut img, v[0] as f32);
-            (Some(img), String::new())
+            Some(img)
         }
         PK::Sharpen => {
             let mut img = base.clone();
             edit::sharpen(&mut img, v[0] as f32, v[1] as f32);
-            (Some(img), String::new())
+            Some(img)
         }
         PK::Balance => {
             let mut img = base.clone();
             edit::color_balance(&mut img, v[0], v[1], v[2]);
-            (Some(img), String::new())
+            Some(img)
         }
-        PK::Bg => {
-            (Some(edit::flatten_bg(base, [v[0] as u8, v[1] as u8, v[2] as u8])), String::new())
-        }
-        PK::Exit => (None, String::new()),
+        PK::Bg => Some(edit::flatten_bg(base, [v[0] as u8, v[1] as u8, v[2] as u8])),
+        PK::Exit => None,
     }
 }
 
@@ -1140,11 +1176,7 @@ fn render_param(base: &RgbaImage, d: &Dlg) -> (Option<RgbaImage>, String) {
 /// 预览画到屏上的那一层在这里整个作废重算，所以拖的过程中怎么中断都不会留下半成品。
 unsafe fn commit_dlg(g: &mut Ed, d: &Dlg) {
     let base = g.dlg_base.take().unwrap_or_else(|| g.img.clone());
-    let (img, status) = render_param(&base, d);
-    if !status.is_empty() {
-        g.status = status;
-    }
-    if let Some(img) = img {
+    if let Some(img) = render_param(&base, d) {
         push_state(g, base);
         set_img(g, img);
     }
@@ -1166,7 +1198,7 @@ unsafe fn close_dlg(g: &mut Ed) {
 /// 拖滑块途中把效果叠到显示上：不进撤销栈、不置脏标记，确定那一刻才算真改过
 unsafe fn preview(g: &mut Ed) {
     let out = match (g.dlg_base.as_ref(), g.dlg.as_ref()) {
-        (Some(base), Some(d)) => render_param(base, d).0,
+        (Some(base), Some(d)) => render_param(base, d),
         _ => None,
     };
     if let Some(img) = out {
@@ -1272,7 +1304,6 @@ unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
         Ok(()) => {
             g.path = path.clone();
             g.dirty = false;
-            g.status = format!("已保存 {}", stem(&path));
             update_title(g);
             if let Some(h) = g.notify {
                 let s = path.to_string_lossy().to_string();
@@ -1290,10 +1321,7 @@ unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
             }
             true
         }
-        Err(e) => {
-            g.status = e;
-            false
-        }
+        Err(_) => false,
     }
 }
 
@@ -1322,10 +1350,7 @@ unsafe fn pick_open_path(hwnd: HWND) -> Option<PathBuf> {
 
 unsafe fn open_path(hwnd: HWND, p: &Path) {
     let mut g = ed().lock().unwrap();
-    match load_file(&mut g, p) {
-        Ok(()) => g.status = format!("已打开 {}", stem(p)),
-        Err(e) => g.status = e,
-    }
+    let _ = load_file(&mut g, p);
     drop(g);
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
@@ -1377,8 +1402,6 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
                 refresh_dib(&mut g);
                 // 撤回到和原图一模一样就不算脏了，关闭时不再问"保存更改"。
                 g.dirty = g.orig != g.img;
-            } else {
-                g.status = "没有可撤销的操作".to_string();
             }
         }
         M_REDO => {
@@ -1388,14 +1411,10 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
                 g.img = next;
                 refresh_dib(&mut g);
                 g.dirty = g.orig != g.img;
-            } else {
-                g.status = "没有可重做的操作".to_string();
             }
         }
         M_REVERT => {
-            if g.orig == g.img {
-                g.status = "已经是原图".to_string();
-            } else {
+            if g.orig != g.img {
                 push_undo(&mut g);
                 let o = g.orig.clone();
                 set_img(&mut g, o);
@@ -1469,20 +1488,14 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             push_undo(&mut g);
             set_img(&mut g, img);
         }
-        M_PAN => {
-            g.status = "按住左键拖动画面滚动，方向键也可以移动".to_string();
-        }
+        // 「滚动」以前只在下栏写一句操作提示，文字说明整段撤掉后这一枚就是无副作用的开关。
+        M_PAN => {}
         M_CROP => {
             if g.crop.is_some() {
                 apply_crop(&mut g);
             } else {
                 g.crop_mode = !g.crop_mode;
                 g.crop = None;
-                g.status = if g.crop_mode {
-                    "拖动框选要保留的区域，Enter 或双击应用，Esc 取消".to_string()
-                } else {
-                    String::new()
-                };
             }
         }
         M_THRESHOLD => open_param(hwnd, &mut g, PK::Threshold),
@@ -1494,9 +1507,7 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
         M_HUE => open_param(hwnd, &mut g, PK::Hue),
         M_BALANCE => open_param(hwnd, &mut g, PK::Balance),
         M_BG => open_param(hwnd, &mut g, PK::Bg),
-        M_ABOUT => {
-            g.status = "Xsee 图像编辑 · 自绘界面 · 像素运算参考 nomacs 3.22.4".to_string();
-        }
+        M_ABOUT => {}
         _ => {}
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1513,7 +1524,6 @@ unsafe fn apply_crop(g: &mut Ed) {
     let cx1 = ((x0.max(x1) - ir.left) as f64 / z).round().clamp(0.0, g.iw as f64) as u32;
     let cy1 = ((y0.max(y1) - ir.top) as f64 / z).round().clamp(0.0, g.ih as f64) as u32;
     if cx1.saturating_sub(cx0) < 2 || cy1.saturating_sub(cy0) < 2 {
-        g.status = "裁切区域太小".to_string();
         return;
     }
     let img = edit::crop(&g.img, cx0, cy0, cx1 - cx0, cy1 - cy0);
@@ -1521,7 +1531,6 @@ unsafe fn apply_crop(g: &mut Ed) {
     set_img(g, img);
     g.crop = None;
     g.crop_mode = false;
-    g.status = "已裁切".to_string();
 }
 
 unsafe fn client(hwnd: HWND) -> RECT {
@@ -1619,86 +1628,9 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         fill(hdc, &rc, gp.wall);
     }
 
-    // 画布排第一：图先铺在中间那块净区，顶条/左栏/底坞三块玻璃再压上去。
-    // 这是主窗口的口径（先画吃满整面的墙，再画浮在墙上的玻璃片）——左栏一展开就盖到
-    // 图上，反过来画就成了图压在栏子上头。画布那一块不再单独填色：整面已经铺过同一张
-    // 地面，再填一次就成了图上一个方框。
-    let dc = SaveDC(hdc);
-    let _ = IntersectClipRect(hdc, l.canvas.left, l.canvas.top, l.canvas.right, l.canvas.bottom);
-    let ir = img_rect(&g, l.canvas);
-    if g.iw > 1 || g.ih > 1 || g.img.as_raw().len() > 4 {
-        let bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: g.iw as i32,
-                biHeight: -(g.ih as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // 整张图源原样铺到 ir 那一块，超出画布的部分交给上面设好的裁剪区切。
-        // 别先裁源行号再按裁过的源高铺进画布：那样纵向等于"贴下边对齐"，
-        // 图往下挪、画出来的内容反而往上走。
-        if ir.right > l.canvas.left && ir.left < l.canvas.right
-            && ir.bottom > l.canvas.top && ir.top < l.canvas.bottom
-        {
-            let (sx, sy, sw, sh) = cover_crop(g.iw, g.ih, &ir);
-            let _ = SetStretchBltMode(hdc, HALFTONE);
-            let _ = StretchDIBits(
-                hdc,
-                ir.left,
-                ir.top,
-                ir.right - ir.left,
-                ir.bottom - ir.top,
-                sx,
-                sy,
-                sw,
-                sh,
-                Some(g.bgra.as_ptr() as *const core::ffi::c_void),
-                &bi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
-        }
-    }
-    frame(hdc, &ir, s.line);
-
-    // 裁切框
-    if let Some((cx0, cy0, cx1, cy1)) = g.crop {
-        let r = RECT { left: cx0.min(cx1), top: cy0.min(cy1), right: cx0.max(cx1), bottom: cy0.max(cy1) };
-        // 框外压暗：原图还在，只是蒙暗一层，跟框内一比就分得出来
-        let sh = theme::mix(s.canvas, 0x000000, 0.80); // 门禁放行：裁剪时压暗的是那张照片本身，不是界面底，按定案归磨玻璃那一档
-        // 裁切框跟正文同一支笔；压暗之后对比不足时按现有对比度逻辑归位（`ink_on`）。
-        let crop_ink = s.ink_on(sh);
-        let parts = [
-            RECT { left: l.canvas.left, top: l.canvas.top, right: l.canvas.right, bottom: r.top },
-            RECT { left: l.canvas.left, top: r.bottom, right: l.canvas.right, bottom: l.canvas.bottom },
-            RECT { left: l.canvas.left, top: r.top, right: r.left, bottom: r.bottom },
-            RECT { left: r.right, top: r.top, right: l.canvas.right, bottom: r.bottom },
-        ];
-        for q in parts {
-            if q.right > q.left && q.bottom > q.top {
-                // 压暗层：叠色只走 glass 这一支（原来本地又写了一份 1×1 DIB 合成）
-                crate::glass::blend(hdc, &q, sh, 105);
-            }
-        }
-        let pen = CreatePen(PS_SOLID, 2, cref(crop_ink));
-        let ob = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let _ = Rectangle(hdc, r.left, r.top, r.right, r.bottom);
-        SelectObject(hdc, ob);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-        for i in 1..3 {
-            let gx = r.left + (r.right - r.left) * i / 3;
-            let gy = r.top + (r.bottom - r.top) * i / 3;
-            line(hdc, crop_ink, 1, gx, r.top, gx, r.bottom);
-            line(hdc, crop_ink, 1, r.left, gy, r.right, gy);
-        }
-    }
-    let _ = RestoreDC(hdc, dc);
+    // 画布挪到栏子画完之后（见下面「菜单弹层」之前那一段）：图必须压在顶条/左栏/底坞
+    // 的落影之上，否则上栏那道影子会把图片上沿蒙暗一截。图仍裁在画布净区里，栏子本体
+    // 不会被盖住。
 
     // 标题栏：取色和主窗口 `paint_title` 同一处——常态字色读顶条那支笔 `bar(B_TOP)`、
     // 悬停底色问全局那一档 `state_bg(Hover)`（皮肤给了 `hov_bg` 就用它，没给才掺
@@ -1731,96 +1663,108 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             st.dim,
         );
     }
-    // 左角那枚图标：和主窗口同一份图稿，尺寸跟着条高走
-    // 角上这枚图标按逻辑尺寸给，不跟着条高一起长。
-    let isz = (22.0 * k).round() as i32;
-    let mx = g0.left + (8.0 * k).round() as i32;
-    if g.tb_icon.0 != isz {
-        if !g.tb_icon.1.0.is_null() {
-            let _ = DestroyIcon(g.tb_icon.1);
-        }
-        g.tb_icon = (isz, crate::appicon::load_sized(isz));
-    }
-    if !g.tb_icon.1.0.is_null() {
-        let _ = DrawIconEx(
-            hdc,
-            mx,
-            g0.top + (g0.bottom - g0.top - isz) / 2,
-            g.tb_icon.1,
-            isz,
-            isz,
-            0,
-            None,
-            DI_NORMAL,
-        );
-    }
+    // 左上角字标（Xsee）：和主窗、查看窗同一支 `glass::brand`，起笔内衬与字号同源，
+    // 一整段（含右侧组间分隔线）让给它，标题与读数从它右边起排。
+    let u = (((g0.bottom - g0.top) as f64) / (44.0 * k)).clamp(0.75, 1.8);
+    let pad_l = th.layout.slots.top.pad(crate::ui::layout::Pad::L, k, (12.0 * u * k).round() as i32);
+    let brand_all = crate::glass::brand(hdc, &th, *g0, pad_l);
+    let tx0 = g0.left + pad_l + brand_all + (6.0 * k).round() as i32;
+    // 右上角三枚窗钮：和主窗一样直接坐在顶条本体上（关闭栏已并进上栏，不再另铺胶囊）。
+    // 格子/内衬/缝取 `L.slots.top.item.cap.*`，字形、悬停配色、放大与气泡照主窗那一套。
     g.title_ui.clear();
-    // 三枚窗钮：顶条浮起时它们是并排的第二枚胶囊；顶条通栏时直接坐在顶条上，
-    // 不再单独铺一枚底（和主窗口同一判据，否则白条上会多出一圈圆角边框）。
-    if th.layout.top.float() {
-        crate::glass::bar_body(hdc, &l.cap, &s, &th.layout.top, k, crate::glass::Sides::NONE);
-    }
-    let side = Tokens::new(k).item_side();
-    let by = l.cap.top + (l.cap.bottom - l.cap.top - side) / 2;
-    let mut bx = l.cap.left + (6.0 * k).round() as i32;
-    // 三枚窗钮的字形大小只认 `g.icon`，钮方块只是上限（位置/方块不随图标尺寸变）。
-    let gsz = Tokens::new(k).icon_fit(side);
-    let garm = ((gsz as f64 * 0.34).round() as i32).max(2);
-    for id in [T_MIN, T_MAX, T_CLOSE] {
-        let r = RECT { left: bx, top: by, right: bx + side, bottom: by + side };
+    let cap_slot = th.layout.slots.top.item("cap");
+    let side = cap_slot.and_then(|i| i.cell).map(|v| (v * k).round() as i32).unwrap_or_else(|| Tokens::new(k).item_side());
+    let cpad = cap_slot.and_then(|i| i.pad).map(|v| (v * k).round() as i32).unwrap_or((6.0 * k).round() as i32);
+    let cgap = cap_slot.and_then(|i| i.gap).map(|v| (v * k).round() as i32).unwrap_or(0);
+    let cap_h = cap_slot.and_then(|i| i.h).map(|v| (v * k).round() as i32).unwrap_or(side);
+    let cby = l.cap.top + (l.cap.bottom - l.cap.top - cap_h) / 2;
+    let gsz = Tokens::new(k).icon_fit(side.min(cap_h));
+    let mut bx = l.cap.left + cpad;
+    for (id, wlab) in [(T_MIN, "最小化"), (T_MAX, "最大化"), (T_CLOSE, "关闭")] {
+        let r = RECT { left: bx, top: cby, right: bx + side, bottom: cby + cap_h };
         g.title_ui.add_front(id, crate::ui::control::Role::IconButton, crate::ui::control::Variant::Ghost, r, crate::ui::control::State::default());
         let pt = g.pt;
-        let hot = hot_at(&mut g.title_ui, id, pt);
-        // 三档色和主窗口那枚胶囊一模一样：常态读顶条那支笔，悬停只换图标色。
-        // 关闭那枚原先悬停一圈红雾、字退浅红——按定案红全撤，它和另两枚同档。
-        let ink = if hot { s.ink_hot() } else { st.dim };
-        // 图标悬停只换图标颜色，不垫底块。
-        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-        match id {
-            T_MIN => hline(hdc, cx - garm, cx + garm + 1, cy, ink),
-            T_MAX => frame(
-                hdc,
-                &RECT {
-                    left: cx - garm,
-                    top: cy - garm,
-                    right: cx + garm + 1,
-                    bottom: cy + garm + 1,
-                },
-                ink,
-            ),
-            _ => xmark(hdc, cx, cy, garm, ink),
-        }
-        bx = r.right + (2.0 * k).round() as i32;
+        let hot = hot_at(&mut g.title_ui, id, pt)
+            || g.zoom_pin == crate::iconzoom::key(crate::iconzoom::GRP_TITLE, id as u64);
+        // 常态取主墨黑档、悬停取主题色本体，和主窗窗钮同一支 `icon_ink`；不垫底块。
+        let ink = icon_ink(
+            &s,
+            crate::ui::control::State { hover: hot, ..Default::default() }.fill(),
+            gp.pane,
+        );
+        let (gx, gy, gw, gh) = crate::iconzoom::hook(
+            &mut g.hover_zoom,
+            hdc,
+            &s,
+            crate::iconzoom::GRP_TITLE,
+            id as u64,
+            ((r.left + r.right - gsz) / 2, (r.top + r.bottom - gsz) / 2, gsz),
+            wlab,
+            gfont,
+            k,
+            crate::iconzoom::Side::Below,
+            &room,
+            hot,
+        );
+        g.hover_zoom.hit_box(crate::iconzoom::key(crate::iconzoom::GRP_TITLE, id as u64), r);
+        wbtn_glyph(hdc, id, gx + gw / 2, gy + gh / 2, gw.min(gh), ink);
+        bx = r.right + if cap_slot.and_then(|i| i.gap).is_some() { cgap } else { (2.0 * k).round() as i32 };
     }
     let name = if g.path.as_os_str().is_empty() {
         String::new()
     } else {
         format!(" — {}", stem(&g.path))
     };
-    g.hint = String::new();
     let shown = format!("{TITLE}{name}{}", if g.dirty { " *" } else { "" });
     // 尺寸与缩放从底坞搬到这一条的右端（他 2026-11-03 点的）。胶囊宽按内容量：字 +
     // 读数那一段的固定档——数字位数每缩放一次都在变，那一档不给固定值整条会左右跳。
     let zm = zoom_at(&g, l.canvas) * 100.0;
     let dim = format!("{} × {}  ·  {zm:.0}%", g.iw, g.ih);
-    let tx0 = mx + isz + (6.0 * k).round() as i32;
+    let tx0 = g0.left + pad_l + brand_all + (6.0 * k).round() as i32;
     let padx_r = (10.0 * k).round() as i32;
     let gap = (18.0 * k).round() as i32;
     let dim_allow = (180.0 * k).round() as i32;
-    g.pill_w = (8.0 * k).round() as i32 + isz + (6.0 * k).round() as i32
+    g.pill_w = pad_l + brand_all + (6.0 * k).round() as i32
         + text_w(hdc, &shown, g.font)
         + gap
         + dim_allow
         + padx_r;
-    let dr = RECT {
-        left: (g0.right - padx_r - dim_allow).max(tx0),
-        top: g0.top,
-        right: g0.right - padx_r,
-        bottom: g0.bottom,
+    // 右端读数让开右上角那三枚窗钮：顶条的面铺到窗钮右缘，读数若还按条右缘排就会被压住。
+    let dr_right = ((g0.right - padx_r).min(l.cap.left - (6.0 * k).round() as i32)).max(tx0);
+    // 文件信息与缩放读数作为一组摆在上栏正中（图标之后、窗钮之前的净区里取中）。
+    // 先按实际字宽量这一组，再整体居中；放不下时退回左起排，名称照旧省略号裁。
+    let name_w = text_w(hdc, &shown, g.font);
+    let dim_w = text_w(hdc, &dim, g.font_num);
+    let span = name_w + dim_w + gap;
+    let room_l = tx0;
+    let room_r = dr_right;
+    let room_w = (room_r - room_l).max(1);
+    let (nr, dr) = if span <= room_w {
+        let left = room_l + (room_w - span) / 2;
+        (
+            RECT { left, top: g0.top, right: left + name_w, bottom: g0.bottom },
+            RECT {
+                left: left + name_w + gap,
+                top: g0.top,
+                right: left + name_w + gap + dim_w,
+                bottom: g0.bottom,
+            },
+        )
+    } else {
+        let dr = RECT {
+            left: (room_r - dim_w).max(room_l),
+            top: g0.top,
+            right: room_r,
+            bottom: g0.bottom,
+        };
+        (
+            RECT { left: room_l, top: g0.top, right: (dr.left - gap).max(room_l), bottom: g0.bottom },
+            dr,
+        )
     };
     txt(
         hdc,
-        &RECT { left: tx0, top: g0.top, right: (dr.left - gap).max(tx0), bottom: g0.bottom },
+        &nr,
         &shown,
         st.ink,
         g.font,
@@ -1832,7 +1776,7 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         &dim,
         st.dim,
         g.font_num,
-        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
     );
 
     // 左边那条图标栏就是菜单的入口：八组命令一枚图标一行，静止只给图标，
@@ -1913,7 +1857,7 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         // 图标的透明边按它真正压着的那层底色混：悬停不再垫底，仍按栏面。
         let ibg = if open { on_bg } else { rail_pane.tint };
         // 放大走全软件图标共用那一接口。这一列不冒气泡：栏摊开时行内已经有名字了。
-        let (gx, gy, gz) = crate::iconzoom::hook(
+        let (gx, gy, gw, gh) = crate::iconzoom::hook(
             &mut g.hover_zoom,
             hdc,
             &s,
@@ -1929,13 +1873,7 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         );
         // 命中按整行（图标只占当中那一格，右边那截也要算压着这一枚）。
         g.hover_zoom.hit_box(crate::iconzoom::key(crate::iconzoom::GRP_ERAIL, i as u64), hit);
-        icon(
-            hdc,
-            MENU_ICONS[i],
-            &RECT { left: gx, top: gy, right: gx + gz, bottom: gy + gz },
-            ibg,
-            col,
-        );
+        icon_box(hdc, MENU_ICONS[i], gx, gy, gw, gh, ibg, col);
         if te > 0.02 {
             let lr = RECT {
                 left: r.right + (10.0 * k).round() as i32,
@@ -1986,27 +1924,15 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         }
         acc + (nbtn - 1).max(0) * dgp
     };
-    // 右端读数：只剩那一句提示——尺寸与缩放搬到顶条去了（他 2026-11-03 点的）。
-    let st_pad = (10.0 * k).round() as i32;
-    let msg = g.status.clone();
-    let msg_w = if msg.is_empty() { 0 } else { text_w(hdc, &msg, font) };
-    let mut stat_w = 0;
-    if msg_w > 0 {
-        stat_w = (4.0 * k).round() as i32 + 1 + st_pad + msg_w;
-    }
+    // 下栏不再带状态文字：以前右端那一句提示要参与胶囊宽的量算，一有字整条就变长
+    // （裁剪、保存、撤销、滚动都会冒一句）。宽度只由工具按钮决定，下栏长短恒定。
     let room_w =
         (l.client.right - l.client.left - Tokens::new(k).space(Space::Md) * 2).max((240.0 * k) as i32);
-    let total = (dpad * 2 + items_w + stat_w).min(room_w);
-    let bcx = (l.bar.left + l.bar.right) / 2;
-    let bgr = RECT {
-        left: bcx - total / 2,
-        top: l.bar.top,
-        right: bcx - total / 2 + total,
-        bottom: l.bar.bottom,
-    };
-    // 底坞同样是浮起还是通栏由皮肤定：通栏档铺满整条 + 只描顶缘那一条分隔线，
-    // 浮起档才按内容宽居中摆这一枚胶囊。
-    let bar_r = if th.layout.bottom.float() { bgr } else { l.bar };
+    let total = (dpad * 2 + items_w).min(room_w);
+    // 底坞长度与主窗同一条来源：直接用 `zone_rects` 算出来的 `dock`（皮肤给了
+    // `L.bottom.w` 就通栏，没给才按内容宽居中，`slots.bottom` 覆盖也一并在里面）。
+    // 不能在绘制阶段另按 `float()` 再收一次宽度，否则玻璃档下编辑窗会比主窗短一截。
+    let bar_r = l.bar;
     crate::glass::bar_body(hdc, &bar_r, &s, &th.layout.bottom, k, crate::glass::Sides::TOP);
     g.dock_w = total;
     g.tb_ui.clear();
@@ -2026,10 +1952,9 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let on_bg = on_spec.bg.unwrap_or(dpane);
     let rad = Tokens::new(k).radius(bh);
     let nby = bar_r.top + (bar_r.bottom - bar_r.top - bh) / 2;
-    // 图标组在栏内水平居中：起点 = 栏左缘 + (栏宽 - 内容总宽)/2。读数段是右端另一簇，
-    // 只把它的位置让出来，不把两簇往中间挤：起点按读数段再回钳一次。
-    // 内容宽胶囊（浮起档）本身就是量出来的，取中会退回到它的左内衬，读数不吃亏。
-    let start_max = (bar_r.right - dpad - stat_w - items_w).max(bar_r.left + dpad);
+    // 图标组在栏内水平居中：起点 = 栏左缘 + (栏宽 - 内容总宽)/2。
+    // 内容宽胶囊（浮起档）本身就是量出来的，取中会退回到它的左内衬。
+    let start_max = (bar_r.right - dpad - items_w).max(bar_r.left + dpad);
     let mut tx = (bar_r.left + ((bar_r.right - bar_r.left - items_w) / 2))
         .min(start_max)
         .max(bar_r.left + dpad);
@@ -2063,7 +1988,7 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         );
         // 放大 + 头顶那枚名字气泡全部交给 iconzoom：这里只报静止方块在哪、这一枚叫
         // 什么、压没压着，接口回这一帧该用的方块。
-        let (gx, gy, gz) = crate::iconzoom::hook(
+        let (gx, gy, gw, gh) = crate::iconzoom::hook(
             &mut g.hover_zoom,
             hdc,
             &s,
@@ -2079,35 +2004,92 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         );
         // 命中按整枚钮：图标只占当中那一格，压在字标签那侧的空白也算指着它。
         g.hover_zoom.hit_box(crate::iconzoom::key(crate::iconzoom::GRP_ETOOL, t.id as u64), r);
-        let ir = RECT {
-            left: gx,
-            top: gy,
-            right: gx + gz,
-            bottom: gy + gz,
-        };
-        icon(hdc, t.icon, &ir, bgc, iic);
+        icon_box(hdc, t.icon, gx, gy, gw, gh, bgc, iic);
         if caret_id(t) {
             let cr = RECT { left: r.left + bp + disz, top: r.top, right: r.right - (2.0 * k) as i32, bottom: r.bottom };
             txt(hdc, &cr, "▾", theme::mix(bgc, ink, 0.5), g.font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
         tx = r.right + dgp;
     }
-    // 读数那一头：先一道发丝线和工具分开，再摆那一句提示。
-    if msg_w > 0 {
-        let sl = tx + (4.0 * k) as i32;
-        vline(hdc, sl, bar_r.top + (16.0 * k) as i32, bar_r.bottom - (16.0 * k) as i32, dpal.tint(dpane, 0.12));
-        let sx = sl + 1 + st_pad;
-        // 提示那一句占读数段剩下的地方，太长就出省略号。
-        let mr = RECT {
-            left: sx,
-            top: bar_r.top,
-            right: bar_r.right - dpad,
-            bottom: bar_r.bottom,
+    // 画布最后画（弹层之前）：图压在顶条/左栏/底坞的落影之上，上栏那道影子不会再把
+    // 图片上沿蒙暗。图与裁切框仍裁在画布净区里，三块栏子的本体一点都不会被盖住；
+    // 菜单弹层、对话框、气泡在它之后，仍压在最上面。
+    let dc = SaveDC(hdc);
+    let _ = IntersectClipRect(hdc, l.canvas.left, l.canvas.top, l.canvas.right, l.canvas.bottom);
+    let ir = img_rect(&g, l.canvas);
+    if g.iw > 1 || g.ih > 1 || g.img.as_raw().len() > 4 {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: g.iw as i32,
+                biHeight: -(g.ih as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        txt(hdc, &mr, &msg, s.bar(theme::B_BOTTOM), font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        // 整张图源原样铺到 ir 那一块，超出画布的部分交给上面设好的裁剪区切。
+        // 别先裁源行号再按裁过的源高铺进画布：那样纵向等于"贴下边对齐"，
+        // 图往下挪、画出来的内容反而往上走。
+        if ir.right > l.canvas.left && ir.left < l.canvas.right
+            && ir.bottom > l.canvas.top && ir.top < l.canvas.bottom
+        {
+            let (sx, sy, sw, sh) = cover_crop(g.iw, g.ih, &ir);
+            let _ = SetStretchBltMode(hdc, HALFTONE);
+            let _ = StretchDIBits(
+                hdc,
+                ir.left,
+                ir.top,
+                ir.right - ir.left,
+                ir.bottom - ir.top,
+                sx,
+                sy,
+                sw,
+                sh,
+                Some(g.bgra.as_ptr() as *const core::ffi::c_void),
+                &bi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
     }
+    frame(hdc, &ir, s.line);
 
-
+    // 裁切框
+    if let Some((cx0, cy0, cx1, cy1)) = g.crop {
+        let r = RECT { left: cx0.min(cx1), top: cy0.min(cy1), right: cx0.max(cx1), bottom: cy0.max(cy1) };
+        // 框外压暗：原图还在，只是蒙暗一层，跟框内一比就分得出来
+        let sh = theme::mix(s.canvas, 0x000000, 0.80); // 门禁放行：裁剪时压暗的是那张照片本身，不是界面底，按定案归磨玻璃那一档
+        // 裁切框跟正文同一支笔；压暗之后对比不足时按现有对比度逻辑归位（`ink_on`）。
+        let crop_ink = s.ink_on(sh);
+        let parts = [
+            RECT { left: l.canvas.left, top: l.canvas.top, right: l.canvas.right, bottom: r.top },
+            RECT { left: l.canvas.left, top: r.bottom, right: l.canvas.right, bottom: l.canvas.bottom },
+            RECT { left: l.canvas.left, top: r.top, right: r.left, bottom: r.bottom },
+            RECT { left: r.right, top: r.top, right: l.canvas.right, bottom: r.bottom },
+        ];
+        for q in parts {
+            if q.right > q.left && q.bottom > q.top {
+                // 压暗层：叠色只走 glass 这一支（原来本地又写了一份 1×1 DIB 合成）
+                crate::glass::blend(hdc, &q, sh, 105);
+            }
+        }
+        let pen = CreatePen(PS_SOLID, 2, cref(crop_ink));
+        let ob = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let _ = Rectangle(hdc, r.left, r.top, r.right, r.bottom);
+        SelectObject(hdc, ob);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        for i in 1..3 {
+            let gx = r.left + (r.right - r.left) * i / 3;
+            let gy = r.top + (r.bottom - r.top) * i / 3;
+            line(hdc, crop_ink, 1, gx, r.top, gx, r.bottom);
+            line(hdc, crop_ink, 1, r.left, gy, r.right, gy);
+        }
+    }
+    let _ = RestoreDC(hdc, dc);
 
     // 菜单弹层：宽按内容、行高用主题的 row、热点用选中色，都跟主窗口弹层一致
     if let Some(idx) = g.menu_open {
@@ -2260,6 +2242,14 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
     g.pt = (x, y);
     g.pop_dismissed = false;
+    // 按下就把指针下那一枚按住：按压回馈所有档共用（果冻那档自己压得更重）。
+    if !g.ctx_open && g.dlg.is_none() {
+        let zk = g.hover_zoom.hit(x, y);
+        if zk != crate::iconzoom::NONE {
+            g.hover_zoom.press(zk, x, y);
+            start_vanim(hwnd);
+        }
+    }
     // 画布上的右键菜单浮在所有层上面：这一层先接。点在行上就办事，点在行外只收掉它，
     // 底下那一下照常走（不然收菜单要白按一次）。
     if g.ctx_open {
@@ -2350,7 +2340,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         }
         g.menu_open = None;
     }
-    // 标题栏按钮
+    // 右上角三枚窗钮：命中按各自的方块走，和主窗同一套语义。
     if let Some(id) = g.title_ui.id_at(x, y) {
         match id {
             T_MIN => {
@@ -2584,6 +2574,12 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
     let old = g.pt;
     g.pt = (x, y);
+    // 磁吸那档按指针到图标中心的偏移跟手，坐标每一下都报给同一枚接口。
+    g.hover_zoom.set_pt(x, y);
+    // 左键已经松了（在别处松的手）：果冻那枚不能一直扁着。
+    if GetKeyState(VK_LBUTTON.0 as i32) >= 0 && g.hover_zoom.release() {
+        start_vanim(hwnd);
+    }
     let mut dirty = old != g.pt;
     if let Some((sx, sy, px, py)) = g.drag_pan {
         g.pan = (px + x - sx, py + y - sy);
@@ -2640,6 +2636,13 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         g.hover_zoom.arm(zk);
         start_vanim(hwnd);
     }
+    // 跟手的几档（磁吸/倾斜/橡皮筋）：指针在同一枚上挪动也要重画，图标才跟得住；
+    // 橡皮筋按住拖动时悬停目标可能已经滑出命中区，手里揪着的那枚也算。
+    if crate::iconzoom::tracks_pt()
+        && (zk != crate::iconzoom::NONE || g.hover_zoom.dragging())
+    {
+        dirty = true;
+    }
     if dirty {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -2647,6 +2650,13 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
 
 unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
+    // 果冻按压 / 橡皮筋：松手让被按的那一枚晃回去（别的档恒 false）。
+    // 橡皮筋按"松手这一刻"的指针算揪出去多远，先把最后位置报进去。
+    g.hover_zoom.set_pt(x, y);
+    if g.hover_zoom.release() {
+        start_vanim(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
     if g.drag_pan.take().is_some() {
         let _ = ReleaseCapture();
     }
@@ -2666,7 +2676,6 @@ unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
         // 拖出尺寸才算新的一框；没动的这一下（双击的前一半）保留原框
         if (x - sx).abs() > 2 || (y - sy).abs() > 2 {
             g.crop = Some((sx, sy, x, y));
-            g.status = "按 Enter 或双击框内应用裁切，Esc 取消".to_string();
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
@@ -2798,7 +2807,6 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
             } else if g.crop_mode || g.crop.is_some() {
                 g.crop_mode = false;
                 g.crop = None;
-                g.status = "已取消裁切".to_string();
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -3129,14 +3137,7 @@ fn init_ed(path: &str, skin: &str, density: &str, notify: isize) {
     g.look = Look::load(&g.skin);
     g.notify = if notify == 0 { None } else { Some(notify) };
     if !path.is_empty() {
-        match unsafe { load_file(&mut g, Path::new(path)) } {
-            // 尺寸和文件名各说一次就够：顶条右端那一段本来就报尺寸与缩放，
-            // 标题条报文件名，这里再拼一遍就成了两串重复的字。
-            Ok(()) => g.status.clear(),
-            Err(e) => g.status = e,
-        }
-    } else {
-        g.status = "文件 → 打开 选择一张图片".to_string();
+        let _ = unsafe { load_file(&mut g, Path::new(path)) };
     }
 }
 

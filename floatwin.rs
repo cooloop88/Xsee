@@ -9,10 +9,12 @@
 //!   感应宽 6 设计像素、压在边上换双向箭头 —— 全是 `refwin::apply_resize` 那一段。
 //! - Shift+滚轮转角度：画布那扇没有旋转，这一条是新加的，一格 3°。
 //! - 右键菜单：复制图像 / 粘贴剪贴板图片 / 删除这张（关掉这一扇），和画布那三项同名同序。
+//!   自绘玻璃浮层（2026-11-09），行字跟全软件同一支笔，不再用系统原生的 TrackPopupMenu。
 //! - 右上角一颗 ✕：关掉这一张。
 //!
 //! 刚摘下来那一刻先用绳上那一档缩略图顶住（手一松就看见，不等解码），后台再取 1400 那一档
 //! 换上去 —— 不然放大到满屏就是 181 像素糊开的那张。
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -432,59 +434,413 @@ unsafe fn paste_clip(hwnd: HWND) {
     }
 }
 
-/// 右键菜单：三项，和画布那三项同名同序（他 2026-11-03 定：菜单照之前的画布还原）。
-/// 用系统弹层：这扇只有图那么大，主窗口那套自己画的玻璃菜单塞不进来。
-unsafe fn show_menu(hwnd: HWND) {
-    const MI_COPY: usize = 1;
-    const MI_PASTE: usize = 2;
-    const MI_DEL: usize = 3;
-    let path = {
-        let g = map().lock().unwrap();
-        match g.get(&(hwnd.0 as isize)) {
-            Some(f) => f.path.clone(),
-            None => return,
+// ── 右键菜单：自绘玻璃浮层（和主窗右键菜单同一支笔） ──────────────────
+//
+// 原生 TrackPopupMenu 的字是系统画的，全软件那四支笔（黑/白/灰/主题色）够不着，
+// 是唯一一处和别家菜单读成两套的右键菜单（他 2026-11-09 定：统一）。
+// 做法照主窗那套浮层：独立 WS_POPUP 小窗 + 开窗那一刻抓的屏幕快照垫底 +
+// `ui::menu::draw_panel`（落地影 / 磨砂壳 / 逐行）一锅端。卡片本身只有图那么大，
+// 菜单塞不进去，独立小窗是唯一出路（主窗右键菜单也是这么开的）。
+//
+// 三个坑（2026-11-08 首版真机看不见菜单的根因，改的时候别踩回去）：
+// 1. 建 GDI 资源时用的屏幕 DC **必须先 ReleaseDC 之后就不再碰**——所有
+//    CreateCompatibleDC/Bitmap/BitBlt 都做完，最后一步才 ReleaseDC，否则建出来的
+//    位图是坏的，整块画不出来。
+// 2. 快照位图选中进 DC 之后**留在里面**，不许 SelectObject 还原——menu_frame 每帧
+//    都从它搬底图，选出去就只剩 1×1 默认黑位图，整块底全黑。
+// 3. 收尾时内存缓冲的位图要先选出来再 DeleteDC，否则每次开菜单漏一个 DC + 位图。
+
+/// 宿主（主窗口）递过来的当下主题：菜单的脸跟主窗同一支笔。
+/// 还没喂过（独立探针直起画布那类）才按系统 DPI 现算出厂默认。
+thread_local! {
+    static TH: RefCell<Option<crate::theme::Theme>> = const { RefCell::new(None) };
+}
+
+/// 主窗每画一帧就递一份当下主题。原样收下（一份 Theme 就百来字节，一帧一次不心疼）：
+/// 皮肤设置窗的草稿（字号/透明度）不动皮肤名也要能跟上来。
+pub fn set_theme(th: &crate::theme::Theme) {
+    TH.with(|c| *c.borrow_mut() = Some(th.clone()));
+}
+
+fn menu_theme() -> crate::theme::Theme {
+    TH.with(|c| c.borrow().clone()).unwrap_or_else(|| unsafe {
+        let dc = GetDC(None);
+        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSX);
+        let _ = ReleaseDC(None, dc);
+        crate::theme::Theme::new(&crate::theme::default_name(), "", dpi as f64 / 96.0)
+    })
+}
+
+const MI_COPY: usize = 1;
+const MI_PASTE: usize = 2;
+const MI_DEL: usize = 3;
+
+struct FloatMenu {
+    hwnd: HWND,
+    owner: HWND,
+    /// 菜单窗在屏幕上的位置（含落地影余量）。
+    win: RECT,
+    /// 面板与行矩形都是**菜单窗客户区坐标**；`rows` 下标对齐 `mrows`。
+    panel: RECT,
+    rows: Vec<(usize, RECT)>,
+    mrows: Vec<crate::ui::menu::Row<'static>>,
+    th: crate::theme::Theme,
+    font: HFONT,
+    font_sm: HFONT,
+    /// 开窗那一刻的整屏快照：磨砂壳要从它采样，四角才透得出真实桌面。
+    snap: HDC,
+    snap_bmp: HBITMAP,
+    snap_org: POINT,
+    /// 整帧缓冲：快照、影、面、字先合成完，最后一笔上屏，不露中间态。
+    mem: HDC,
+    mem_old: HGDIOBJ,
+    /// 上一帧指针位置（屏幕坐标）：动过才重画。
+    cur: POINT,
+}
+
+thread_local! {
+    static MENU: RefCell<Option<Box<FloatMenu>>> = const { RefCell::new(None) };
+}
+
+unsafe fn menu_close() {
+    let p = MENU.with(|c| c.borrow_mut().take());
+    let Some(p) = p else { return };
+    // 捕获随窗销毁自动交还，这里不用 ReleaseCapture（它会回一条 CAPTURECHANGED）。
+    let _ = DestroyWindow(p.hwnd);
+    let _ = DeleteObject(HGDIOBJ(p.snap_bmp.0));
+    let _ = DeleteDC(p.snap);
+    // 内存缓冲：位图先选出来再删，DC 才删得干净（不然每开一次菜单漏一份）
+    let bmp = SelectObject(p.mem, p.mem_old);
+    if !bmp.is_invalid() {
+        let _ = DeleteObject(bmp);
+    }
+    let _ = DeleteDC(p.mem);
+    for h in [p.font, p.font_sm] {
+        if !h.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(h.0));
         }
+    }
+}
+
+unsafe fn menu_show(owner: HWND, cx: i32, cy: i32) {
+    menu_close();
+    let Some(path) = map().lock().unwrap().get(&(owner.0 as isize)).map(|f| f.path.clone()) else {
+        return;
     };
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let rows: [(usize, &str, bool); 3] = [
+    let th = menu_theme();
+    let tk = Tokens::new(th.scale);
+    // 三项、灰显条件、分隔线位置都照原生版一字不差
+    let defs: [(usize, &str, bool); 3] = [
         (MI_COPY, "复制图像", !path.is_empty()),
         (MI_PASTE, "粘贴剪贴板图片", clip_ready()),
         (MI_DEL, "删除这张", true),
     ];
-    let mut names: Vec<Vec<u16>> = Vec::new();
-    for (i, (id, label, on)) in rows.iter().enumerate() {
-        let t: Vec<u16> = label.encode_utf16().chain([0]).collect();
-        let flag = if *on { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(menu, flag, *id, PCWSTR(t.as_ptr()));
-        names.push(t);
-        // 删除这张上面那道分隔线，也照画布那一份
-        if i == 1 {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let mut mrows: Vec<crate::ui::menu::Row<'static>> = Vec::with_capacity(defs.len() + 1);
+    for (i, &(id, label, on)) in defs.iter().enumerate() {
+        // 「删除这张」上面那道分隔线，照画布那一份
+        if i == 2 {
+            mrows.push(crate::ui::menu::Row::separator());
+        }
+        mrows.push(crate::ui::menu::Row {
+            id,
+            label,
+            key: "",
+            icon: crate::menuicons::find_label(label),
+            sep: false,
+            submenu: false,
+            checked: false,
+            check_end: false,
+            disabled: !on,
+        });
+    }
+    // 字号认主窗弹层那一块（`th.zf[Z_POPUP]`），和主窗右键菜单同源
+    let (px, bold) = th.zf[crate::theme::Z_POPUP];
+    let font = crate::ui::fonts::make(&th.face, px, bold);
+    let font_sm = crate::ui::fonts::make(&th.face, px, bold);
+    let sdc = GetDC(None);
+    let mut lw = 0;
+    for r in &mrows {
+        if !r.sep {
+            lw = lw.max(crate::ui::paint_gdi::measure(sdc, r.label, font).0);
         }
     }
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-        pt.x,
-        pt.y,
-        Some(0),
-        hwnd,
+    let _ = ReleaseDC(None, sdc);
+    let pw = crate::theme::menu_width(th.scale, lw, 0);
+    let ph = crate::ui::menu::panel_height_skin(&mrows, &tk, &th.skin);
+    // 面板贴着右键那一点开，整扇夹进工作区；四周给落地影留余量。
+    // 锚点认消息自带的坐标（客户区 → 屏幕），不问 GetCursorPos：处理消息的间隙
+    // 真光标可能已经挪走，自动化投递时更不能落到别处去。
+    let margin = crate::glass::shadow_reach(th.scale).max((10.0 * th.scale) as i32) + 2;
+    let mut cur = POINT { x: cx, y: cy };
+    let _ = ClientToScreen(owner, &mut cur);
+    let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(mon, &mut mi);
+    let lo = |v: i32, a: i32, b: i32| v.clamp(a, b.max(a));
+    let pl = lo(cur.x, mi.rcWork.left + margin, mi.rcWork.right - margin - pw);
+    let pt_ = lo(cur.y, mi.rcWork.top + margin, mi.rcWork.bottom - margin - ph);
+    let win = RECT { left: pl - margin, top: pt_ - margin, right: pl + pw + margin, bottom: pt_ + ph + margin };
+    let panel = RECT { left: margin, top: margin, right: margin + pw, bottom: margin + ph };
+    let mut rows: Vec<(usize, RECT)> = Vec::with_capacity(mrows.len());
+    let mx = crate::ui::menu::menu_pad(&tk, &th.skin);
+    let rh = crate::ui::menu::menu_row_h(&tk, &th.skin);
+    let mut cy = panel.top + crate::ui::menu::menu_top_pad(&tk, &th.skin);
+    for (i, r) in mrows.iter().enumerate() {
+        let h = if r.sep { tk.px(crate::theme::MENU_SEP_H) } else { rh };
+        rows.push((i, RECT { left: panel.left + mx, top: cy, right: panel.right - mx, bottom: cy + h }));
+        cy += h;
+    }
+    // 快照 + 内存缓冲：**所有用屏幕 DC 的 GDI 资源先建完，最后才 ReleaseDC**（坑 1）。
+    let (mw_, mh_) = (mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+    let screen = GetDC(None);
+    let snap_bmp = CreateCompatibleBitmap(screen, mw_, mh_);
+    let snap = CreateCompatibleDC(Some(screen));
+    // 快照位图选中后留在 DC 里（坑 2：选出去以后每帧搬的是 1×1 黑位图）
+    let _ = SelectObject(snap, HGDIOBJ(snap_bmp.0));
+    let _ = BitBlt(snap, 0, 0, mw_, mh_, Some(screen), mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY);
+    let mem = CreateCompatibleDC(Some(screen));
+    let mem_bmp = CreateCompatibleBitmap(screen, win.right - win.left, win.bottom - win.top);
+    let mem_old = SelectObject(mem, HGDIOBJ(mem_bmp.0));
+    let _ = ReleaseDC(None, screen);
+    let mwnd = menu_make_window(win, owner);
+    if mwnd.is_invalid() {
+        let bmp = SelectObject(mem, mem_old);
+        if !bmp.is_invalid() {
+            let _ = DeleteObject(bmp);
+        }
+        let _ = DeleteDC(mem);
+        let _ = DeleteObject(HGDIOBJ(snap_bmp.0));
+        let _ = DeleteDC(snap);
+        for h in [font, font_sm] {
+            if !h.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(h.0));
+            }
+        }
+        return;
+    }
+    MENU.with(|c| {
+        *c.borrow_mut() = Some(Box::new(FloatMenu {
+            hwnd: mwnd,
+            owner,
+            win,
+            panel,
+            rows,
+            mrows,
+            th,
+            font,
+            font_sm,
+            snap,
+            snap_bmp,
+            snap_org: POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top },
+            mem,
+            mem_old,
+            cur,
+        }));
+    });
+    // 先露窗、**同步**把首帧整块合成并贴到窗口表面，再校验区域：这条消息返回时
+    // 表面已经是一帧成品，系统等不到"开窗了但还没画"的那一帧空白。最后才挂捕获。
+    let _ = SetWindowPos(
+        mwnd,
         None,
+        win.left,
+        win.top,
+        win.right - win.left,
+        win.bottom - win.top,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
-    let _ = DestroyMenu(menu);
-    match cmd.0 as usize {
-        MI_COPY => {
-            let _ = clip::copy_image(&path);
+    MENU.with(|c| {
+        if let Ok(mut b) = c.try_borrow_mut() {
+            if let Some(p) = b.as_mut() {
+                if p.hwnd == mwnd {
+                    let hdc = GetDC(Some(mwnd));
+                    menu_frame(p);
+                    let _ = BitBlt(hdc, 0, 0, win.right - win.left, win.bottom - win.top, Some(p.mem), 0, 0, SRCCOPY);
+                    let _ = ReleaseDC(Some(mwnd), hdc);
+                    let _ = ValidateRect(Some(mwnd), None);
+                }
+            }
         }
-        MI_PASTE => paste_clip(hwnd),
-        MI_DEL => {
-            let _ = DestroyWindow(hwnd);
+    });
+    let _ = SetCapture(mwnd);
+}
+
+/// 一整帧先在内存位图里合成完（快照 → 影 → 磨砂面 → 逐行），调用方一次 BitBlt 上屏。
+unsafe fn menu_frame(p: &mut FloatMenu) {
+    let (w, h) = (p.win.right - p.win.left, p.win.bottom - p.win.top);
+    let _ = BitBlt(p.mem, 0, 0, w, h, Some(p.snap), p.win.left - p.snap_org.x, p.win.top - p.snap_org.y, SRCCOPY);
+    let mut ui = crate::ui::control::Ui::new();
+    let tk = Tokens::new(p.th.scale);
+    let pt = (p.cur.x - p.win.left, p.cur.y - p.win.top);
+    crate::ui::menu::draw_panel(
+        p.mem,
+        &mut ui,
+        &tk,
+        &p.th.skin,
+        crate::ui::menu::Chrome::Frost,
+        &p.panel,
+        &p.mrows,
+        &p.rows,
+        pt,
+        None,
+        None,
+        p.font,
+        p.font_sm,
+        crate::ui::menu::Style::new(p.th.style.is_fine(), p.th.style != crate::theme::Style::Plain),
+    );
+}
+
+unsafe fn menu_paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    MENU.with(|c| {
+        if let Ok(mut b) = c.try_borrow_mut() {
+            if let Some(p) = b.as_mut() {
+                if p.hwnd == hwnd {
+                    let (w, h) = (p.win.right - p.win.left, p.win.bottom - p.win.top);
+                    menu_frame(p);
+                    let _ = BitBlt(hdc, 0, 0, w, h, Some(p.mem), 0, 0, SRCCOPY);
+                }
+            }
         }
-        _ => {}
+    });
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe fn menu_move(hwnd: HWND, cx: i32, cy: i32) {
+    let mut cur = POINT { x: cx, y: cy };
+    let _ = ClientToScreen(hwnd, &mut cur);
+    MENU.with(|c| {
+        if let Ok(mut b) = c.try_borrow_mut() {
+            if let Some(p) = b.as_mut() {
+                if cur != p.cur {
+                    p.cur = cur;
+                    let h = p.hwnd;
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+            }
+        }
+    });
+}
+
+unsafe fn menu_click(hwnd: HWND, cx: i32, cy: i32) {
+    let mut cur = POINT { x: cx, y: cy };
+    let _ = ClientToScreen(hwnd, &mut cur);
+    let mut owner = HWND::default();
+    let mut pick: Option<usize> = None;
+    let mut outside = false;
+    MENU.with(|c| {
+        if let Ok(b) = c.try_borrow() {
+            if let Some(p) = b.as_ref() {
+                owner = p.owner;
+                let (x, y) = (cur.x - p.win.left, cur.y - p.win.top);
+                if x < p.panel.left || x >= p.panel.right || y < p.panel.top || y >= p.panel.bottom {
+                    outside = true;
+                } else if let Some(&(i, _)) = p
+                    .rows
+                    .iter()
+                    .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                {
+                    if let Some(r) = p.mrows.get(i) {
+                        if !r.sep && !r.disabled {
+                            pick = Some(r.id);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    if let Some(id) = pick {
+        menu_close();
+        // 命令跟原生版一字不差：复制图像 / 贴成新的一扇 / 关掉这一张
+        let path = map().lock().unwrap().get(&(owner.0 as isize)).map(|f| f.path.clone());
+        match id {
+            MI_COPY => {
+                if let Some(p) = path {
+                    let _ = clip::copy_image(&p);
+                }
+            }
+            MI_PASTE => {
+                if IsWindow(Some(owner)).as_bool() {
+                    paste_clip(owner);
+                }
+            }
+            _ => {
+                if IsWindow(Some(owner)).as_bool() {
+                    let _ = DestroyWindow(owner);
+                }
+            }
+        }
+        return;
     }
+    if outside {
+        menu_close();
+    }
+}
+
+unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (x, y) = ((lp.0 & 0xffff) as u16 as i16 as i32, ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32);
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            menu_paint(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            menu_move(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => LRESULT(0),
+        WM_LBUTTONUP => {
+            menu_click(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN => {
+            menu_close();
+            LRESULT(0)
+        }
+        // 捕获被别人拿走（点进了别的窗）：菜单跟着收，别留一层浮着的
+        WM_CAPTURECHANGED => {
+            if lp.0 != hwnd.0 as isize {
+                menu_close();
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+const MENU_CLASS: &str = "XseeRefFloatMenu";
+static MENU_REG: AtomicBool = AtomicBool::new(false);
+
+unsafe fn menu_make_window(win: RECT, owner: HWND) -> HWND {
+    if !MENU_REG.load(Ordering::SeqCst) {
+        let hinst = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        let cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(menu_wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(pw(MENU_CLASS).as_ptr()),
+            ..Default::default()
+        };
+        MENU_REG.store(RegisterClassExW(&cls) != 0, Ordering::SeqCst);
+    }
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        PCWSTR(pw(MENU_CLASS).as_ptr()),
+        PCWSTR::null(),
+        WS_POPUP,
+        win.left,
+        win.top,
+        (win.right - win.left).max(1),
+        (win.bottom - win.top).max(1),
+        Some(owner),
+        None,
+        Some(HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0)),
+        None,
+    )
+    .unwrap_or_default()
 }
 
 /// 按下那一下要开始干什么
@@ -616,7 +972,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_RBUTTONUP => {
-            show_menu(hwnd);
+            menu_show(hwnd, x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

@@ -10,9 +10,20 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         eprintln!("PANIC: {}", info);
     }));
+    // 与主程序同为 per-monitor aware：不然这扇的窗口被 DPI 虚拟化，
+    // 冒烟脚本（aware）投进来的鼠标消息坐标会被系统按 125% 再缩一遍（2026-11-08 实锤）。
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--float") {
         float_only(&args);
+        return;
+    }
+    if args.iter().any(|a| a == "--menu") {
+        menu_hold(&args);
         return;
     }
     let imgs: Vec<String> = if args.is_empty() {
@@ -132,6 +143,40 @@ fn float_only(args: &[String]) {
         "点那颗之后窗口还在吗={}",
         unsafe { IsWindow(Some(hwnd)).as_bool() }
     );
+}
+
+/// `--menu`：起一扇悬浮图就守着，不跑关闭/缩放那套探针——给右键菜单的冒烟用，
+/// 卡片什么时候关由脚本说了算。
+fn menu_hold(args: &[String]) {
+    let img = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .cloned()
+        .unwrap_or_else(|| format!("{}{}wall_test.jpg", env!("CARGO_MANIFEST_DIR"), std::path::MAIN_SEPARATOR_STR));
+    let k = unsafe { GetDpiForSystem() } as f64 / 96.0;
+    xsee_host::job::init_com();
+    let Ok(t) = xsee_host::job::make(&img, xsee_host::THUMB_TIER.0, xsee_host::THUMB_TIER.1) else {
+        eprintln!("decode failed: {img}");
+        return;
+    };
+    // 卡片那一格：150×104 的框里只缩不放（和线上一样的算法）
+    let s0 = ((150.0 * k / t.img.w as f64).min(104.0 * k / t.img.h as f64)).min(1.0);
+    let bx = (
+        ((t.img.w as f64 * s0).round() as i32).max(1),
+        ((t.img.h as f64 * s0).round() as i32).max(1),
+    );
+    xsee_host::floatwin::spawn(&img, t.img, k, POINT { x: 900, y: 520 }, bx);
+    eprintln!("float up, holding");
+    let mut msg = MSG::default();
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if r.0 <= 0 {
+            break;
+        }
+        unsafe {
+            let _ = DispatchMessageW(&msg);
+        }
+    }
 }
 
 fn yes(on: bool) -> &'static str {

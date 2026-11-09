@@ -353,9 +353,15 @@ impl Check3 {
     }
 }
 
-/// 勾选框的边长（设计 13，按下限钳制）。小控件按半高钳制圆角，不被 12 圆角吃掉。
+/// 勾选框边长的封顶值（设计像素）。历史上皮肤把 `g.check` 写到 18，屏幕上
+/// 比同一行的文件夹图标（约 11）还大一圈（他 2026-11-09 点的分类页那枚）；
+/// 全软件勾选框统一收到这一档——不超过行内图标，皮肤想更小仍按皮肤走。
+const CHECK_MAX: i32 = 11;
+
+/// 勾选框的边长（设计值，皮肤可调但按 `CHECK_MAX` 封顶）。
+/// 小控件按半高钳制圆角，不被 12 圆角吃掉。
 pub fn check_size(tk: &Tokens) -> i32 {
-    tk.px(crate::theme::visual().check() as f64).max(9)
+    tk.px(crate::theme::visual().check().min(CHECK_MAX) as f64).max(9)
 }
 
 /// 勾选框方框：靠行首、垂直居中。
@@ -666,12 +672,12 @@ mod tests {
     #[test]
     fn check_size_centers_in_all_tree_row_heights() {
         let tk = Tokens::new(1.0);
-        assert_eq!(check_size(&tk), 13, "100% 下勾选框边长是设计 13");
+        assert_eq!(check_size(&tk), 11, "100% 下勾选框边长是设计 11（与行内图标同档）");
         for h in [28, 32, 36] {
             let r = row(0, 0, 240, h);
             let b = check_box(r, &tk);
-            assert_eq!(b.bottom - b.top, 13, "行高 {h} 也要保持 13dp");
-            assert_eq!(b.right - b.left, 13);
+            assert_eq!(b.bottom - b.top, 11, "行高 {h} 也要保持 11dp");
+            assert_eq!(b.right - b.left, 11);
             assert!(b.top >= r.top && b.bottom <= r.bottom, "行高 {h}：方框越界");
             let up = b.top - r.top;
             let down = r.bottom - b.bottom;

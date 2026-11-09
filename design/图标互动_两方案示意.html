@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>栏上图标 · 鼠标互动两方案</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#23262b; color:#cfd3da; font:13px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif; padding:18px 22px; }
+  h1 { font-size:15px; font-weight:600; color:#e8eaee; }
+  .hint { color:#7d838d; font-size:12px; margin:2px 0 14px; }
+  section { margin-bottom:16px; }
+  h2 { font-size:13px; font-weight:600; margin-bottom:6px; }
+  h2 small { font-weight:400; color:#7d838d; margin-left:8px; }
+  .bar { display:inline-flex; gap:2px; padding:5px 8px; border-radius:12px;
+         background:rgba(255,255,255,.055); border:1px solid rgba(255,255,255,.07); }
+  .btn { width:40px; height:36px; border:0; background:none; border-radius:9px;
+         display:flex; align-items:center; justify-content:center; cursor:pointer; }
+  .btn svg { width:21px; height:21px; stroke:#cfd3da; fill:none; stroke-width:2;
+             stroke-linecap:round; stroke-linejoin:round; }
+  .note { color:#7d838d; font-size:12px; margin-top:5px; }
+  .note b { color:#aab0ba; font-weight:600; }
+
+  /* 现状：悬停放大 1.18 + 变主题色 */
+  #now .btn svg { transition:transform .15s ease-out, stroke .15s ease-out; }
+  #now .btn:hover svg { transform:scale(1.18); stroke:#e8833a; }
+
+  /* 方案一 磁吸浮起：图标朝鼠标方向被吸过去（±3px），上浮 2px 带投影 */
+  #mag .btn svg { transition:stroke .15s ease-out, filter .15s ease-out; }
+  #mag .btn:hover svg { stroke:#e8833a; filter:drop-shadow(0 3px 4px rgba(0,0,0,.45)); }
+  #mag .btn svg { will-change:transform; }
+
+  /* 方案二 果冻按压：悬停微大 1.06，按下压扁，松手弹簧过冲回位 */
+  #jelly .btn svg { transition:transform .12s ease-out, stroke .12s ease-out; transform-origin:50% 80%; }
+  #jelly .btn:hover svg { transform:scale(1.06); stroke:#e8833a; }
+  #jelly .btn.down svg { transform:scale(1.18,.82); transition-duration:.07s; }
+</style>
+</head>
+<body>
+<h1>栏上图标 · 鼠标互动两方案</h1>
+<div class="hint">鼠标悬停、按住图标直接试；第一排是现状，用来对比。</div>
+
+<section>
+  <h2>现状 <small>悬停放大 1.18× + 变主题色</small></h2>
+  <div class="bar" id="now"></div>
+</section>
+
+<section>
+  <h2>方案一 · 磁吸浮起 <small>图标被鼠标吸着走，松开弹回</small></h2>
+  <div class="bar" id="mag"></div>
+  <div class="note">跟随：钮内偏移 ×0.25，上限 <b>±3px</b>；上浮 <b>2px</b> + 投影；回弹 <b>220ms</b> 带过冲。放大取消，颜色照旧变主题色。</div>
+</section>
+
+<section>
+  <h2>方案二 · 果冻按压 <small>按下压扁，松手弹回来</small></h2>
+  <div class="bar" id="jelly"></div>
+  <div class="note">悬停仅 <b>1.06×</b>；按下 <b>横向 1.18 / 纵向 0.82</b>（70ms）；松手弹簧 <b>380ms</b> 过冲两次归位。支点在图标底部，像被按在栏上。</div>
+</section>
+
+<script>
+const PATHS = [
+ "M 17.97 4.29 A 2 2 0 0 1 21 6 V 18 A 2 2 0 0 1 17.97 19.71 L 7.97 13.72 A 2 2 0 0 1 7.97 10.28 z M 3 20 V 4",
+ "M 21 4 V 20 M 6.03 4.29 A 2 2 0 0 0 3 6 V 18 A 2 2 0 0 0 6.03 19.71 L 16.03 13.72 A 2 2 0 0 0 16.03 10.28 z",
+ "M 5 12 L 12 5 L 19 12 M 12 19 V 5",
+ "M 21 21 L 16.66 16.66 M 3 11 A 8 8 0 1 0 19 11 A 8 8 0 1 0 3 11",
+ "M 12 3 H 5 A 2 2 0 0 0 3 5 V 19 A 2 2 0 0 0 5 21 H 19 A 2 2 0 0 0 21 19 V 12 M 18.38 2.62 A 1 1 0 0 1 21.38 5.62 L 12.36 14.64 A 2 2 0 0 1 11.51 15.14 L 8.64 15.98 A 0.5 0.5 0 0 1 8.02 15.36 L 8.86 12.49 A 2 2 0 0 1 9.36 11.64 z",
+ "M 2 9 V 5 A 2 2 0 0 1 4 3 H 7.9 A 2 2 0 0 1 9.59 3.9 L 10.4 5.1 A 2 2 0 0 0 12.07 6 H 20 A 2 2 0 0 1 22 8 V 18 A 2 2 0 0 1 20 20 H 4 A 2 2 0 0 1 2 18 V 17 M 2 13 H 12 M 9 16 L 12 13 L 9 10",
+ "M 10 8 H 20 A 2 2 0 0 1 22 10 V 20 A 2 2 0 0 1 20 22 H 10 A 2 2 0 0 1 8 20 V 10 A 2 2 0 0 1 10 8 Z M 4 16 C 2.9 16 2 15.1 2 14 V 4 C 2 2.9 2.9 2 4 2 H 14 C 15.1 2 16 2.9 16 4",
+ "M 10 11 V 17 M 14 11 V 17 M 19 6 V 20 A 2 2 0 0 1 17 22 H 7 A 2 2 0 0 1 5 20 V 6 M 3 6 H 21 M 8 6 V 4 A 2 2 0 0 1 10 2 H 14 A 2 2 0 0 1 16 4 V 6",
+ "M 2 12 A 10 10 0 1 0 22 12 A 10 10 0 1 0 2 12 M 12 16 V 12 M 12 8 H 12.01",
+ "M 12 22 A 1 1 0 0 1 12 2 A 10 9 0 0 1 22 11 A 5 5 0 0 1 17 16 H 14.75 A 1.75 1.75 0 0 0 13.35 18.8 L 13.65 19.2 A 1.75 1.75 0 0 1 12.25 22 z"
+];
+const NAMES = ["上一文件夹","下一文件夹","上一层","查找","编辑","移到","复制到","删除","属性","外观"];
+function fill(id){
+  const bar = document.getElementById(id);
+  PATHS.forEach((d,i)=>{
+    const b = document.createElement("button");
+    b.className = "btn"; b.title = NAMES[i];
+    b.innerHTML = `<svg viewBox="0 0 24 24"><path d="${d}"/></svg>`;
+    bar.appendChild(b);
+  });
+}
+["now","mag","jelly"].forEach(fill);
+
+/* 方案一：磁吸。指针在钮内移动，图标朝指针方向跟 1/4，钳到 ±3px，再上浮 2px。 */
+document.querySelectorAll("#mag .btn").forEach(b=>{
+  const svg = b.querySelector("svg");
+  b.addEventListener("pointermove", e=>{
+    const r = b.getBoundingClientRect();
+    let dx = (e.clientX - (r.left + r.width/2)) * .25;
+    let dy = (e.clientY - (r.top + r.height/2)) * .25;
+    dx = Math.max(-3, Math.min(3, dx));
+    dy = Math.max(-3, Math.min(3, dy));
+    svg.style.transition = "stroke .15s ease-out, filter .15s ease-out";
+    svg.style.transform = `translate(${dx}px,${dy - 2}px)`;
+  });
+  b.addEventListener("pointerleave", ()=>{
+    svg.style.transition = "transform .22s cubic-bezier(.34,1.56,.64,1), stroke .15s ease-out, filter .15s ease-out";
+    svg.style.transform = "";
+  });
+});
+
+/* 方案二：果冻。按下压扁；松手用 WAAPI 播一段两次过冲的弹簧。 */
+document.querySelectorAll("#jelly .btn").forEach(b=>{
+  const svg = b.querySelector("svg");
+  b.addEventListener("pointerdown", ()=>{ b.classList.add("down"); svg.getAnimations().forEach(a=>a.cancel()); });
+  const release = ()=>{
+    if (!b.classList.contains("down")) return;
+    b.classList.remove("down");
+    svg.animate([
+      { transform:"scale(1.18,.82)", offset:0 },
+      { transform:"scale(.9,1.1)",   offset:.35 },
+      { transform:"scale(1.05,.95)", offset:.65 },
+      { transform:"scale(1,1)",      offset:1 }
+    ], { duration:380, easing:"ease-out" });
+  };
+  b.addEventListener("pointerup", release);
+  b.addEventListener("pointerleave", release);
+});
+</script>
+</body>
+</html>

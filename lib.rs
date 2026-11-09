@@ -15,6 +15,7 @@ pub mod extcmd;
 pub mod fmticon;
 pub mod floatwin;
 pub mod frame;
+pub mod fx;
 pub mod glass;
 pub mod glyphs;
 pub mod hdr;

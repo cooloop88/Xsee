@@ -19,6 +19,7 @@ use windows::core::{PCWSTR, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -61,9 +62,11 @@ pub enum Icon {
     Copy,
     Del,
     Prop,
+    /// 宿主按菜单命令号取的那一枚字形（右键菜单搬上来的按钮用这一支）。
+    Ctx(usize),
 }
 
-pub type IconFn = unsafe fn(HDC, Icon, i32, i32, i32, u32, u32);
+pub type IconFn = unsafe fn(HDC, Icon, i32, i32, i32, i32, u32, u32);
 
 static ICON_FN: AtomicUsize = AtomicUsize::new(0);
 
@@ -79,6 +82,8 @@ pub enum Act {
     Leave,
     Full,
     Do(Cmd),
+    /// 直接派一条宿主菜单命令号（大图底坞把右键菜单搬上来的那几枚用这一支）。
+    DoCtx(usize),
 }
 
 /// 工具条按钮的动作种类。能自己办的自己办，办不了的变成 Cmd。
@@ -92,6 +97,8 @@ enum K {
     Actual,
     Big,
     Refresh,
+    /// 宿主菜单命令号：查看器自己办不了，原样交给宿主（右键菜单搬上来的那几枚）。
+    Ctx(usize),
     C(Cmd),
 }
 
@@ -107,21 +114,28 @@ use Cmd as C;
 use K::C as KC;
 
 /// 第一行是查看器主工具条，第二行是"上一级 + 视图方式 + 工具"。
+/// 大图底坞只留文件操作与缩放这类单张能干的事（他 2026-11-09 定）：
+/// 浏览/打开/幻灯显示/大图/属性撤掉，右键菜单里的功能搬上来，已有的项不重复。
 const BTNS: &[Btn] = &[
-    Btn { label: "浏览", row: 0, k: KC(C::Browse), sep: false, icon: Icon::Browse },
-    Btn { label: "打开", row: 0, k: KC(C::Open), sep: false, icon: Icon::Open },
-    Btn { label: "上一个", row: 0, k: K::Prev, sep: true, icon: Icon::Prev },
+    Btn { label: "上一个", row: 0, k: K::Prev, sep: false, icon: Icon::Prev },
     Btn { label: "下一个", row: 0, k: K::Next, sep: false, icon: Icon::Next },
-    Btn { label: "幻灯显示", row: 0, k: KC(C::Slide), sep: true, icon: Icon::Slide },
     Btn { label: "缩小", row: 0, k: K::ZoomOut, sep: true, icon: Icon::ZoomOut },
     Btn { label: "放大", row: 0, k: K::ZoomIn, sep: false, icon: Icon::ZoomIn },
-    Btn { label: "大图", row: 0, k: K::Big, sep: false, icon: Icon::Big },
-    Btn { label: "刷新", row: 0, k: K::Refresh, sep: false, icon: Icon::Refresh },
+    Btn { label: "实际大小", row: 0, k: K::Actual, sep: false, icon: Icon::Ctx(295) },
+    Btn { label: "适应窗口", row: 0, k: K::Fit, sep: false, icon: Icon::Ctx(296) },
+    Btn { label: "锁定缩放", row: 0, k: K::Ctx(297), sep: false, icon: Icon::Ctx(297) },
+    Btn { label: "刷新", row: 0, k: K::Refresh, sep: true, icon: Icon::Refresh },
     Btn { label: "编辑", row: 0, k: KC(C::Edit), sep: true, icon: Icon::Edit },
     Btn { label: "移到", row: 0, k: KC(C::MoveTo), sep: false, icon: Icon::Move },
     Btn { label: "复制到", row: 0, k: KC(C::CopyTo), sep: false, icon: Icon::Copy },
     Btn { label: "删除", row: 0, k: KC(C::Delete), sep: false, icon: Icon::Del },
-    Btn { label: "属性", row: 0, k: KC(C::Prop), sep: true, icon: Icon::Prop },
+    Btn { label: "剪切", row: 0, k: K::Ctx(271), sep: true, icon: Icon::Ctx(271) },
+    Btn { label: "复制", row: 0, k: K::Ctx(272), sep: false, icon: Icon::Ctx(272) },
+    Btn { label: "粘贴", row: 0, k: K::Ctx(270), sep: false, icon: Icon::Ctx(270) },
+    Btn { label: "参考图", row: 0, k: K::Ctx(347), sep: true, icon: Icon::Ctx(347) },
+    Btn { label: "以图搜图", row: 0, k: K::Ctx(317), sep: false, icon: Icon::Ctx(317) },
+    Btn { label: "格式转换", row: 0, k: K::Ctx(275), sep: false, icon: Icon::Ctx(275) },
+    Btn { label: "复制路径", row: 0, k: K::Ctx(333), sep: false, icon: Icon::Ctx(333) },
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -931,16 +945,18 @@ fn zones(rc: RECT) -> Zones {
         bottom: dock_bottom,
     };
     // 画布中间那一块：左右各让一条缝；上下用**同一个**缝值 `g_b`——上边贴着
-    // 客户区顶（窗口态没有上栏，标题条在客户区外），下边贴着底坞上缘。
-    // 以前上边多让了「一条工具坞 + 两条缝」，图看上去离上栏远、离下栏近；
-    // 现在 `area.top = rc.top + g_b`、`area.bottom = bar1.top - g_b`，两头的
-    // 缝一致，`Fit` 又是在这块对称区域里居中，所以上下留白天然相等。
+    // 顶栏的下缘（`e_t + bar_h + g_t`，和编辑窗画布 `wall_t` 同一条式子），
+    // 下边贴着底坞上缘。以前上边只让了一条缝 `g_b`，图会从顶栏底下穿出去顶到
+    // 客户区/屏幕顶；现在和编辑窗的画布起点逐像素对齐。
+    let e_t = l.top.edge_px(k, m);
+    let g_t = l.top.gap_px(k, m);
+    let wall_t = rc.top + e_t + l.top.h_px(k, h) + g_t;
     let wall_b = bar1.top - g_b;
     let area = RECT {
         left: rc.left + m,
-        top: rc.top + g_b,
+        top: wall_t,
         right: (rc.right - m).max(rc.left + m + 1),
-        bottom: wall_b.max(rc.top + g_b + 1),
+        bottom: wall_b.max(wall_t + 1),
     };
     Zones { bar0: none, bar1, status: none, area }
 }
@@ -980,6 +996,10 @@ pub fn set_wall_bg(on: bool) {
     WALL_BG.store(on, Ordering::SeqCst);
 }
 
+fn wall_bg() -> bool {
+    WALL_BG.load(Ordering::SeqCst)
+}
+
 /// 指针出了宿主窗：大图态亮着的那颗按钮、指着的那枚箭头都收回去，
 /// 收走走各自已有的补间（悬停淡出、箭头滑出）。宿主的 WM_MOUSELEAVE 转进来。
 pub fn leave() {
@@ -989,6 +1009,10 @@ pub fn leave() {
         if let Some(c) = g.as_mut() {
             if c.hot != usize::MAX {
                 c.hot = usize::MAX;
+                need = true;
+            }
+            // 指针出了窗，果冻那枚不能一直扁着。
+            if c.zoom.release() {
                 need = true;
             }
             if c.nav != 0 {
@@ -1931,7 +1955,7 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
             // 放大 + 头顶那枚名字气泡全部交给 iconzoom：这里只报静止方块在哪、这一枚叫
             // 什么、压没压着，接口回这一帧该用的方块。进度记在 Ctl 的那枚 Sheet 里，
             // 所以每一枚单独取一次短锁——画的时候不长期握着它。
-            let (gx, gy, gz) = {
+            let (gx, gy, gw, gh) = {
                 let mut g = app().lock().unwrap();
                 match g.as_mut() {
                     Some(c) => {
@@ -1958,11 +1982,12 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
                         (br.left + br.right - isz) / 2,
                         (br.top + br.bottom - isz) / 2,
                         isz,
+                        isz,
                     ),
                 }
             };
             let f: IconFn = std::mem::transmute::<usize, IconFn>(painter);
-            f(hdc, b.icon, gx, gy, gz, iic, bg);
+            f(hdc, b.icon, gx, gy, gw, gh, iic, bg);
         } else {
             txt(hdc, &br, b.label, fg, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
@@ -2186,8 +2211,13 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
     // 缝，只铺 `area` 会在窗边留一圈壁纸色（左右约 14px、底下整条），那圈异色带看着
     // 就是多出来的一圈框；底坞又正好浮在这条带子上，读成"四周留白、浮起"
     // （他 2026-11-06 报的回退）。铺满客户区，边到边一个色，底坞和主页面一样贴底。
-    if !live {
+    if !live && !wall_bg() {
         // 第 6 色：查看窗图片四周统一读 `sf.blank`；没设就还是 `grid`。
+        // 宿主已经把整窗地面铺好（`WALL_BG`）时不再重刷——否则会把先画好的
+        // 顶栏 / 底坞整片擦掉。全屏也走这一条：那一屏的底是宿主铺的纯黑
+        // （`FULL` 那一路），以前这里以 `fullscreen()` 为由再刷一层空白区色，
+        // 结果 `grid` / `sf.blank` 把纯黑盖掉，全屏反而比主页亮一档
+        // （他 2026-11-09 定：全屏保持纯黑）。
         crate::glass::blank(hdc, &rc, &s, s.surface(Surface::Grid));
     }
     let (
@@ -2230,6 +2260,10 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
         )
     };
     let a = z.area;
+    // 图（含放大后超出画布的那部分、1:1 锐块、框选线）一律裁在画布净区里，
+    // 和编辑窗画布同一道边界：上/下栏和左右栏都不许被图顶穿。
+    let saved = SaveDC(hdc);
+    let _ = IntersectClipRect(hdc, a.left, a.top, a.right, a.bottom);
     let aw = (a.right - a.left) as f64;
     let ah = (a.bottom - a.top) as f64;
     let (nw, nh) = base_size(&view);
@@ -2331,6 +2365,7 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
             c.last_img = img;
         }
     }
+    let _ = RestoreDC(hdc, saved);
 }
 
 /// 浮条落位还差多少：进的时候从外面滑进来，退的时候往外收。
@@ -2390,8 +2425,10 @@ unsafe fn paint_face(hdc: HDC, rc: RECT, live: bool) {
         let nb = BTNS.len();
         c.ui.controls.retain(|ctl| ctl.id >= nb);
     }
-    paint_image(hdc, rc, &z, live);
+    // 底坞先画、图后画：图和编辑窗一样压在最上层（仍裁在净区里），
+    // 底坞那道落影不会再把图片下沿蒙暗。
     if fullscreen() {
+        paint_image(hdc, rc, &z, live);
         paint_nav(hdc, &z);
     } else {
         // 底坞从下面升上来——和主页面进场同一档。
@@ -2403,6 +2440,7 @@ unsafe fn paint_face(hdc: HDC, rc: RECT, live: bool) {
             bottom: r.bottom + dy,
         };
         paint_bar(hdc, 0, shift(z.bar1, 0, off), &rc);
+        paint_image(hdc, rc, &z, live);
     }
     // 名字气泡最后画：底坞、导航钮的气泡要压在整张图、栏之上。
     if let Some(c) = app().lock().unwrap().as_ref() {
@@ -2518,6 +2556,8 @@ fn run(k: K) -> Act {
             show(current());
             Act::Nothing
         }
+        // 右键菜单搬上来的那几枚：查看器管不了，命令号原样交回宿主。
+        K::Ctx(id) => Act::DoCtx(id),
         K::C(c) => Act::Do(c),
     }
 }
@@ -2832,12 +2872,27 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             {
                 let mut g = app().lock().unwrap();
                 if let Some(c) = g.as_mut() {
+                    // 磁吸那档按指针到图标中心的偏移跟手，坐标每一下都报给同一枚接口。
+                    c.zoom.set_pt(x, y);
+                    // 左键已经松了（在别处松的手）：果冻那枚不能一直扁着。
+                    if wparam.0 & MK_LBUTTON.0 as usize == 0 && c.zoom.release() {
+                        need = true;
+                        van = true;
+                    }
                     if c.hot != hot {
                         c.hot = hot;
                         // 先把这一枚挂上"要放大"那一档，节拍第一次问 busy 才看得见有人在走。
                         if hot != usize::MAX {
                             c.zoom.arm(iconzoom::key(iconzoom::GRP_VDOCK, hot as u64));
                         }
+                        need = true;
+                        van = true;
+                    }
+                    // 磁吸/倾斜/橡皮筋跟手：指针在同一枚上挪动也要重画，图标才跟得住；
+                    // 橡皮筋按住拖动时悬停目标可能已经滑出命中区，手里揪着的那枚也算。
+                    if iconzoom::tracks_pt()
+                        && (hot != usize::MAX || c.zoom.dragging())
+                    {
                         need = true;
                         van = true;
                     }
@@ -2895,6 +2950,12 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             };
             if let Some(i) = hit {
                 if let Some(b) = BTNS.get(i) {
+                    // 按下就把这一枚按住再办事：按压回馈所有档共用（果冻那档自己压得更重）。
+                    if let Some(c) = app().lock().unwrap().as_mut() {
+                        c.zoom
+                            .press(iconzoom::key(iconzoom::GRP_VDOCK, i as u64), x, y);
+                    }
+                    start_vanim();
                     return run(b.k);
                 }
                 return Act::Nothing;
@@ -2952,6 +3013,20 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             }
             unsafe {
                 let _ = ReleaseCapture();
+            }
+            // 果冻按压 / 橡皮筋：松手让被按的那一枚晃回去（别的档恒 false）。
+            // 橡皮筋按"松手这一刻"的指针算揪出去多远，先把最后位置报进去。
+            let squashed = app()
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map(|c| {
+                    c.zoom.set_pt(x, y);
+                    c.zoom.release()
+                })
+                .unwrap_or(false);
+            if squashed {
+                start_vanim();
             }
             if zoom {
                 zoom_to_sel();

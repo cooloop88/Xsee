@@ -730,7 +730,7 @@ pub struct Visual {
     /// 悬停仍不铺底。缺省 1，与现在的观感一致。
     pub sel_bg_mode: Option<i32>,
     /// 右栏四枚页签的画法：0 = 现状（干净版式是下划线选中、老版式是色块），
-    /// 1 = 主题色实底块，2 = 栏同色浮卡，3 = 极简竖分隔 + 主题色字。
+    /// 1 = 主题色实底块，2 = 栏同色浮卡。
     /// 缺省 0，老皮肤不写这一行时逐像素保持原样。
     pub tab_style: Option<i32>,
 }
@@ -969,7 +969,7 @@ static VISUAL_KEYS: [VKey; 46] = [
     VKey { group: "配色", key: "sf.blank_mode", cn: "空白区贴图缩放（0平铺 / 1拉伸 / 2居中）", kind: VKind::Int, def: VVal::I(0) },
     VKey { group: "配色", key: "sf.hair", cn: "四栏细边框色（不设则自动派生）", kind: VKind::Color, def: VVal::C(0x000000) },
     VKey { group: "状态", key: "sf.sel_bg_mode", cn: "选中底（0不画 1主题色 2与栏同色）", kind: VKind::Int, def: VVal::I(1) },
-    VKey { group: "状态", key: "sf.tab_style", cn: "右栏页签样式（现状/实底/浮卡/极简）", kind: VKind::Int, def: VVal::I(0) },
+    VKey { group: "状态", key: "sf.tab_style", cn: "右栏页签样式（现状/实底/浮卡）", kind: VKind::Int, def: VVal::I(0) },
 ];
 
 /// 设置界面用的完整键表。分组顺序：排版 / 颜色 / 表面 / 几何 / 状态。
@@ -1141,7 +1141,7 @@ fn visual_apply(v: &mut Visual, key: &str, s: &str) {
         "sf.blank_mode" => v.blank_mode = i32_range(s, 0, 2),
         "sf.hair" => v.hair = parse_hex(s).ok().filter(|c| *c != 0),
         "sf.sel_bg_mode" => v.sel_bg_mode = i32_range(s, 0, 2),
-        "sf.tab_style" => v.tab_style = i32_range(s, 0, 3),
+        "sf.tab_style" => v.tab_style = i32_range(s, 0, 2),
         _ => {}
     }
 }
@@ -1347,7 +1347,9 @@ impl Look {
         };
         if text.trim().is_empty() {
             if skin == builtin_name() {
-                look_from_text(BUILTIN_LOOK)
+                // 内置那一套的字体与视觉参数和颜色写在同一个 builtin.skin 里，
+                // 不再另存一份 look 文件；两者永远同步。
+                look_from_text(BUILTIN_SKIN)
             } else {
                 Look::default()
             }
@@ -2313,11 +2315,8 @@ static REG: std::sync::OnceLock<std::sync::Mutex<Registry>> = std::sync::OnceLoc
 
 /// 出厂自带的一套默认配色。分发包可以只有一个 exe：两处皮肤目录都没有时，
 /// 界面也有一整套完整的颜色可穿。盘上要是也有同名的一套，以盘上的为准。
+/// 字体字号与视觉参数也在这张文件里，`Look::of` 读的就是它。
 const BUILTIN_SKIN: &str = include_str!("builtin.skin");
-
-/// 内置那套自带的字（字体与每块字号）。它盘上没有 .skin 文件，所以这几行编译在 exe 里，
-/// 出厂看到的就是集成进来的这张脸。
-const BUILTIN_LOOK: &str = include_str!("builtin_look.tsv");
 
 /// 内置皮肤叫什么，从它自己的 name= 读，不在别处再抄一份。
 fn builtin_name() -> &'static str {
@@ -2325,9 +2324,10 @@ fn builtin_name() -> &'static str {
     N.get_or_init(|| parse(BUILTIN_SKIN).name)
 }
 
-/// 出厂默认的工具栏图标库（见 glyphs::all()）。没有 appearance.tsv 时用它，
-/// 和内置配色凑成一整套外观；盘上有偏好文件就照文件来。
-pub const DEFAULT_LAYOUT: &str = "lucide";
+/// 出厂默认的工具栏图标库（见 glyphs::all()）。没写过偏好就用它：
+/// 当前使用的那套 Phosphor 粗（key `ph_bold`），和内置皮肤凑成一整套外观。
+/// 图标文件同时编译进 exe（glyphs::BUILTIN_ICONS），单 exe 分发也有完整的一套。
+pub const DEFAULT_LAYOUT: &str = "ph_bold";
 
 fn registry() -> &'static std::sync::Mutex<Registry> {
     REG.get_or_init(|| std::sync::Mutex::new(scan()))
@@ -2556,9 +2556,10 @@ pub fn ui_get(name: &str) -> Option<String> {
     pref_str(name)
 }
 
-/// 读一条开关（REG_DWORD）。没这条键、类型不对都退缺省。
-/// 大图、编辑两个窗口不在同一个进程里，工具栏的摆法只认注册表这一个来源。
-pub fn ui_flag(name: &str, def: bool) -> bool {
+/// 读一条数（REG_DWORD）。没这条键、类型不对都退缺省。
+/// 大图、编辑两个窗口不在同一个进程里，这类偏好只认注册表这一个来源；
+/// 独立入口启动后第一次用时现读，不吃主窗启动时缓存的那份。
+pub fn ui_num(name: &str, def: u32) -> u32 {
     unsafe {
         let key = wide_z(UI_KEY);
         let mut hk = HKEY::default();
@@ -2581,9 +2582,14 @@ pub fn ui_flag(name: &str, def: bool) -> bool {
         if r.0 != 0 || ty != REG_DWORD || sz != 4 {
             def
         } else {
-            v != 0
+            v
         }
     }
+}
+
+/// 读一条开关（REG_DWORD）。没这条键、类型不对都退缺省。
+pub fn ui_flag(name: &str, def: bool) -> bool {
+    ui_num(name, u32::from(def)) != 0
 }
 
 pub fn ui_put(name: &str, val: Option<&str>) {
@@ -3294,11 +3300,14 @@ mod tests {
 
     /// 兼容性底线：2026-10 那批老皮肤文件不带（或只带等于默认值的）`g.*` / `sf.*` /
     /// `st.*` 视觉键。它们读进来必须每一项视觉键都还是默认——外观逐像素不变，
-    /// 老文件不迁移也成立。（影棚暖白带着一行 `g.ctrl_h=28`，值就是默认，照样算没改。）
+    /// 老文件不迁移也成立。
     #[test]
     fn old_skin_files_load_with_default_visual() {
-        // 影棚暖白 / 墨青珊瑚已按用户要求删除，这一档只留出厂皮肤。
-        let old_files = [include_str!("builtin.skin")];
+        // 出厂的 builtin.skin 现在自带整套视觉参数（和当前皮肤同款），不再拿它当
+        // "老文件"样本；这里用一份老格式文本（只有颜色、没有视觉键）兜住这条底线。
+        let old_files = [
+            "name=老皮肤\nstyle=plain\norder=1\nbase=0xe1dcd2\nchrome=0xefebe5\n",
+        ];
         for (i, text) in old_files.iter().enumerate() {
             let l = look_from_text(text);
             for k in visual_keys() {
