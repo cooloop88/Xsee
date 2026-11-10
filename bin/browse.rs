@@ -7279,7 +7279,28 @@ fn sel_as_bar(base: &Theme) -> Theme {
     t
 }
 
-unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
+/// 把 `hole` 从当前裁剪区里挖掉（SaveDC/RestoreDC 的收口归调用方）。
+/// 区域函数吃设备坐标；主后备位图上没有世界变换，客户区坐标就是设备坐标，
+/// `GetClipRgn` 取回的现有裁剪先并进来，原有的裁剪口径一点不丢。
+/// 挖掉的是矩形洞：顶条落地影不许压进缩略图框那一条（他 2026-11-10 报的），
+/// 影的烘焙位图不动，只是贴的时候绕开框。
+unsafe fn clip_out(hdc: HDC, hole: &RECT) {
+    let full = CreateRectRgn(-(1 << 19), -(1 << 19), 1 << 19, 1 << 19);
+    let cur = CreateRectRgn(0, 0, 0, 0);
+    let ex = CreateRectRgn(hole.left, hole.top, hole.right, hole.bottom);
+    if GetClipRgn(hdc, cur) == 1 {
+        let _ = CombineRgn(Some(full), Some(cur), Some(ex), RGN_DIFF);
+    } else {
+        let _ = CombineRgn(Some(full), Some(full), Some(ex), RGN_DIFF);
+    }
+    let _ = SelectClipRgn(hdc, Some(full));
+    // SelectClipRgn 内部持有自己的拷贝，三张区域当场归还。
+    let _ = DeleteObject(HGDIOBJ(full.0));
+    let _ = DeleteObject(HGDIOBJ(cur.0));
+    let _ = DeleteObject(HGDIOBJ(ex.0));
+}
+
+unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT, hole: Option<&RECT>) {
     a.zone(theme::Z_MENU);
     let k = s.scale;
     let room = *rc;
@@ -7345,7 +7366,21 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
         // 参数组 B：实底 + 只画朝内那条底边，和左栏/网格相接处不出双线。
         glass::pane_slab_cached(hdc, &g, &pane_top, glass::Sides::BOTTOM, a.face_bg);
     } else {
+        // 落地影挖洞（浏览页传 `hole` = 缩略图框，见 render_into）：影照旧按同一张
+        // 烘焙位图贴，只是把框那一块从裁剪区里绕开——框是和顶条同层的浮片，影压在
+        // 框的上沿会把那条发丝边糊成一段暗带。面和边都画在顶条矩形里，碰不到洞；
+        // 没有洞（大图态/参数组 B）或影已关（lift=0）时原路直画。
+        let kept = hole
+            .filter(|h| h.right > h.left && h.bottom > h.top && pane_top.lift > 0)
+            .map(|h| {
+                let saved = SaveDC(hdc);
+                clip_out(hdc, h);
+                saved
+            });
         glass::pane_clear_cached(hdc, &g, &pane_top, a.face_bg);
+        if let Some(saved) = kept {
+            let _ = RestoreDC(hdc, saved);
+        }
     }
     // 跟顶条同一张面、同一条边（2026-11-07 他点名合并）：☰ 与窗钮直接坐在顶条上，
     // 不再另开一枚胶囊、也不再有自己的底色和外框。
@@ -9245,6 +9280,20 @@ fn detail_head(z: &Zones, s: &Theme) -> RECT {
     }
 }
 
+/// 缩略图框那一圈矩形：网格外扩 2px，详细档把列头一起包进去。`paint_grid`
+/// 描边用的就是它；顶条落地影的挖洞（`paint_title` 的 `hole`）也用它——
+/// 框是和顶条同层的浮片，影不许压在框上，挖洞必须按框的几何来，差 2px
+/// 那条发丝边就还泡在影里。
+fn grid_frame_rect(z: &Zones, detail: bool, s: &Theme) -> RECT {
+    let p2 = (2.0 * s.scale).round() as i32;
+    RECT {
+        left: z.grid.left - p2,
+        top: (if detail { detail_head(z, s).top } else { z.grid.top }) - p2,
+        right: z.gsb.right + p2,
+        bottom: z.grid.bottom + p2,
+    }
+}
+
 /// 缩略图区滚动条的几何：返回（命中带，框线那条竖线的 x）。
 /// 滑块整根落在线内侧，命中带跟着收到线上：`[gsb.left, line_x)` 正好裹住
 /// `[line_x - sb_w, line_x)` 的滑块，不再往右伸出栏外。
@@ -10194,7 +10243,7 @@ unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active:
     // 标签名一律两个字（2026-11-02 他定）：四个标签等分宽度本来就窄，
     // "图片分类""格式转换""以图搜图"四字一挤，字号一大就只剩省略号了。
     let all: [(usize, &str, bool); 4] = [
-        (C_TAB_PV, "预览", a.pane_pv),
+        (C_TAB_PV, "信息", a.pane_pv),
         (C_TAB_ORG, "分类", a.org_open),
         (C_TAB_CONV, "转换", a.conv_open),
         (C_TAB_SEARCH, "搜图", a.search_open),
@@ -10465,7 +10514,7 @@ unsafe fn paint_dock_tabs_styled(
         return;
     }
     let all: [(usize, &str, bool); 4] = [
-        (C_TAB_PV, "预览", a.pane_pv),
+        (C_TAB_PV, "信息", a.pane_pv),
         (C_TAB_ORG, "分类", a.org_open),
         (C_TAB_CONV, "转换", a.conv_open),
         (C_TAB_SEARCH, "搜图", a.search_open),
@@ -12523,7 +12572,9 @@ unsafe fn tree_key(hwnd: HWND, vk: u32) {
 const RAIL_N: usize = 7;
 /// 左栏七枚的标签。展开目标宽度（`rail_open_w`）和落笔读同一份，改字只改这里。
 /// 末尾两枚是「外观」在上、「菜单」在下（菜单原来在上栏右上角，2026-11-07 挪进来）。
-const RAIL_LABS: [&str; RAIL_N] = ["目录树", "图片分类", "批量转换", "预览", "以图搜图", "外观", "菜单"];
+/// 第三枚原来叫「预览」，2026-11-10 他改成「图片信息」——那一格摊开的是文件名/大小/
+/// 尺寸/类型/位深/时间/路径那一列，叫预览名不副实。
+const RAIL_LABS: [&str; RAIL_N] = ["目录树", "图片分类", "批量转换", "图片信息", "以图搜图", "外观", "菜单"];
 /// 图标**方块**到栏左边框的内衬（设计像素）。真正的"图标左缘"是方块里那枚 20 图标
 /// 居中后露出来的墨色边，见 [`rail_ink`]。
 const RAIL_PAD: f64 = 9.0;
@@ -14821,17 +14872,7 @@ unsafe fn paint_grid(
     unclip(hdc, keep7);
     // 列表框那一圈矩形先算出来：详细档要把列头一起包进去（zones 已把网格顶让出一条
     // 列头高），描边仍旧留在函数末尾补，这里要拿它给列头当裁剪。
-    let p2 = (2.0 * s.scale).round() as i32;
-    let fr = RECT {
-        left: g.left - p2,
-        top: (if a.mode == Mode::Detail {
-            detail_head(z, s).top
-        } else {
-            g.top
-        }) - p2,
-        right: z.gsb.right + p2,
-        bottom: g.bottom + p2,
-    };
+    let fr = grid_frame_rect(z, a.mode == Mode::Detail, s);
     let fr_rad = Tokens::new(s.scale).radius(fr.bottom - fr.top);
     if a.mode == Mode::Detail {
         // 列头这条深色带按列表框的圆角裁一遍：不裁它两端是方的，压在左上、右上那两个
@@ -22145,7 +22186,7 @@ unsafe fn paint(hwnd: HWND) {
             let mut g = app().lock().unwrap();
             let s = g.th.clone();
             if xsee_host::viewer::title_h() > 0 {
-                paint_title(mem, &mut g, &s, &rc);
+                paint_title(mem, &mut g, &s, &rc, None);
             }
         }
         xsee_host::viewer::paint(mem, rc);
@@ -22479,7 +22520,7 @@ unsafe fn paint_now(hwnd: HWND) {
         if xsee_host::viewer::title_h() > 0 {
             let mut g = app().lock().unwrap();
             let s = g.th.clone();
-            paint_title(mem, &mut g, &s, &rc);
+            paint_title(mem, &mut g, &s, &rc, None);
         }
         xsee_host::viewer::paint(mem, rc);
         {
@@ -22893,14 +22934,9 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             }
         };
         // 每条边 +2 是安全余量：宁可多铺两像素，也不能在影的尾巴上留一条暗边。
-        if s.layout.top.float() {
-            push(RECT {
-                left: gcl.left,
-                top: gcl.top,
-                right: gcl.right,
-                bottom: (gcl.top + bl[3] + lift + 2).min(gcl.bottom),
-            });
-        }
+        // 上边那条不再重铺（他 2026-11-10 报的）：顶条的落地影在整窗帧里已经
+        // 挖掉缩略图框那一块，网格里没有影，ScrollDC 搬不出残影，也就不用
+        // 从墙重铺再烘一遍。
         if s.layout.bottom.float() {
             push(RECT {
                 left: gcl.left,
@@ -23137,13 +23173,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 这一帧不重画。画完网格把影按原矩形重贴一遍——用的就是整窗帧同一张环形
     // 烘焙位图（`shadow_clip` 的缓存），只走 AlphaBlend，不经过模糊/合成入口，
     // 所以像素与整窗帧一致，也不会把栏面重新合成一次。
+    // 顶条不在其中：它的影已经不落进网格（paint_title 挖掉缩略图框那一块），
+    // 网格外的那截影没被 ScrollDC 碰过，重贴反而会把影重新糊回框的上沿。
     if only_grid {
         let k = s.scale;
         let tk = Tokens::new(k);
-        if s.layout.top.float() && g.title_rect.right > g.title_rect.left {
-            let rad = s.layout.top.radius_px(k, g.title_rect.bottom - g.title_rect.top, tk.radius_of());
-            glass::body_shadow(mem, &g.title_rect, rad, glass::lift_px(k));
-        }
         if s.layout.left.float() && z.rail.right > z.rail.left {
             let rad = s.layout.left.radius_px(k, z.rail.bottom - z.rail.top, tk.radius_of());
             glass::body_shadow(mem, &z.rail, rad, glass::lift_px(k));
@@ -23237,7 +23271,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         // 下栏最后画压住左右栏。右栏页签字因此不会再被上栏的影糊住。
         if hit_top {
             let t_title = std::time::Instant::now();
-            paint_title(mem, &mut g, &s, &rc);
+            // 顶条落地影的挖洞：缩略图框那一块（`grid_frame_rect`，和 paint_grid
+            // 描边同一份几何）从影里绕开——影落在框上就是把框的上沿糊掉。
+            // 面板段的其余浮片照旧压住影（它们画在上栏之后，是有意为之）。
+            let frame = grid_frame_rect(&z, g.mode == Mode::Detail, &s);
+            paint_title(mem, &mut g, &s, &rc, Some(&frame));
             title_us = t_title.elapsed().as_micros();
             let t_menu = std::time::Instant::now();
             paint_menu_bar(mem, &mut g, &st_menu, &rc);
