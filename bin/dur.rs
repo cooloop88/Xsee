@@ -72,6 +72,7 @@ fn main() {
         println!("出图 {}x{}，原图 {}x{}", v.w, v.h, v.nw, v.nh);
         once("屏幕档落盘(JPEG 编码+写)", || {
             xsee_host::screen::save(&path, &v);
+            xsee_host::cache::batch_shutdown();
             true
         });
     }

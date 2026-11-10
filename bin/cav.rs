@@ -49,6 +49,8 @@ fn verify(paths: &[String], seeds: &[u8]) -> usize {
 }
 
 fn report(tag: &str, prev: &mut u64) {
+    // 验收看的是盘上的账：先把攒着的写干净再数。
+    cache::batch_shutdown();
     let (n, b) = cache::stats();
     println!(
         "{tag:<12} 条数 {n:<6} 数据段 {:>10}（比上一步 +{}）  空洞 {:>10}",

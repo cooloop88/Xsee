@@ -2460,12 +2460,33 @@ pub fn skin_of(name: &str) -> Skin {
         .unwrap_or_else(|| Skin::derive(&HashMap::new()).checked().0)
 }
 
-/// 皮肤目录：设置窗里单独指过就按它；没指过时先看 exe 旁的 skins/（便携包自带皮肤），
-/// 那里没有才用系统目录。只认盘上已经存在的目录——程序不会替使用者去建这个文件夹。
+/// 皮肤目录的探测缓存（他 2026-11-09 定：皮肤只会摆在 exe 旁的 skins\ 或系统目录，
+/// 不落注册表）。本进程第一次用到时依次探一次——exe 旁优先，没有再系统目录——记下
+/// 结论，会话内不再找；哪天缓存的位置不在盘上了（软件挪了窝）就再探一次。两处都
+/// 没有也照常用：穿内置皮肤开窗，等哪天皮肤出现了自然探到。
+static SKIN_DIR_CACHE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 皮肤目录：设置窗里单独指过就按它（相对段按 exe 目录拼回，见 store_dir_pref）；
+/// 没指过走探测缓存。程序不替使用者建这个文件夹，只认盘上已经存在的。
 pub fn skin_dir() -> PathBuf {
     if let Some(p) = pref_str("skins_dir") {
-        return PathBuf::from(p);
+        return load_dir_pref(&p);
     }
+    let mut hit = SKIN_DIR_CACHE.lock().unwrap();
+    if let Some(d) = hit.as_ref() {
+        if d.is_dir() {
+            return d.clone();
+        }
+        // 缓存的位置没了：挪窝了，重探
+        *hit = None;
+    }
+    let d = probe_skin_dir();
+    *hit = Some(d.clone());
+    d
+}
+
+/// 探一遍皮肤目录：exe 旁的 skins/（便携包自带那一套）优先，那里没有用系统目录。
+fn probe_skin_dir() -> PathBuf {
     if let Some(exe) = std::env::current_exe().ok() {
         if let Some(dir) = exe.parent() {
             let side = dir.join("skins");
@@ -2540,7 +2561,7 @@ pub fn set_skin_dir(dir: Option<&std::path::Path>) -> Result<(), String> {
             if !d.is_dir() {
                 return Err("那个文件夹不存在".to_string());
             }
-            pref_put("skins_dir", Some(&d.display().to_string()));
+            pref_put("skins_dir", Some(&store_dir_pref(d)));
         }
         None => pref_put("skins_dir", None),
     }
@@ -2672,11 +2693,41 @@ fn pref_put(name: &str, val: Option<&str>) {
     }
 }
 
+/// 注册表里目录值的存进口径（他 2026-11-09 定：软件自己的目录只有 data 和 skins，
+/// 除系统目录外都在软件所在目录之下，所以注册表里不落绝对路径）。
+/// exe 目录之下的存剩余的相对段；选中的就是 exe 那层本身存 "."（空串会被当成"没记过"）；
+/// 拿不到 exe 目录、或目录在别处（外置盘等）时原样存绝对——那种只能绝对。
+pub fn store_dir_pref(p: &std::path::Path) -> String {
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(base) = exe.parent() {
+            if let Ok(rel) = p.strip_prefix(base) {
+                let s = rel.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+                return if s.is_empty() { ".".to_string() } else { s };
+            }
+        }
+    }
+    p.to_string_lossy().to_string()
+}
+
+/// 与 `store_dir_pref` 成对：相对的按 exe 目录拼回绝对；绝对的照用——
+/// 旧版本写过的绝对记录也走这条口，下次改位置时自然转成相对。
+pub fn load_dir_pref(s: &str) -> PathBuf {
+    let pb = PathBuf::from(s);
+    if pb.is_absolute() {
+        return pb;
+    }
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(base) = exe.parent() {
+            return base.join(pb);
+        }
+    }
+    pb
+}
+
 /// 这套皮肤在盘上的文件。显示名和文件名可以不一样，删除必须按这张表找。
 pub fn skin_path(name: &str) -> Option<PathBuf> {
     registry().lock().unwrap().files.get(name).cloned()
 }
-
 /// 皮肤自带的装饰工艺、菜单次序、是不是默认那一套。覆盖和另存为要照抄这三项。
 pub fn meta_of(name: &str) -> Option<(Style, i32, bool)> {
     let g = registry().lock().unwrap();
@@ -2960,14 +3011,23 @@ impl Theme {
             status: 20,
             row: look.visual.tree_row_h(),
             pane_head_h: 26,
-            cell_w: 154,
+            // 列表档 `box_size()` 给格子宽的兜底值。列宽现在由
+            // `list_col_ws()` 按每列最长名字算，这个值只在不走列宽表的
+            // 老路径上起作用，留小一点免得把收窄的列又顶回去。
+            cell_w: 96,
             cell_h: 145,
             label: 18,
             meta: 14,
-            icon: 26,
+            // 列表/详细两档行内图标。行高直接取 row_icon()（见 `box_size`）：
+            // 图标多大一行就多高。24 比原来的 26 只小一点，但行高从 30 压到
+            // 24，前后两枚文件夹之间那截空白就消掉了，图标不至于跟着缩水。
+            icon: 24,
             // 稿子里卡片之间留 12 的缝
             gap: 12,
-            pad: look.visual.card_pad(),
+            // 列表档内衬：皮肤 `g.card_pad`（16）是给大卡片留的，列表一格
+            // 只是图标 + 名字，16 会让图标离名字太远。这里封顶 4；列宽、
+            // 绘制、命中三处读的是同一份 `th.pad`，列宽按内容自适应后仍自洽。
+            pad: look.visual.card_pad().min(4),
             split: 3,
             font: 13,
             font_sm: 12,

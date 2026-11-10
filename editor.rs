@@ -1,4 +1,4 @@
-﻿#![allow(unsafe_op_in_unsafe_fn)]
+#![allow(unsafe_op_in_unsafe_fn)]
 //! Xsee 图像编辑窗口。菜单/工具条/对话框全部按 skin 自绘，
 //! 像素运算在 crate::edit 里（移植自 nomacs 3.22.4 的同名功能）。
 //!
@@ -17,6 +17,10 @@ use crate::theme::{self, cref, Look, Theme};
 use crate::{edit, encode, glass};
 use image::RgbaImage;
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Dwm::{
@@ -25,15 +29,12 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
-    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-};
+use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -262,6 +263,10 @@ enum PK {
     Balance,
     Bg,
     Exit,
+    /// 文件选择器（打开图像 / 另存为）：内容和输入归 `crate::pick`，壳仍走这一套对话框。
+    Pick,
+    /// 关于：一段说明 + 确定，替代原来的原生消息框。
+    About,
 }
 
 impl PK {
@@ -277,6 +282,8 @@ impl PK {
             PK::Balance => "颜色均衡",
             PK::Bg => "背景颜色",
             PK::Exit => "保存更改",
+            PK::Pick => "选择文件",
+            PK::About => "关于 Xsee",
         }
     }
     fn labels(self) -> &'static [&'static str] {
@@ -290,7 +297,7 @@ impl PK {
             PK::Sharpen => &["半径", "强度"],
             PK::Balance => &["红", "绿", "蓝"],
             PK::Bg => &["红", "绿", "蓝"],
-            PK::Exit => &[],
+            PK::Exit | PK::Pick | PK::About => &[],
         }
     }
     fn steps(self) -> &'static [f64] {
@@ -304,7 +311,7 @@ impl PK {
             PK::Sharpen => &[0.5, 0.1],
             PK::Balance => &[5.0, 5.0, 5.0],
             PK::Bg => &[5.0, 5.0, 5.0],
-            PK::Exit => &[],
+            PK::Exit | PK::Pick | PK::About => &[],
         }
     }
     /// 每一行拖得到的上下限。滑块的头出不了这一档，值也一律夹在它里面。
@@ -319,7 +326,7 @@ impl PK {
             PK::Sharpen => &[(0.0, 10.0), (0.0, 3.0)],
             PK::Balance => &[(-100.0, 100.0), (-100.0, 100.0), (-100.0, 100.0)],
             PK::Bg => &[(0.0, 255.0), (0.0, 255.0), (0.0, 255.0)],
-            PK::Exit => &[],
+            PK::Exit | PK::Pick | PK::About => &[],
         }
     }
     /// 这一页拖滑块时要不要当场把效果算到图上给他看。
@@ -378,6 +385,13 @@ struct Ed {
     bar_font: HFONT,
     /// 工具栏悬停高亮的补间进度（0..1，悬停档 0.14）：进条淡入、离条淡出。
     bar_t: f64,
+    /// 左上角 Xsee 字标这一帧的实际矩形（含右侧分隔线）：鼠标进没进去按它判。
+    brand_rect: RECT,
+    /// 指针正压着字标：进/出各触发一次。
+    brand_hot: bool,
+    /// 字标波浪走了多少秒（0 = 从头开始）；`brand_live` 为假时画静止态。
+    brand_t: f64,
+    brand_live: bool,
     /// 每一枚图标的悬停放大状态（全软件图标共用 xsee_host::iconzoom）。
     /// 名字不叫 `zoom`：那一枚已经是"图片倍率"了，两个都叫 zoom 就读不出谁是谁。
     hover_zoom: crate::iconzoom::Sheet,
@@ -426,6 +440,18 @@ struct Ed {
     dirty: bool,
     /// 调整大小输入框的软件光标可见性（闪烁用）：true 时画竖条、false 时藏起。
     caret_on: bool,
+    /// 文件选择器跟参数框同住一层：内容、输入、命中全在 `crate::pick`，壳仍走 `dlg`。
+    pick: Option<crate::pick::Pick>,
+    /// 选择器的三个回执：窗关掉之后才跑（`finalize_pick` 里，锁外）。
+    pick_hooks: Option<crate::pick::Hooks>,
+    /// 这一下关窗是"确定了"还是"取消了"，决定了 `pick_hooks` 里跑哪一个。
+    pick_close: Option<PickClose>,
+}
+
+/// 选择器关窗时带着的结果。
+enum PickClose {
+    Done(crate::pick::Outcome),
+    Cancel,
 }
 
 fn ed() -> &'static Mutex<Ed> {
@@ -460,6 +486,10 @@ fn ed() -> &'static Mutex<Ed> {
             font_num: HFONT::default(),
             bar_font: HFONT::default(),
             bar_t: 0.0,
+            brand_rect: RECT::default(),
+            brand_hot: false,
+            brand_t: 0.0,
+            brand_live: false,
             hover_zoom: crate::iconzoom::Sheet::default(),
             zoom_hot: crate::iconzoom::NONE,
             zoom_pin: crate::iconzoom::pin_from_env(),
@@ -486,6 +516,9 @@ fn ed() -> &'static Mutex<Ed> {
             notify: None,
             dirty: false,
             caret_on: false,
+            pick: None,
+            pick_hooks: None,
+            pick_close: None,
         })
     })
 }
@@ -1027,7 +1060,7 @@ fn fmt_val(kind: PK, i: usize, v: f64) -> String {
         }
         PK::Balance => format!("{v:+.0}"),
         PK::Bg => format!("{v:.0}"),
-        PK::Exit => String::new(),
+        PK::Exit | PK::Pick | PK::About => String::new(),
     }
 }
 
@@ -1037,6 +1070,8 @@ unsafe fn dlg_rect_for(g: &Ed, l: &Lay, kind: PK) -> RECT {
     let w = (390.0 * k) as i32;
     let h = if kind == PK::Exit {
         (168.0 * k) as i32
+    } else if kind == PK::About {
+        (232.0 * k) as i32
     } else if kind == PK::Resize {
         (218.0 * k) as i32
     } else {
@@ -1060,7 +1095,7 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
         PK::Sharpen => [1.5, 0.6, 0.0],
         PK::Balance => [0.0, 0.0, 0.0],
         PK::Bg => [255.0, 255.0, 255.0],
-        PK::Exit => [0.0; 3],
+        PK::Exit | PK::Pick | PK::About => [0.0; 3],
     };
     let rect = dlg_rect_for(&g, &l, kind);
     g.menu_open = None;
@@ -1070,7 +1105,7 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     g.dlg = Some(Dlg { kind, rect, vals, focus: usize::MAX, buf: String::new(), keep: true, aspect });
     // 记下这一张：拖滑块时的预览都从它身上算，取消就还回它。
     // 关闭询问那一页没有参数也不预览，没必要为此复制一整张图。
-    g.dlg_base = if kind == PK::Exit { None } else { Some(g.img.clone()) };
+    g.dlg_base = if kind == PK::Exit || kind == PK::About { None } else { Some(g.img.clone()) };
     g.dlg_drag = None;
     g.row_drag = None;
     // 开新对话框前撤掉上一轮可能还亮着的输入框光标（含残留定时器）
@@ -1168,7 +1203,7 @@ fn render_param(base: &RgbaImage, d: &Dlg) -> Option<RgbaImage> {
             Some(img)
         }
         PK::Bg => Some(edit::flatten_bg(base, [v[0] as u8, v[1] as u8, v[2] as u8])),
-        PK::Exit => None,
+        PK::Exit | PK::Pick | PK::About => None,
     }
 }
 
@@ -1192,6 +1227,237 @@ unsafe fn close_dlg(g: &mut Ed) {
     if let Some(base) = g.dlg_base.take() {
         g.img = base;
         refresh_dib(g);
+    }
+}
+
+/// 打开文件选择器（打开图像 / 另存为）。壳、标题条、✕ 仍走本窗这套对话框，
+/// 内容和输入归 `crate::pick`；回执在这扇窗关掉之后才跑。
+unsafe fn open_pick(hwnd: HWND, p: crate::pick::Pick, hooks: crate::pick::Hooks) {
+    {
+        let mut g = ed().lock().unwrap();
+        // 一层只放一枚浮层：参数框或另一枚选择器正开着，就不叠第二层。
+        if g.dlg.is_some() {
+            return;
+        }
+        let rc = client(hwnd);
+        let (w, h) = p.size(g.scale);
+        let cx = (rc.left + rc.right) / 2;
+        let cy = (rc.top + rc.bottom) / 2;
+        g.menu_open = None;
+        g.tb_open = None;
+        g.ctx_open = false;
+        g.pick = Some(p);
+        g.pick_hooks = Some(hooks);
+        g.pick_close = None;
+        let rect = RECT { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy + h / 2 };
+        g.dlg = Some(Dlg {
+            kind: PK::Pick,
+            rect,
+            vals: [0.0; 3],
+            focus: usize::MAX,
+            buf: String::new(),
+            keep: false,
+            aspect: 1.0,
+        });
+        g.dlg_base = None;
+        g.dlg_drag = None;
+        g.row_drag = None;
+        caret_stop(&mut g);
+    }
+    place_pick_edits(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// 选择器的原生输入框：该有几只、摆哪儿、框里是什么字，每次输入后对齐一遍。
+/// 建/毁/摆全在锁外做：销毁带焦点的 EDIT 会同步发 EN_KILLFOCUS 回 WM_COMMAND，
+/// 那条路还要再拿这把锁。
+unsafe fn place_pick_edits(hwnd: HWND) {
+    let (want, font, k) = {
+        let g = ed().lock().unwrap();
+        let Some(d) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick) else { return };
+        let Some(p) = g.pick.as_ref() else { return };
+        let top = d.rect.top + crate::refwin::glass_strip(&g.th).h;
+        let want: Vec<(usize, RECT, String)> = p
+            .edit_rects(d.rect, top, g.scale)
+            .into_iter()
+            .map(|(id, r)| (id, r, p.edit_text(id)))
+            .collect();
+        (want, g.font, g.scale)
+    };
+    // 这一场不再需要的框先摘柄、锁外销毁。
+    let stale: Vec<HWND> = {
+        let mut g = ed().lock().unwrap();
+        let Some(p) = g.pick.as_mut() else { return };
+        let ids: Vec<usize> = want.iter().map(|(id, _, _)| *id).collect();
+        let stale: Vec<usize> = p.edits.keys().copied().filter(|id| !ids.contains(id)).collect();
+        stale.into_iter().filter_map(|id| p.edits.remove(&id)).collect()
+    };
+    for h in stale {
+        let _ = DestroyWindow(h);
+    }
+    for (id, r, text) in &want {
+        let have = ed().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(id).copied());
+        let h = match have {
+            Some(h) => h,
+            None => {
+                let spec = crate::ui::field::FieldSpec {
+                    id: *id,
+                    text: text.as_str(),
+                    numeric: false,
+                    max_len: 0,
+                    center: false,
+                };
+                let Some(h) = crate::ui::field::open(hwnd, *r, k, &spec, font) else { continue };
+                let kept = {
+                    let mut g = ed().lock().unwrap();
+                    match g.pick.as_mut() {
+                        Some(p) => {
+                            p.edits.insert(*id, h);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if !kept {
+                    let _ = DestroyWindow(h);
+                    return;
+                }
+                h
+            }
+        };
+        crate::ui::field::place(h, *r, k);
+        if !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+/// 处理一次选择器输入：先把框里的字收进来，再交给 pick，最后把结果写回框。
+/// 所有鼠标/键盘入口都走这一条，输入框和状态不会各说各话。
+unsafe fn pick_do(hwnd: HWND, f: impl FnOnce(&mut crate::pick::Pick, RECT, i32, f64) -> crate::pick::Act) {
+    let (act, texts) = {
+        let mut g = ed().lock().unwrap();
+        let Some((rect, top, k)) = g
+            .dlg
+            .as_ref()
+            .filter(|d| d.kind == PK::Pick)
+            .map(|d| (d.rect, d.rect.top + crate::refwin::glass_strip(&g.th).h, g.scale))
+        else {
+            return;
+        };
+        let Some(p) = g.pick.as_mut() else { return };
+        // 顺序不能反：先收用户的字，动作改完状态后再写回框。反了会把刚打的字盖掉。
+        let _ = p.sync_from_edits();
+        let act = f(p, rect, top, k);
+        let texts: Vec<(usize, String)> =
+            p.edit_rects(rect, top, k).into_iter().map(|(id, _)| (id, p.edit_text(id))).collect();
+        (act, texts)
+    };
+    for (id, text) in texts {
+        let h = ed().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(&id).copied());
+        if let Some(h) = h {
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(h, &mut buf).max(0) as usize;
+            if String::from_utf16_lossy(&buf[..n.min(buf.len())]) != text {
+                let _ = SetWindowTextW(h, &HSTRING::from(text));
+            }
+        }
+    }
+    pick_after(hwnd, act);
+}
+
+/// 选择器一次动作之后的收尾：确定/取消关窗，实时值交给宿主，焦点/捕获照办。
+unsafe fn pick_after(hwnd: HWND, act: crate::pick::Act) {
+    use crate::pick::Act;
+    match act {
+        Act::None => {}
+        Act::Accept => {
+            close_pick(hwnd, true);
+            return;
+        }
+        Act::Cancel => {
+            close_pick(hwnd, false);
+            return;
+        }
+        Act::Live(live) => {
+            let cb = ed().lock().unwrap().pick_hooks.as_ref().and_then(|h| h.live.clone());
+            if let Some(cb) = cb {
+                cb(hwnd, live);
+            }
+        }
+        Act::FocusList => {
+            let _ = SetFocus(Some(hwnd));
+        }
+        Act::Capture => {
+            let _ = SetCapture(hwnd);
+        }
+    }
+    place_pick_edits(hwnd);
+    // 新建文件夹那一档要直接进改名：框建好之后把焦点交过去。
+    let focus = ed().lock().unwrap().pick.as_mut().and_then(|p| p.take_focus());
+    if let Some(id) = focus {
+        let h = ed().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(&id).copied());
+        if let Some(h) = h {
+            let _ = SetFocus(Some(h));
+            let _ = SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// 关选择器。`accept` 为真时把当前选中的结果交给宿主；没有可交的结果（文件名还是空的）
+/// 就不关窗。真正的拆除和回执在 `finalize_pick` 里，所有出口（✕、Esc、确定）走同一条路。
+unsafe fn close_pick(hwnd: HWND, accept: bool) {
+    let out = {
+        let mut g = ed().lock().unwrap();
+        let Some(p) = g.pick.as_mut() else { return };
+        // 点确定时框里最后那几个字也算数。
+        let _ = p.sync_from_edits();
+        if accept { p.outcome() } else { None }
+    };
+    if accept && out.is_none() {
+        return;
+    }
+    {
+        let mut g = ed().lock().unwrap();
+        g.pick_close = Some(match out {
+            Some(o) if accept => PickClose::Done(o),
+            _ => PickClose::Cancel,
+        });
+        close_dlg(&mut g);
+    }
+    finalize_pick(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// 选择器窗已经关掉之后：拆输入框、跑回执。必须在锁外调（销毁 EDIT 会回头要这把锁）。
+/// 还开着就什么都不收拾，所以每个出口顺手调一次也不会误伤。
+unsafe fn finalize_pick(hwnd: HWND) {
+    let (edits, hooks, close) = {
+        let mut g = ed().lock().unwrap();
+        if g.pick.is_some() {
+            return;
+        }
+        let edits: Vec<HWND> =
+            g.pick.take().map(|p| p.edits.into_values().collect()).unwrap_or_default();
+        (edits, g.pick_hooks.take(), g.pick_close.take())
+    };
+    for h in edits {
+        let _ = DestroyWindow(h);
+    }
+    if let Some(mut h) = hooks {
+        match close {
+            Some(PickClose::Done(o)) => {
+                if let Some(f) = h.done.take() {
+                    f(hwnd, o);
+                }
+            }
+            _ => {
+                if let Some(f) = h.cancel.take() {
+                    f(hwnd);
+                }
+            }
+        }
     }
 }
 
@@ -1240,42 +1506,6 @@ unsafe fn load_file(g: &mut Ed, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn save_as_dialog(hwnd: HWND, cur: &Path) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 1024];
-    let name: Vec<u16> = stem(cur).encode_utf16().collect();
-    for (i, c) in name.iter().take(1000).enumerate() {
-        buf[i] = *c;
-    }
-    let filter: Vec<u16> = "图像文件\0*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.gif\0JPEG\0*.jpg;*.jpeg\0PNG\0*.png\0BMP\0*.bmp\0TIFF\0*.tif;*.tiff\0GIF\0*.gif\0\0"
-        .encode_utf16()
-        .collect();
-    let init_dir: Vec<u16> = cur
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrInitialDir: PCWSTR(init_dir.as_ptr()),
-        lpstrTitle: PCWSTR(pw("另存为").as_ptr()),
-        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY,
-        lpstrDefExt: PCWSTR(pw("jpg").as_ptr()),
-        ..Default::default()
-    };
-    if !GetSaveFileNameW(&mut ofn).as_bool() {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
-}
-
 fn save_ext_ok(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
@@ -1285,18 +1515,42 @@ fn save_ext_ok(path: &Path) -> bool {
 
 // 文件对话框是模态的，会泵本窗口消息；持锁弹框必然和 paint 抢同一把锁，
 // 所以先在锁外选路径，再进来保存。
-unsafe fn save_entry(hwnd: HWND, pick: bool) -> bool {
+/// 存盘。`pick` 为真、或当前文件没名字 / 扩展名存不了时，先开自绘选择器问路径；
+/// 拿到路径后在锁外落盘。`close_after` 表示这一趟是关闭询问里的「保存」，
+/// 存成功就接着关窗。
+unsafe fn save_entry(hwnd: HWND, pick: bool, close_after: bool) {
     let cur = ed().lock().unwrap().path.clone();
-    let path = if pick || cur.as_os_str().is_empty() || !save_ext_ok(&cur) {
-        match save_as_dialog(hwnd, &cur) {
-            Some(p) => p,
-            None => return false,
+    if !pick && !cur.as_os_str().is_empty() && save_ext_ok(&cur) {
+        let ok = {
+            let mut g = ed().lock().unwrap();
+            save_to(hwnd, &mut g, cur)
+        };
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        if ok && close_after {
+            begin_close(hwnd);
         }
-    } else {
-        cur
-    };
-    let mut g = ed().lock().unwrap();
-    save_to(hwnd, &mut g, path)
+        return;
+    }
+    let init_dir = cur.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let def_name = if cur.as_os_str().is_empty() { String::new() } else { stem(&cur) };
+    let filters = crate::pick::image_filters(&["jpg", "jpeg", "png", "bmp", "tif", "tiff", "gif"]);
+    let spec = crate::pick::FileSpec::save("另存为", &init_dir, filters, "jpg", &def_name);
+    open_pick(
+        hwnd,
+        crate::pick::Pick::file(spec),
+        crate::pick::Hooks::done(move |hwnd, out| {
+            let crate::pick::Outcome::Paths(v) = out else { return };
+            let Some(p) = v.first() else { return };
+            let ok = unsafe {
+                let mut g = ed().lock().unwrap();
+                save_to(hwnd, &mut g, PathBuf::from(p))
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            if ok && close_after {
+                unsafe { begin_close(hwnd) };
+            }
+        }),
+    );
 }
 
 unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
@@ -1325,29 +1579,6 @@ unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
     }
 }
 
-unsafe fn pick_open_path(hwnd: HWND) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 1024];
-    let filter: Vec<u16> = "图像文件\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.psd;*.heic\0所有文件\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrTitle: PCWSTR(pw("打开图像").as_ptr()),
-        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY,
-        ..Default::default()
-    };
-    if !GetOpenFileNameW(&mut ofn).as_bool() {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
-}
-
 unsafe fn open_path(hwnd: HWND, p: &Path) {
     let mut g = ed().lock().unwrap();
     let _ = load_file(&mut g, p);
@@ -1356,18 +1587,23 @@ unsafe fn open_path(hwnd: HWND, p: &Path) {
 }
 
 unsafe fn request_exit(hwnd: HWND) {
-    let mut g = ed().lock().unwrap();
-    // 参数框还开着就先收掉（预览作废、回到打开框前那张），再问要不要保存。
-    // 不然关闭询问这一页会把没提交的预览定格成工作图，取消后撤销链直接跳档。
-    if g.dlg.is_some() {
-        close_dlg(&mut g);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-    if g.dirty {
+    let dirty = {
+        let mut g = ed().lock().unwrap();
+        // 参数框还开着就先收掉（预览作废、回到打开框前那张），再问要不要保存。
+        // 不然关闭询问这一页会把没提交的预览定格成工作图，取消后撤销链直接跳档。
+        if g.dlg.is_some() {
+            close_dlg(&mut g);
+        }
+        g.dirty
+    };
+    // 选择器若刚被收掉：拆框和回执都在锁外跑。
+    finalize_pick(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    if dirty {
+        let mut g = ed().lock().unwrap();
         open_param(hwnd, &mut g, PK::Exit);
         return;
     }
-    drop(g);
     // 有没保存的改动那一路已经弹了参数框；走到这里当场收。
     begin_close(hwnd);
 }
@@ -1375,14 +1611,30 @@ unsafe fn request_exit(hwnd: HWND) {
 unsafe fn do_command(hwnd: HWND, id: usize) {
     match id {
         M_OPEN => {
-            if let Some(p) = pick_open_path(hwnd) {
-                open_path(hwnd, &p);
-            }
+            let init = ed()
+                .lock()
+                .unwrap()
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let filters = crate::pick::image_filters(&[
+                "jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "webp", "psd", "heic",
+            ]);
+            let spec = crate::pick::FileSpec::open("打开图像", &init, filters, false);
+            open_pick(
+                hwnd,
+                crate::pick::Pick::file(spec),
+                crate::pick::Hooks::done(|hwnd, out| {
+                    let crate::pick::Outcome::Paths(v) = out else { return };
+                    let Some(p) = v.first() else { return };
+                    unsafe { open_path(hwnd, Path::new(p)) };
+                }),
+            );
             return;
         }
         M_SAVE | M_SAVEAS => {
-            save_entry(hwnd, id == M_SAVEAS);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            save_entry(hwnd, id == M_SAVEAS, false);
             return;
         }
         _ => {}
@@ -1507,7 +1759,7 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
         M_HUE => open_param(hwnd, &mut g, PK::Hue),
         M_BALANCE => open_param(hwnd, &mut g, PK::Balance),
         M_BG => open_param(hwnd, &mut g, PK::Bg),
-        M_ABOUT => {}
+        M_ABOUT => open_param(hwnd, &mut g, PK::About),
         _ => {}
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1617,6 +1869,9 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let gfont = g.font;
     let s = th.skin;
     let k = g.scale;
+    // 原生输入框那一记 `WM_CTLCOLOREDIT` 会同步回调，不能回这里抢锁：
+    // 每帧先把这一档配色记进原子缓存，重入时只读那份。
+    crate::ui::field::remember(&s);
     // 玻璃版配色按稿子钉死（glass::pal），不从皮肤推——和主窗四块浮片同一张脸。
     let gp = crate::glass::pal(&s);
     // 地面和主窗同一个口径（`glass::bg_ground`：按皮肤 `sf.bg` 走图片 / 纯色 / 渐变）；
@@ -1667,7 +1922,9 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     // 一整段（含右侧组间分隔线）让给它，标题与读数从它右边起排。
     let u = (((g0.bottom - g0.top) as f64) / (44.0 * k)).clamp(0.75, 1.8);
     let pad_l = th.layout.slots.top.pad(crate::ui::layout::Pad::L, k, (12.0 * u * k).round() as i32);
-    let brand_all = crate::glass::brand(hdc, &th, *g0, pad_l);
+    let brand_all = crate::glass::brand_wave(hdc, &th, *g0, pad_l, g.brand_t, g.brand_live);
+    g.brand_rect = brand_all.1;
+    let brand_all = brand_all.0;
     let tx0 = g0.left + pad_l + brand_all + (6.0 * k).round() as i32;
     // 右上角三枚窗钮：和主窗一样直接坐在顶条本体上（关闭栏已并进上栏，不再另铺胶囊）。
     // 格子/内衬/缝取 `L.slots.top.item.cap.*`，字形、悬停配色、放大与气泡照主窗那一套。
@@ -2126,7 +2383,12 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         crate::glass::blend(hdc, &tb, st.bar, 210);
         hline(hdc, tb.left, tb.right, tb.bottom - 1, st.edge);
         let txr = RECT { left: dr.left + (12.0 * k) as i32, top: tb.top, right: tb.right - (st.bw + st.pad + (6.0 * k) as i32), bottom: tb.bottom };
-        txt(hdc, &txr, kind.title(), st.ink, g.font_b, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        let title = if kind == PK::Pick {
+            g.pick.as_ref().map(|p| p.title()).unwrap_or_default()
+        } else {
+            kind.title().to_string()
+        };
+        txt(hdc, &txr, &title, st.ink, g.font_b, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         let ty = tb.top + (tb.bottom - tb.top - st.bh) / 2;
         let xr = RECT { left: tb.right - st.pad - st.bw, top: ty, right: tb.right - st.pad, bottom: ty + st.bh };
         g.dlg_ui.add_front(D_CLOSE, crate::ui::control::Role::IconButton, crate::ui::control::Variant::Ghost, xr, crate::ui::control::State::default());
@@ -2141,7 +2403,44 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         // 整条标题都登记成可拖（✕ 先登记的，命中轮得到它）
         g.dlg_ui.add_front(D_TITLEBAR, crate::ui::control::Role::Button, crate::ui::control::Variant::Plain, tb, crate::ui::control::State::default());
 
-        if kind == PK::Exit {
+        if kind == PK::Pick {
+            // 内容、按钮、行、滑块全归选择器自己画；壳、标题条、✕ 还是上面这一套。
+            let mut pk = g.pick.take();
+            if let Some(p) = pk.as_mut() {
+                let (f1, f2, pt) = (g.font, g.font_b, g.pt);
+                p.paint(hdc, dr, tb.bottom, &s, k, f1, f2, pt, &mut g.dlg_ui);
+            }
+            g.pick = pk;
+        } else if kind == PK::About {
+            // 一段说明 + 一个确定：原来走原生消息框，现在和别的页同一套皮肤壳。
+            let ver = env!("CARGO_PKG_VERSION");
+            let body = format!(
+                "Xsee 图片编辑器 · 版本 {ver}\n\
+                 窗口全部自绘，配色跟着皮肤走。\n\
+                 \n\
+                 调整大小、旋转、翻转、裁剪；曝光、色调/饱和度、颜色均衡、阈值；\n\
+                 模糊、锐化、消除斑点。\n\
+                 \n\
+                 Ctrl+S 保存，Ctrl+Shift+S 另存为，Ctrl+O 打开另一张图。"
+            );
+            let bh = Tokens::new(k).ctrl_h();
+            txt(
+                hdc,
+                &RECT {
+                    left: dr.left + (18.0 * k) as i32,
+                    top: tb.bottom + (14.0 * k) as i32,
+                    right: dr.right - (18.0 * k) as i32,
+                    bottom: dr.bottom - (14.0 * k) as i32 - bh - (10.0 * k) as i32,
+                },
+                &body,
+                s.ink,
+                g.font,
+                DT_LEFT | DT_WORDBREAK,
+            );
+            let by = dr.bottom - (14.0 * k) as i32 - bh;
+            let bw = (74.0 * k) as i32;
+            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw, top: by, right: dr.right - (16.0 * k) as i32, bottom: by + bh }, D_OK, "确定");
+        } else if kind == PK::Exit {
             txt(hdc, &RECT { left: dr.left + (18.0 * k) as i32, top: tb.bottom + (14.0 * k) as i32, right: dr.right - (18.0 * k) as i32, bottom: tb.bottom + (60.0 * k) as i32 }, "图像已经修改，关闭前要保存吗？", s.ink, g.font, DT_LEFT | DT_WORDBREAK);
             let bw = (86.0 * k) as i32;
             let bh = Tokens::new(k).ctrl_h();
@@ -2264,24 +2563,42 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             return;
         }
     }
+    // 左上角字标：点一下也起一轮波浪（同悬停），并弹出关于对话框。
+    if over(&g.brand_rect, x, y) && g.dlg.is_none() {
+        g.brand_t = 0.0;
+        g.brand_live = true;
+        drop(g);
+        start_vanim(hwnd);
+        do_command(hwnd, M_ABOUT);
+        return;
+    }
     // 对话框优先
     if g.dlg.is_some() {
         let hit = g.dlg_ui.id_at(x, y);
         if let Some(id) = hit {
-            // 保存/放弃要先放锁：保存可能弹模态的文件对话框
+            // 选择器自己的按钮/行：命中 id 原样交回 pick；双击在它里面有含义
+            //（文件夹进去、文件接受），所以这里不看别的闸。
+            if id >= crate::pick::ID_BASE {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                drop(g);
+                pick_do(hwnd, move |p, rect, top, k| {
+                    p.click(rect, top, k, id, x, y, false, ctrl, shift)
+                });
+                return;
+            }
+            // 保存/放弃要先放锁：保存要开选择器问路径
             if id == D_SAVE {
                 close_dlg(&mut g);
                 drop(g);
-                if save_entry(hwnd, false) {
-                    begin_close(hwnd);
-                } else {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                finalize_pick(hwnd);
+                save_entry(hwnd, false, true);
                 return;
             }
             if id == D_DISCARD {
                 close_dlg(&mut g);
                 drop(g);
+                finalize_pick(hwnd);
                 begin_close(hwnd);
                 return;
             }
@@ -2299,7 +2616,14 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 let _ = SetCapture(hwnd);
             }
             handle_dlg(hwnd, &mut g, id);
+            drop(g);
+            // 这一下要是把选择器关了（✕）：拆框和回执都在锁外跑。
+            finalize_pick(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return;
         }
+        drop(g);
+        finalize_pick(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
         return;
     }
@@ -2476,7 +2800,11 @@ unsafe fn handle_dlg(hwnd: HWND, g: &mut Ed, id: usize) {
             g.dlg_drag = None;
             g.row_drag = None;
             if let Some(d) = g.dlg.take() {
-                commit_dlg(g, &d);
+                if d.kind == PK::About {
+                    // 关于页只是读：确定就是关窗，没有可提交的东西。
+                } else {
+                    commit_dlg(g, &d);
+                }
             }
             caret_stop(g);
         }
@@ -2551,6 +2879,17 @@ fn start_vanim(hwnd: HWND) {
                         alive = true;
                     }
                 }
+                // 字标波浪：固定时长的单向时间线，一拍 16ms 往前推。推完这一拍画回
+                // 静止态并摘掉记号；指针还压着也不再重播（稿子里只跳一轮）。
+                let brand_was = e.brand_live && e.brand_t < crate::glass::BRAND_WAVE_DUR;
+                if brand_was {
+                    e.brand_t = (e.brand_t + 0.016).min(crate::glass::BRAND_WAVE_DUR);
+                    if e.brand_t >= crate::glass::BRAND_WAVE_DUR {
+                        e.brand_t = 0.0;
+                        e.brand_live = false;
+                    }
+                    alive = true;
+                }
                 // 图标放大：进度由画的时候推进（iconzoom::hook 里 step），这一拍只问
                 // "还有没有在走的"，要不要继续刷听它。
                 if e.hover_zoom.busy() {
@@ -2574,6 +2913,29 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
     let old = g.pt;
     g.pt = (x, y);
+    // 选择器浮层：悬停高亮和拉框都只认它自己那张命中表，底下画布一并不跟。
+    if g.dlg_drag.is_none() {
+        if let Some((rect, top, k)) = g
+            .dlg
+            .as_ref()
+            .filter(|d| d.kind == PK::Pick)
+            .map(|d| (d.rect, d.rect.top + crate::refwin::glass_strip(&g.th).h, g.scale))
+        {
+            let redraw = match g.pick.as_mut() {
+                Some(p) if p.dragging() => {
+                    let _ = p.drag_move(rect, top, k, x, y);
+                    true
+                }
+                Some(p) => p.mouse_move(rect, top, k, x, y),
+                None => false,
+            };
+            drop(g);
+            if redraw {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return;
+        }
+    }
     // 磁吸那档按指针到图标中心的偏移跟手，坐标每一下都报给同一枚接口。
     g.hover_zoom.set_pt(x, y);
     // 左键已经松了（在别处松的手）：果冻那枚不能一直扁着。
@@ -2599,6 +2961,13 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         }
         dirty = true;
     }
+    // 选择器那几格是真子窗口：框一挪就得跟着挪（不挪会留在旧位置上）。
+    if g.dlg_drag.is_some() && g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick) {
+        drop(g);
+        place_pick_edits(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
     if let Some(i) = g.row_drag {
         slide_to(&mut g, i);
         dirty = true;
@@ -2606,6 +2975,18 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     if let Some((sx, sy)) = g.crop_seed {
         g.crop = Some((sx, sy, x, y));
         dirty = true;
+    }
+    // 左上角字标：指针进入就起一轮波浪（方案 04），移开立刻画回静止态。
+    // 和主窗同一口径：进入从 0 起跑，走完自己收；离开只重画一次。
+    let bhot = g.dlg.is_none() && over(&g.brand_rect, x, y);
+    if bhot != g.brand_hot {
+        g.brand_hot = bhot;
+        g.brand_t = 0.0;
+        g.brand_live = bhot;
+        dirty = true;
+        if bhot {
+            start_vanim(hwnd);
+        }
     }
     // 悬停变化也重画
     let hot = g.tb_ui.hit(x, y).is_some()
@@ -2650,6 +3031,16 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
 
 unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
+    // 选择器里拉滚动条：松手收尾，这一趟只归它自己。
+    if g.pick.as_ref().is_some_and(|p| p.dragging()) {
+        if let Some(p) = g.pick.as_mut() {
+            p.drag_end();
+        }
+        drop(g);
+        let _ = ReleaseCapture();
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
     // 果冻按压 / 橡皮筋：松手让被按的那一枚晃回去（别的档恒 false）。
     // 橡皮筋按"松手这一刻"的指针算揪出去多远，先把最后位置报进去。
     g.hover_zoom.set_pt(x, y);
@@ -2685,6 +3076,21 @@ unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
 /// 改动没保存会先问一句）。栏子、顶条、浮层上的双击照旧当普通按下，不算关闭。
 unsafe fn on_mouse_double(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
+    // 选择器里的双击：文件夹进去、文件直接接受。
+    if let Some(rect) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick).map(|d| d.rect) {
+        if over(&rect, x, y) {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let hit = g.dlg_ui.id_at(x, y).filter(|id| *id >= crate::pick::ID_BASE);
+            drop(g);
+            if let Some(id) = hit {
+                pick_do(hwnd, move |p, rect, top, k| {
+                    p.click(rect, top, k, id, x, y, true, ctrl, shift)
+                });
+            }
+            return;
+        }
+    }
     let l = lay(client(hwnd), &g);
     let inside = g.crop.map(|(x0, y0, x1, y1)| {
         over(
@@ -2780,7 +3186,15 @@ unsafe fn on_char(hwnd: HWND, ch: u32) {
 unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
     // 参数框开着时只认 Esc/Enter：这时 Ctrl+O 会换文件而 dlg_base 还指着旧图，
     // Esc 一还原就把旧图挂在新路径上；Ctrl+S 会把没提交的预览态写盘。
-    let dlg_open = ed().lock().unwrap().dlg.is_some();
+    let (dlg_open, picking) = {
+        let g = ed().lock().unwrap();
+        (g.dlg.is_some(), g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick))
+    };
+    // 选择器：Esc/Enter/方向键/退格/F2 都归它自己判（在框里打字走原生 EDIT，不经过这里）。
+    if picking {
+        pick_do(hwnd, move |p, rect, top, k| p.key(rect, top, k, vk, ctrl, shift));
+        return;
+    }
     if dlg_open && !matches!(vk, 0x1B | 0x0D) {
         return;
     }
@@ -2808,6 +3222,8 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
                 g.crop_mode = false;
                 g.crop = None;
             }
+            drop(g);
+            finalize_pick(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         (0x0D, _, _) => {
@@ -2847,6 +3263,20 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
 
 unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
     let mut g = ed().lock().unwrap();
+    // 选择器浮层是模态的：滚轮落在里面交给自己那几条列表，落在外面也不滚背后的图。
+    if let Some((rect, top, k)) = g
+        .dlg
+        .as_ref()
+        .filter(|d| d.kind == PK::Pick)
+        .map(|d| (d.rect, d.rect.top + crate::refwin::glass_strip(&g.th).h, g.scale))
+    {
+        let changed = over(&rect, x, y) && g.pick.as_mut().is_some_and(|p| p.wheel(rect, top, k, delta));
+        drop(g);
+        if changed {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return;
+    }
     // 光标压在浮着的对话框上时，滚轮不该去动背后的图
     if g.dlg.as_ref().map(|d| over(&d.rect, x, y)).unwrap_or(false) {
         return;
@@ -2952,6 +3382,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             drop(g);
             let pr = &*(lp.0 as *const RECT);
             let _ = SetWindowPos(hwnd, None, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            // 换档后字号变了：选择器那几格照新档重摆一遍。
+            place_pick_edits(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -3067,8 +3499,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_COMMAND => {
-            if (wp.0 >> 16) & 0xffff == 0 {
-                do_command(hwnd, wp.0 & 0xffff);
+            let code = (wp.0 >> 16) & 0xffff;
+            let id = (wp.0 & 0xffff) as usize;
+            // 选择器的原生输入框：每敲一个字收一次，按钮亮暗、行内容都跟着走。
+            if code == 0x0300 && (crate::pick::E_PATH..=crate::pick::E_RENAME).contains(&id) {
+                pick_do(hwnd, |p, _, _, _| p.sync_from_edits());
+            } else if code == 0 {
+                do_command(hwnd, id);
+            }
+            LRESULT(0)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wp.0 as *mut core::ffi::c_void);
+            // 绘制途中原生框会把这条消息同步发回来，那一帧的锁还在同线程手里：
+            // 拿不到锁就用最近一帧记下的皮肤色（同主窗那一条）。
+            match ed().try_lock() {
+                Ok(g) => LRESULT(crate::ui::field::ctlcolor(hdc, &g.th.skin)),
+                Err(_) => LRESULT(crate::ui::field::ctlcolor_cached(hdc)),
+            }
+        }
+        // 别处把捕获拿走（比如切窗）：选择器手里那条滚动条不能再算在拖着。
+        WM_CAPTURECHANGED => {
+            // 这条也可能是本线程持锁里 `ReleaseCapture` 同步回来的，那时锁还在同一个
+            // 线程手上：拿不到就跳过——那条路径自己已经把拖拽账清了。
+            if let Ok(mut g) = ed().try_lock() {
+                if let Some(p) = g.pick.as_mut() {
+                    if p.dragging() {
+                        p.drag_end();
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -3081,9 +3540,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SETCURSOR => {
             let g = ed().lock().unwrap();
             let crop = g.crop_mode && over(&lay(client(hwnd), &g).canvas, g.pt.0, g.pt.1);
+            let bhot = g.brand_hot;
             drop(g);
             if crop {
                 if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
+                    let _ = SetCursor(Some(c));
+                    return LRESULT(1);
+                }
+            }
+            if bhot {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
                     let _ = SetCursor(Some(c));
                     return LRESULT(1);
                 }
@@ -3117,6 +3583,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut g = ed().lock().unwrap();
             // 撤掉输入框光标定时器，免得关窗后它还在 tick（关窗后下次重建 Ed 是同一单例，状态会留下来）
             caret_stop(&mut g);
+            // 选择器还开着就一并放掉：子输入框随父窗销毁，回执不再跑。
+            g.pick = None;
+            g.pick_hooks = None;
+            g.pick_close = None;
+            g.dlg = None;
             g.hwnd = HWND::default();
             // 只有独立 exe 模式关窗才退出进程；整合进主程序时主循环属于主窗口，不能带走。
             if STANDALONE.load(Ordering::SeqCst) {

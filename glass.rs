@@ -1436,6 +1436,7 @@ pub unsafe fn photo_ground(hdc: HDC, r: &RECT) -> bool {
 pub const BG_IMAGE: i32 = 0;
 pub const BG_SOLID: i32 = 1;
 pub const BG_LINEAR: i32 = 2;
+pub const WALL_PHOTO: &str = "wall_test.jpg";
 
 /// 当前皮肤这一档的背景色：`(起点色, 终点色)`。
 /// 皮肤没写 `sf.bg_from` / `sf.bg_to` 时从五色里现算——起点就是地面，
@@ -2449,44 +2450,133 @@ pub unsafe fn brand_w(hdc: HDC, t: &crate::theme::Theme, bar_h: i32) -> i32 {
     w + sep_w + 2 * dash
 }
 
+/// 字标悬停波浪（方案 04）的总时长：X 起跳、s/e/e 依次上浮、底线扫过。
+/// 稿子那组关键帧原为 0.62 秒，他 2026-11-10 说慢，整体缩一档。下面各段都按
+/// 这个总时长的比例分摊，换速度只改这一处。
+pub const BRAND_WAVE_DUR: f64 = 0.40;
+
+/// 一段关键帧的时间→值映射。CSS 默认逐段套同一条缓动，这里也逐段套，
+/// 不拿整条时间线一把梭——否则中途那几个回弹点会被抹平。
+fn wave_key(t: f64, keys: &[(f64, f64)]) -> f64 {
+    if t <= keys[0].0 {
+        return keys[0].1;
+    }
+    for pair in keys.windows(2) {
+        let (t0, v0) = pair[0];
+        let (t1, v1) = pair[1];
+        if t <= t1 {
+            let span = t1 - t0;
+            let p = if span <= 0.0 { 1.0 } else { ((t - t0) / span).clamp(0.0, 1.0) };
+            return v0 + (v1 - v0) * crate::anim::ease_rail(p);
+        }
+    }
+    keys[keys.len() - 1].1
+}
+
+/// 四个字母这一帧的纵向偏移（设计像素，负数 = 上浮）。
+/// 各段按总时长分摊（X 占 0.806、每个字母 0.742、s/e/e 晚 0.065/0.161/0.258），
+/// 关键帧比例照稿子那四条，只是整体节奏跟着 [`BRAND_WAVE_DUR`] 走。
+fn brand_wave_dy(secs: f64, k: f64) -> [i32; 4] {
+    let key = |u: f64| {
+        wave_key(u.clamp(0.0, 1.0), &[(0.0, 0.0), (0.42, -3.0), (0.72, 1.0), (1.0, 0.0)])
+    };
+    let x = wave_key(
+        (secs / (BRAND_WAVE_DUR * 0.806)).clamp(0.0, 1.0),
+        &[(0.0, 0.0), (0.35, -3.0), (0.60, 1.0), (1.0, 0.0)],
+    );
+    let span = BRAND_WAVE_DUR * 0.742;
+    let s = key((secs - BRAND_WAVE_DUR * 0.065) / span);
+    let e1 = key((secs - BRAND_WAVE_DUR * 0.161) / span);
+    let e2 = key((secs - BRAND_WAVE_DUR * 0.258) / span);
+    [
+        (x * k).round() as i32,
+        (s * k).round() as i32,
+        (e1 * k).round() as i32,
+        (e2 * k).round() as i32,
+    ]
+}
+
+/// 底线这一帧的 (横向缩放, 不透明度)：0 → 0.18 淡入，0.70 扫满，总时长内收干净。
+fn brand_wave_sweep(secs: f64) -> (f64, f64) {
+    let u = (secs / BRAND_WAVE_DUR).clamp(0.0, 1.0);
+    let sx = wave_key(u, &[(0.0, 0.0), (0.70, 1.0), (1.0, 1.0)]);
+    let a = wave_key(u, &[(0.0, 0.0), (0.18, 1.0), (0.70, 1.0), (1.0, 0.0)]);
+    (sx, a)
+}
+
 /// 左上角字标（Xsee）：软件名当 logo 用。主窗、查看窗、编辑窗共用这一支——
 /// 位置从 `bar.left + pad_l` 起、24 设计像素恒加粗；X 走主题色本体、see 走正文黑档；
 /// 右边一道组间分隔线。返回整段占用的宽度（含分隔线右侧留白），
 /// 调用方后头的面包屑/文件名一律从 `bar.left + pad_l + 返回值` 起排。
-pub unsafe fn brand(
+///
+/// 悬停波浪：`secs` 是本次悬停已经走过的秒数，`live=false` 时画静止态。
+/// 返回的第二个矩形是整段字标（含分隔线）的命中区，宿主拿它判鼠标进没进去。
+pub unsafe fn brand_wave(
     hdc: HDC,
     t: &crate::theme::Theme,
     bar: RECT,
     pad_l: i32,
-) -> i32 {
+    secs: f64,
+    live: bool,
+) -> (i32, RECT) {
     use crate::ui::palette::{AccentRole, SkinRoles, TextRole};
     use windows::Win32::Graphics::Gdi::{DT_LEFT, DT_SINGLELINE, DT_VCENTER};
     let k = t.scale;
     let u = (((bar.bottom - bar.top) as f64) / (44.0 * k)).clamp(0.75, 1.8);
     let font = brand_font(&t.face, (24.0 * k).round() as i32);
     let x = bar.left + pad_l;
+    // 逐字画要按"前缀宽"取每一格的左右边界：直接量单个字母会丢掉前一个字带过来的字距。
     let xw = crate::ui::paint_gdi::measure(hdc, "X", font).0.max(1);
-    let w = crate::ui::paint_gdi::measure(hdc, "Xsee", font).0.max(xw);
+    let xsw = crate::ui::paint_gdi::measure(hdc, "Xs", font).0.max(xw);
+    let xsew = crate::ui::paint_gdi::measure(hdc, "Xse", font).0.max(xsw);
+    let w = crate::ui::paint_gdi::measure(hdc, "Xsee", font).0.max(xsew);
     let (sep_w, sep_lw, _) = vsep_metrics(t, false);
     let dash = (5.0 * u * k).round() as i32;
-    crate::ui::paint_gdi::text(
-        hdc,
-        &RECT { left: x, top: bar.top, right: x + xw, bottom: bar.bottom },
-        "X",
-        t.skin.accent(AccentRole::Base),
-        font,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    crate::ui::paint_gdi::text(
-        hdc,
-        &RECT { left: x + xw, top: bar.top, right: x + w, bottom: bar.bottom },
-        "see",
-        t.skin.text(TextRole::Primary),
-        font,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
+    let acc = t.skin.accent(AccentRole::Base);
+    let ink = t.skin.text(TextRole::Primary);
+    let dy = if live { brand_wave_dy(secs, k) } else { [0; 4] };
+    let cols = [acc, ink, ink, ink];
+    let bounds = [x + xw, x + xsw, x + xsew, x + w];
+    let mut left = x;
+    for (i, (ch, bound)) in ["X", "s", "e", "e"].iter().zip(bounds).enumerate() {
+        let off = dy[i];
+        crate::ui::paint_gdi::text(
+            hdc,
+            &RECT { left, top: bar.top + off, right: bound, bottom: bar.bottom + off },
+            ch,
+            cols[i],
+            font,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        left = bound;
+    }
+    // 底线：从字标左端往右扫。位置压在字底下面一点，扫满后淡出。
+    if live {
+        let (sx, a) = brand_wave_sweep(secs);
+        let lw = (w as f64 * sx).round() as i32;
+        if lw > 0 && a > 0.01 {
+            let lh = ((1.5 * k).round() as i32).max(1);
+            let ly = bar.top + (bar.bottom - bar.top) / 2 + (14.0 * k).round() as i32;
+            let c = crate::theme::mix(pal(&t.skin).pane, acc, a);
+            fill_rect(hdc, &RECT { left: x, top: ly, right: x + lw, bottom: ly + lh }, c);
+        }
+    }
     vsep(hdc, t, x + w + dash + (sep_w - sep_lw) / 2, bar.top, bar.bottom, false);
-    w + sep_w + 2 * dash
+    let all = w + sep_w + 2 * dash;
+    (
+        all,
+        RECT { left: x, top: bar.top, right: x + all, bottom: bar.bottom },
+    )
+}
+
+/// 静止版字标：现有调用点不用改，悬停态走 [`brand_wave`]。
+pub unsafe fn brand(
+    hdc: HDC,
+    t: &crate::theme::Theme,
+    bar: RECT,
+    pad_l: i32,
+) -> i32 {
+    brand_wave(hdc, t, bar, pad_l, 0.0, false).0
 }
 
 thread_local! {
@@ -3956,5 +4046,21 @@ mod tests {
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(mem);
         }
+    }
+
+    #[test]
+    fn brand_wave_starts_and_ends_at_rest() {
+        // 起跑、收尾都必须落回原位：静止态的字标和原来一个像素都不差。
+        assert_eq!(brand_wave_dy(0.0, 1.0), [0; 4]);
+        assert_eq!(brand_wave_dy(BRAND_WAVE_DUR, 1.0), [0; 4]);
+        let (sx, a) = brand_wave_sweep(BRAND_WAVE_DUR);
+        assert_eq!((sx, a), (1.0, 0.0), "底线扫到尾要收干净");
+        // 中段顺序：X 先起跳，s/e/e 还压在各自那一段延迟里。
+        let mid = brand_wave_dy(0.02, 1.0);
+        assert!(mid[0] < 0, "X 没起跳: {mid:?}");
+        assert_eq!(mid[1..], [0, 0, 0], "s/e/e 抢在延迟前动了: {mid:?}");
+        // 底线 0.70 处扫满且完全不透明，之后才开始淡出。
+        let (sx, a) = brand_wave_sweep(0.70 * BRAND_WAVE_DUR);
+        assert_eq!((sx, a), (1.0, 1.0));
     }
 }

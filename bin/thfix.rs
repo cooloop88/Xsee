@@ -85,4 +85,6 @@ fn main() {
         },
         _ => eprintln!("不认识的一步：{step}"),
     }
+    // 分进程验收：这一步做的图必须真落到盘上，下一个进程才读得到。
+    cache::batch_shutdown();
 }

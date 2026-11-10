@@ -135,6 +135,18 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// 读不出内容的那一份改名留档。名字带上时刻和原来的扩展名：下一次事故不会盖掉
+/// 上一次的现场，也看得出坏的是主文件、临时文件还是上一版。
+fn quarantine(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    let stamp = unsafe { crate::stamp_now() };
+    let _ = std::fs::rename(path, path.with_file_name(format!("{stem}.corrupt-{stamp}.{ext}")));
+}
+
 /// 可编辑的类别树。类别、顺序、图片归属全都记在自己那份自含库里，
 /// 读写都走同一份文件，不依赖任何外部数据库。
 pub struct CatEdit {
@@ -623,10 +635,11 @@ impl CatEdit {
             let _ = write_synced(&tmp, t.as_bytes())
                 .and_then(|()| replace_file(&tmp, path));
             (t, OverlayLoad::Backup)
-        } else if path.exists() {
-            // 主文件在但读不出有效内容：先把现场改名留档，
-            // 不能让下一次保存把它直接盖掉。
-            let _ = std::fs::rename(path, path.with_extension("corrupt"));
+        } else if path.exists() || tmp.exists() || bak.exists() {
+            // 现场每一份都留档，不能让下一次保存把它们盖掉。
+            for p in [path, tmp.as_path(), bak.as_path()] {
+                quarantine(p);
+            }
             (String::new(), OverlayLoad::Corrupt)
         } else {
             (String::new(), OverlayLoad::Empty)
@@ -765,8 +778,11 @@ impl CatEdit {
             let _ = write_atomic(path, &t);
             (t, OverlayLoad::Backup)
         } else if path.exists() || tmp.exists() || bak.exists() {
-            // 文件在但读不出自洽的内容：先把现场改名留档，不能让下一次保存盖掉它
-            let _ = std::fs::rename(path, path.with_extension("corrupt"));
+            // 现场每一份都留档。只改名主文件的话，主文件不在时这一步落空，
+            // 坏的临时文件就原地留着，被下一次保存直接盖掉。
+            for p in [path, tmp.as_path(), bak.as_path()] {
+                quarantine(p);
+            }
             (String::new(), OverlayLoad::Corrupt)
         } else {
             (String::new(), OverlayLoad::Empty)

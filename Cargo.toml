@@ -55,6 +55,10 @@ path = "bin/view.rs"
 name = "line_probe"
 path = "bin/line_probe.rs"
 
+[[bin]]
+name = "dirt_probe"
+path = "bin/dirt_probe.rs"
+
 [dependencies]
 # 认的格式是这七种起步，avif/exr/tga 等默认格式段也要保留（用户点名要支持）——
 # 不关 default，多链的解码器是格式支持不是肥肉。其余格式（heic/psd/raw）走 WIC/自写解码。

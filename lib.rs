@@ -23,6 +23,7 @@ pub mod iconzoom;
 pub mod job;
 pub mod line;
 pub mod menuicons;
+pub mod pick;
 pub mod pool;
 pub mod preview;
 pub mod psd;
@@ -59,6 +60,16 @@ pub struct View {
     pub nw: u32,
     pub nh: u32,
     pub px: Vec<u8>,
+}
+
+/// 落盘文件名里共用的时间戳：2026-10-21_014530。
+pub unsafe fn stamp_now() -> String {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = GetLocalTime();
+    format!(
+        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }
 
 /// 进程峰值工作集（MB）。看图这条线只用这一个口径量内存。

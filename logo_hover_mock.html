@@ -1,0 +1,848 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Xsee · Logo hover studies</title>
+<style>
+:root{
+  --bg:#05070a;
+  --ink:#eef0f2;
+  --dim:#9aa3ad;
+  --off:#697380;
+  --acc:#c8f050;
+  --line:rgba(255,255,255,.075);
+  --pane:rgba(21,25,31,.64);
+  --ease:cubic-bezier(.2,.8,.2,1);
+}
+*{box-sizing:border-box}
+html,body{min-height:100%}
+body{
+  margin:0;
+  color:var(--ink);
+  background:
+    radial-gradient(60% 48% at 16% -8%, rgba(200,240,80,.075), transparent 60%),
+    radial-gradient(46% 38% at 92% 8%, rgba(86,160,255,.075), transparent 64%),
+    radial-gradient(50% 40% at 50% 112%, rgba(255,255,255,.045), transparent 62%),
+    var(--bg);
+  font:14px/1.65 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+}
+.wrap{max-width:1180px;margin:0 auto;padding:44px 26px 76px}
+
+/* ── header ─────────────────────────────────────────────── */
+.head{
+  display:flex;align-items:flex-end;gap:22px;flex-wrap:wrap;
+  padding-bottom:22px;border-bottom:1px solid var(--line);
+}
+.head h1{
+  margin:0;font-size:25px;line-height:1.15;font-weight:650;letter-spacing:.01em;
+}
+.head h1 span{color:var(--acc)}
+.head p{
+  margin:7px 0 0;color:var(--dim);max-width:660px;font-size:13px;
+}
+.head p b{color:#d7dde4;font-weight:600}
+.head .tools{margin-left:auto;display:flex;gap:9px;align-items:center}
+.btn{
+  appearance:none;border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.025);
+  color:#cfd6de;font:inherit;font-size:12.5px;padding:8px 13px;border-radius:9px;cursor:pointer;
+  transition:border-color .18s,color .18s,background .18s;
+}
+.btn:hover{border-color:rgba(200,240,80,.45);color:var(--acc);background:rgba(200,240,80,.06)}
+.btn:focus-visible{outline:2px solid rgba(200,240,80,.6);outline-offset:2px}
+
+/* ── grid ────────────────────────────────────────────────── */
+.grid{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:16px;margin-top:26px;
+}
+.card{
+  position:relative;border:1px solid var(--line);border-radius:18px;
+  background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.008));
+  padding:14px 14px 17px;
+  transition:border-color .2s,background .2s,transform .2s;
+  cursor:pointer;
+}
+.card:hover{border-color:rgba(200,240,80,.22);background:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.012))}
+.card:active{transform:translateY(1px)}
+
+.demo{
+  position:relative;height:118px;border-radius:14px;overflow:hidden;
+  display:flex;align-items:center;
+  background:
+    radial-gradient(70% 120% at 22% 0%, rgba(255,255,255,.06), transparent 62%),
+    linear-gradient(180deg,rgba(7,9,12,.52),rgba(7,9,12,.78));
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.035), inset 0 18px 40px rgba(255,255,255,.012);
+}
+.demo::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(90deg,rgba(255,255,255,.018) 0 1px,transparent 1px 6px);
+  mask-image:linear-gradient(90deg,#000,transparent 65%);
+  -webkit-mask-image:linear-gradient(90deg,#000,transparent 65%);
+}
+
+/* 真实的左上角玻璃条 */
+.bar{
+  position:relative;z-index:2;
+  width:calc(100% - 34px);height:64px;margin-left:17px;
+  display:flex;align-items:center;gap:12px;
+  padding:0 19px;border-radius:16px;
+  border:1px solid rgba(255,255,255,.085);
+  background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.018));
+  box-shadow:
+    0 12px 34px rgba(0,0,0,.35),
+    inset 0 1px 0 rgba(255,255,255,.06);
+  -webkit-backdrop-filter:blur(12px);
+  backdrop-filter:blur(12px);
+  overflow:visible;
+}
+.sep{width:1px;height:23px;background:rgba(255,255,255,.13);flex:none;margin-left:2px}
+.crumb{
+  color:var(--off);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  opacity:.9;letter-spacing:.01em;
+}
+
+/* ── logo ────────────────────────────────────────────────── */
+.brand{
+  position:relative;flex:none;
+  display:inline-flex;align-items:baseline;
+  font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+  font-size:24px;line-height:1;font-weight:700;letter-spacing:0;
+  user-select:none;cursor:pointer;
+  outline:none;
+  transform-origin:50% 55%;
+}
+.brand .x{
+  position:relative;display:inline-block;
+  color:var(--acc);
+  text-shadow:0 0 18px rgba(200,240,80,.12);
+}
+.brand .see{position:relative;display:inline-block;color:var(--ink)}
+.brand .see i{display:inline-block;font-style:normal;will-change:transform,filter}
+
+/* 通用工具层 */
+.fx{position:absolute;pointer-events:none}
+
+/* 01 对焦框 */
+.focus-corners{
+  inset:-8px -10px;
+  opacity:0;transform:scale(.92);
+  transition:opacity .2s ease,transform .25s var(--ease);
+  filter:drop-shadow(0 0 7px rgba(200,240,80,.22));
+}
+.focus-corners b{position:absolute;width:7px;height:7px;border:1.5px solid var(--acc)}
+.focus-corners b:nth-child(1){left:0;top:0;border-right:0;border-bottom:0;border-radius:3px 0 0 0}
+.focus-corners b:nth-child(2){right:0;top:0;border-left:0;border-bottom:0;border-radius:0 3px 0 0}
+.focus-corners b:nth-child(3){left:0;bottom:0;border-right:0;border-top:0;border-radius:0 0 0 3px}
+.focus-corners b:nth-child(4){right:0;bottom:0;border-left:0;border-top:0;border-radius:0 0 3px 0}
+
+[data-fx="focus"] .brand:hover .focus-corners,
+[data-fx="focus"] .brand.play .focus-corners{opacity:1;transform:scale(1)}
+
+[data-fx="focus"] .brand:hover .see,
+[data-fx="focus"] .brand.play .see{animation:focusPull .58s var(--ease) both}
+[data-fx="focus"] .brand:hover .x,
+[data-fx="focus"] .brand.play .x{animation:xPop .5s var(--ease) both}
+
+@keyframes focusPull{
+  0%{filter:blur(2.6px);opacity:.55;transform:translateY(1px)}
+  42%{filter:blur(1.4px);opacity:.82}
+  70%{filter:blur(.35px);opacity:1}
+  100%{filter:blur(0);opacity:1;transform:translateY(0)}
+}
+@keyframes xPop{
+  0%,100%{transform:scale(1);text-shadow:0 0 18px rgba(200,240,80,.12)}
+  38%{transform:scale(1.16);text-shadow:0 0 26px rgba(200,240,80,.5)}
+}
+
+/* 02 放大镜 */
+.lens{
+  left:-2px;top:2px;width:20px;height:20px;
+  border:1.5px solid var(--acc);border-radius:50%;
+  opacity:0;
+  box-shadow:
+    0 0 14px rgba(200,240,80,.32),
+    inset 0 0 10px rgba(200,240,80,.16);
+  background:radial-gradient(circle at 36% 30%,rgba(255,255,255,.22),transparent 32%);
+}
+.lens::after{
+  content:"";position:absolute;right:-5px;bottom:-5px;width:8px;height:1.5px;
+  background:var(--acc);border-radius:2px;transform:rotate(45deg);
+  box-shadow:0 0 6px rgba(200,240,80,.55);
+}
+[data-fx="lens"] .brand:hover .lens,
+[data-fx="lens"] .brand.play .lens{animation:lensSweep .72s var(--ease) both}
+[data-fx="lens"] .brand:hover .see,
+[data-fx="lens"] .brand.play .see{animation:seeLift .72s var(--ease) both}
+[data-fx="lens"] .brand:hover .x,
+[data-fx="lens"] .brand.play .x{animation:xSquint .72s var(--ease) both}
+
+@keyframes lensSweep{
+  0%{left:-2px;top:2px;width:20px;height:20px;opacity:0;transform:scale(.62)}
+  16%{opacity:1}
+  52%{left:35px;top:-1px;width:27px;height:27px;opacity:1;transform:scale(1)}
+  76%{left:50px;top:-2px;width:25px;height:25px;opacity:.9;transform:scale(.94)}
+  100%{left:59px;top:-1px;width:22px;height:22px;opacity:0;transform:scale(.76)}
+}
+@keyframes seeLift{
+  0%,100%{transform:translateY(0) scale(1);filter:none}
+  48%{transform:translateY(-1px) scale(1.055);filter:brightness(1.35)}
+}
+@keyframes xSquint{
+  0%,100%{transform:scale(1);opacity:1}
+  40%{transform:scale(.86);opacity:.78}
+}
+
+/* 03 快门光圈 */
+.shutter{
+  left:-4px;top:50%;width:30px;height:30px;margin-top:-15px;
+  border-radius:50%;opacity:0;
+  background:repeating-conic-gradient(from 0deg,var(--acc) 0 18deg,transparent 18deg 60deg);
+  -webkit-mask:radial-gradient(circle,transparent 0 4px,#000 4.5px 12px,transparent 12.5px);
+  mask:radial-gradient(circle,transparent 0 4px,#000 4.5px 12px,transparent 12.5px);
+  filter:drop-shadow(0 0 8px rgba(200,240,80,.48));
+}
+[data-fx="shutter"] .brand:hover .shutter,
+[data-fx="shutter"] .brand.play .shutter{animation:aperture .56s var(--ease) both}
+[data-fx="shutter"] .brand:hover .x,
+[data-fx="shutter"] .brand.play .x{animation:shutterFlash .56s var(--ease) both}
+[data-fx="shutter"] .brand:hover .see,
+[data-fx="shutter"] .brand.play .see{animation:shutterSee .56s var(--ease) both}
+
+@keyframes aperture{
+  0%{opacity:0;transform:rotate(0) scale(.45)}
+  18%{opacity:1}
+  58%{opacity:1;transform:rotate(76deg) scale(1.12)}
+  100%{opacity:0;transform:rotate(156deg) scale(.68)}
+}
+@keyframes shutterFlash{
+  0%,100%{filter:none;transform:scale(1)}
+  32%{filter:brightness(2.1);transform:scale(1.12)}
+  58%{filter:brightness(1.2)}
+}
+@keyframes shutterSee{
+  0%,100%{opacity:1}
+  34%{opacity:.28}
+  62%{opacity:1}
+}
+
+/* 04 字母波浪 */
+[data-fx="wave"] .brand:hover .x,
+[data-fx="wave"] .brand.play .x{animation:xHop .5s var(--ease) both}
+[data-fx="wave"] .brand:hover .see i:nth-child(1),
+[data-fx="wave"] .brand.play .see i:nth-child(1){animation:letterWave .46s .04s var(--ease) both}
+[data-fx="wave"] .brand:hover .see i:nth-child(2),
+[data-fx="wave"] .brand.play .see i:nth-child(2){animation:letterWave .46s .10s var(--ease) both}
+[data-fx="wave"] .brand:hover .see i:nth-child(3),
+[data-fx="wave"] .brand.play .see i:nth-child(3){animation:letterWave .46s .16s var(--ease) both}
+
+.sweep{
+  left:-7px;right:-4px;bottom:-7px;height:1.5px;border-radius:2px;
+  background:linear-gradient(90deg,transparent,var(--acc) 28%,var(--acc) 72%,transparent);
+  box-shadow:0 0 8px rgba(200,240,80,.38);
+  transform:scaleX(0);transform-origin:left center;opacity:0;
+}
+[data-fx="wave"] .brand:hover .sweep,
+[data-fx="wave"] .brand.play .sweep{animation:sweepLine .62s var(--ease) both}
+
+@keyframes xHop{
+  0%,100%{transform:translateY(0)}
+  35%{transform:translateY(-3px)}
+  60%{transform:translateY(1px)}
+}
+@keyframes letterWave{
+  0%,100%{transform:translateY(0)}
+  42%{transform:translateY(-3px)}
+  72%{transform:translateY(1px)}
+}
+@keyframes sweepLine{
+  0%{transform:scaleX(0);opacity:0}
+  18%{opacity:1}
+  70%{transform:scaleX(1);opacity:1}
+  100%{transform:scaleX(1);opacity:0}
+}
+
+/* 05 扫描故障 */
+.scan{
+  left:-1px;top:-4px;bottom:-4px;width:2px;
+  background:linear-gradient(180deg,transparent,rgba(200,240,80,.95),transparent);
+  box-shadow:0 0 10px rgba(200,240,80,.7);
+  opacity:0;filter:blur(.25px);
+}
+[data-fx="glitch"] .brand:hover .scan,
+[data-fx="glitch"] .brand.play .scan{animation:scanLine .58s ease both}
+[data-fx="glitch"] .brand:hover .see,
+[data-fx="glitch"] .brand.play .see{animation:glitchText .46s steps(2,end) both}
+[data-fx="glitch"] .brand:hover .x,
+[data-fx="glitch"] .brand.play .x{animation:glitchX .46s steps(2,end) both}
+
+@keyframes scanLine{
+  0%{left:-2px;opacity:0}
+  12%{opacity:1}
+  84%{opacity:1}
+  100%{left:100%;opacity:0}
+}
+@keyframes glitchText{
+  0%,100%{transform:translate(0);text-shadow:none}
+  12%{transform:translate(-1px,0);text-shadow:2px 0 #ff3d71,-2px 0 #35d6ff}
+  26%{transform:translate(1px,0);text-shadow:-2px 0 #ff3d71,2px 0 #35d6ff}
+  38%{transform:translate(-.5px,0);text-shadow:1px 0 #35d6ff,-1px 0 #ff3d71}
+  58%{transform:translate(0);text-shadow:none}
+}
+@keyframes glitchX{
+  0%,100%{transform:translate(0)}
+  16%{transform:translate(1.5px,-.5px)}
+  30%{transform:translate(-1px,.5px)}
+  44%{transform:translate(.5px,0)}
+}
+
+/* 06 果冻 */
+.ghost{
+  left:0;top:0;color:var(--acc);opacity:0;font:inherit;line-height:1;
+  filter:blur(.2px);transform-origin:50% 55%;
+}
+[data-fx="jelly"] .brand:hover,
+[data-fx="jelly"] .brand.play{animation:jelly .64s var(--ease) both}
+[data-fx="jelly"] .brand:hover .ghost,
+[data-fx="jelly"] .brand.play .ghost{animation:ghostTrail .64s var(--ease) both}
+[data-fx="jelly"] .brand:hover .x,
+[data-fx="jelly"] .brand.play .x{animation:jellyX .64s var(--ease) both}
+
+@keyframes jelly{
+  0%{transform:scale(1,1)}
+  18%{transform:scale(1.13,.87)}
+  38%{transform:scale(.94,1.09)}
+  56%{transform:scale(1.06,.96)}
+  74%{transform:scale(.985,1.02)}
+  88%{transform:scale(1.01,.995)}
+  100%{transform:scale(1,1)}
+}
+@keyframes jellyX{
+  0%,100%{filter:none}
+  24%{filter:drop-shadow(0 0 13px rgba(200,240,80,.7))}
+}
+@keyframes ghostTrail{
+  0%{opacity:.42;transform:translate(0,0) scale(1)}
+  100%{opacity:0;transform:translate(-9px,7px) scale(1.48)}
+}
+
+/* 07 磁吸跟随（JS） */
+[data-fx="magnet"] .brand .x,
+[data-fx="magnet"] .brand .see i{
+  transition:transform .2s var(--ease),text-shadow .2s;
+  will-change:transform;
+}
+[data-fx="magnet"] .brand:hover .x{text-shadow:0 0 24px rgba(200,240,80,.5)}
+[data-fx="magnet"] .brand:hover .see{text-shadow:0 0 14px rgba(255,255,255,.22)}
+
+/* 08 打字重写 */
+.caret{
+  right:-7px;top:3px;width:1.5px;height:17px;border-radius:1px;
+  background:var(--acc);opacity:0;
+  box-shadow:0 0 8px rgba(200,240,80,.65);
+}
+[data-fx="type"] .brand:hover .x,
+[data-fx="type"] .brand.play .x{animation:typeX .34s steps(1,end) both}
+[data-fx="type"] .brand:hover .see i,
+[data-fx="type"] .brand.play .see i{animation:typeIn .26s steps(1,end) both}
+[data-fx="type"] .brand:hover .see i:nth-child(1),
+[data-fx="type"] .brand.play .see i:nth-child(1){animation-delay:0s}
+[data-fx="type"] .brand:hover .see i:nth-child(2),
+[data-fx="type"] .brand.play .see i:nth-child(2){animation-delay:.10s}
+[data-fx="type"] .brand:hover .see i:nth-child(3),
+[data-fx="type"] .brand.play .see i:nth-child(3){animation-delay:.20s}
+[data-fx="type"] .brand:hover .caret,
+[data-fx="type"] .brand.play .caret{animation:caretBlink .5s .04s steps(1,end) 5 both}
+
+@keyframes typeX{
+  0%{opacity:.35;filter:blur(.6px)}
+  30%,100%{opacity:1;filter:none}
+}
+@keyframes typeIn{
+  0%{opacity:0;transform:translateY(-1.5px)}
+  55%{opacity:1;transform:translateY(0)}
+  100%{opacity:1;transform:translateY(0)}
+}
+@keyframes caretBlink{
+  0%,49%{opacity:1}
+  50%,100%{opacity:0}
+}
+
+/* 09 流光渐变 */
+[data-fx="flow"] .brand:hover .x,
+[data-fx="flow"] .brand.play .x,
+[data-fx="flow"] .brand:hover .see i,
+[data-fx="flow"] .brand.play .see i{
+  background-image:linear-gradient(100deg,
+    #c8f050 0%, #f2ffc2 14%, #c8f050 30%,
+    #8ff0d8 48%, #c8f050 64%, #f2ffc2 80%, #c8f050 100%);
+  background-size:320% 100%;
+  -webkit-background-clip:text;background-clip:text;
+  -webkit-text-fill-color:transparent;color:transparent;
+  animation:flowShift 1s linear both;
+}
+[data-fx="flow"] .brand:hover,
+[data-fx="flow"] .brand.play{filter:drop-shadow(0 0 12px rgba(200,240,80,.32))}
+@keyframes flowShift{
+  0%{background-position:0% 50%}
+  100%{background-position:200% 50%}
+}
+
+/* 10 拆散归位 */
+[data-fx="scatter"] .brand:hover .x,
+[data-fx="scatter"] .brand.play .x{animation:scatterX .72s var(--ease) both}
+[data-fx="scatter"] .brand:hover .see i:nth-child(1),
+[data-fx="scatter"] .brand.play .see i:nth-child(1){animation:scatterA .72s .04s var(--ease) both}
+[data-fx="scatter"] .brand:hover .see i:nth-child(2),
+[data-fx="scatter"] .brand.play .see i:nth-child(2){animation:scatterB .72s .08s var(--ease) both}
+[data-fx="scatter"] .brand:hover .see i:nth-child(3),
+[data-fx="scatter"] .brand.play .see i:nth-child(3){animation:scatterC .72s .12s var(--ease) both}
+[data-fx="scatter"] .brand:hover,
+[data-fx="scatter"] .brand.play{filter:drop-shadow(0 5px 10px rgba(0,0,0,.35))}
+
+@keyframes scatterX{
+  0%,100%{transform:translate(0,0) rotate(0)}
+  26%{transform:translate(-6px,-7px) rotate(-16deg)}
+  64%{transform:translate(1px,1px) rotate(3deg)}
+}
+@keyframes scatterA{
+  0%,100%{transform:translate(0,0) rotate(0)}
+  30%{transform:translate(2px,-9px) rotate(12deg)}
+  66%{transform:translate(0,1px) rotate(-2deg)}
+}
+@keyframes scatterB{
+  0%,100%{transform:translate(0,0) rotate(0)}
+  30%{transform:translate(1px,8px) rotate(-10deg)}
+  66%{transform:translate(0,-1px) rotate(2deg)}
+}
+@keyframes scatterC{
+  0%,100%{transform:translate(0,0) rotate(0)}
+  30%{transform:translate(7px,-4px) rotate(14deg)}
+  66%{transform:translate(-1px,1px) rotate(-3deg)}
+}
+
+/* 11 霓虹重启 */
+.neon{
+  inset:-6px -8px;border-radius:10px;opacity:0;
+  background:radial-gradient(58% 80% at 34% 50%,rgba(200,240,80,.20),transparent 72%);
+  filter:blur(7px);
+}
+[data-fx="neon"] .brand:hover .neon,
+[data-fx="neon"] .brand.play .neon{animation:neonHalo .95s ease both}
+[data-fx="neon"] .brand:hover .x,
+[data-fx="neon"] .brand.play .x{animation:neonX .95s steps(1,end) both}
+[data-fx="neon"] .brand:hover .see,
+[data-fx="neon"] .brand.play .see{animation:neonSee .95s steps(1,end) both}
+
+@keyframes neonHalo{
+  0%{opacity:0}
+  26%{opacity:.35}
+  52%{opacity:.9}
+  76%{opacity:.5}
+  100%{opacity:.75}
+}
+@keyframes neonX{
+  0%{opacity:.35;text-shadow:none}
+  8%{opacity:1;text-shadow:0 0 20px rgba(200,240,80,.85)}
+  15%{opacity:.3;text-shadow:none}
+  22%{opacity:1;text-shadow:0 0 26px rgba(200,240,80,.95)}
+  29%{opacity:.45;text-shadow:none}
+  37%,100%{opacity:1;text-shadow:0 0 17px rgba(200,240,80,.6)}
+}
+@keyframes neonSee{
+  0%{opacity:.4;text-shadow:none}
+  10%{opacity:1;text-shadow:0 0 14px rgba(255,255,255,.5)}
+  18%{opacity:.35;text-shadow:none}
+  26%{opacity:1;text-shadow:0 0 18px rgba(255,255,255,.65)}
+  34%{opacity:.55;text-shadow:none}
+  44%,100%{opacity:1;text-shadow:0 0 12px rgba(255,255,255,.4)}
+}
+
+/* 12 涟漪扩散 */
+.ripple{
+  left:-9px;top:50%;width:36px;height:36px;margin-top:-18px;
+}
+.ripple b{
+  position:absolute;inset:0;border:1.5px solid rgba(200,240,80,.8);
+  border-radius:50%;opacity:0;transform:scale(.35);
+  box-shadow:0 0 10px rgba(200,240,80,.25);
+}
+[data-fx="ripple"] .brand:hover .ripple b:nth-child(1),
+[data-fx="ripple"] .brand.play .ripple b:nth-child(1){animation:rippleOut .8s ease-out both}
+[data-fx="ripple"] .brand:hover .ripple b:nth-child(2),
+[data-fx="ripple"] .brand.play .ripple b:nth-child(2){animation:rippleOut .8s .16s ease-out both}
+[data-fx="ripple"] .brand:hover .x,
+[data-fx="ripple"] .brand.play .x{animation:rippleX .8s var(--ease) both}
+[data-fx="ripple"] .brand:hover .see,
+[data-fx="ripple"] .brand.play .see{animation:rippleSee .8s var(--ease) both}
+
+@keyframes rippleOut{
+  0%{opacity:.9;transform:scale(.35)}
+  70%{opacity:.3}
+  100%{opacity:0;transform:scale(1.45)}
+}
+@keyframes rippleX{
+  0%,100%{transform:scale(1);text-shadow:0 0 18px rgba(200,240,80,.12)}
+  34%{transform:scale(1.14);text-shadow:0 0 28px rgba(200,240,80,.6)}
+}
+@keyframes rippleSee{
+  0%,100%{transform:translateY(0)}
+  40%{transform:translateY(-1px)}
+}
+
+/* ── meta ────────────────────────────────────────────────── */
+.meta{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:12px 3px 0}
+.meta .no{
+  color:var(--acc);font-size:11px;font-weight:700;letter-spacing:.14em;opacity:.75;
+  font-variant-numeric:tabular-nums;
+}
+.meta h2{margin:0;font-size:14.5px;font-weight:650;letter-spacing:.01em}
+.meta p{margin:0;color:var(--off);font-size:12px;flex-basis:100%;line-height:1.55}
+
+.note{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  margin-top:22px;padding-top:17px;border-top:1px solid var(--line);
+  color:var(--off);font-size:12px;
+}
+.note kbd{
+  display:inline-block;padding:1px 6px;border-radius:5px;border:1px solid rgba(255,255,255,.12);
+  background:rgba(255,255,255,.04);color:#c7cfd8;font:11.5px/1.6 "Segoe UI",sans-serif;
+}
+.note .dot{width:5px;height:5px;border-radius:50%;background:var(--acc);box-shadow:0 0 8px var(--acc);flex:none}
+
+@media (max-width:760px){
+  .wrap{padding:30px 16px 54px}
+  .grid{grid-template-columns:1fr}
+  .head .tools{margin-left:0;width:100%}
+  .demo{height:108px}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
+}
+</style>
+</head>
+<body>
+<main class="wrap">
+
+  <header class="head">
+    <div>
+      <h1><span>Xsee</span> · Logo hover studies</h1>
+      <p>按左上角字标复刻：<b>X</b> 走荧光绿，<b>see</b> 走正文白，24px 加粗。鼠标移到每个字标上触发，移开回位；点卡片可以重放一次。</p>
+    </div>
+    <div class="tools">
+      <button class="btn" id="playAll" type="button">自动演示</button>
+    </div>
+  </header>
+
+  <section class="grid">
+
+    <!-- 01 -->
+    <article class="card" data-fx="focus">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 眨眼对焦">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx focus-corners" aria-hidden="true"><b></b><b></b><b></b><b></b></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">01</span>
+        <h2>眨眼对焦</h2>
+        <p>see 先虚一下再迅速合焦，X 提亮，四角出现对焦框。最贴“看图”的语义，安静但有点小心思。</p>
+      </div>
+    </article>
+
+    <!-- 02 -->
+    <article class="card" data-fx="lens">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 放大镜">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx lens" aria-hidden="true"></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">02</span>
+        <h2>X 放大镜</h2>
+        <p>一枚小放大镜从 X 划到 see，字母在镜片经过时微微放大并提亮。最像“找图/看图”的动作。</p>
+      </div>
+    </article>
+
+    <!-- 03 -->
+    <article class="card" data-fx="shutter">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 快门光圈">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx shutter" aria-hidden="true"></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">03</span>
+        <h2>快门光圈</h2>
+        <p>X 外面张开一圈六叶光圈，转一下再合上，see 跟着闪一次。像按下快门的瞬间。</p>
+      </div>
+    </article>
+
+    <!-- 04 -->
+    <article class="card" data-fx="wave">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 字母波浪">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx sweep" aria-hidden="true"></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">04</span>
+        <h2>字母波浪</h2>
+        <p>X 先跳一下，s / e / e 依次上浮，底下一条绿线从左扫到右。最轻快，适合日常状态。</p>
+      </div>
+    </article>
+
+    <!-- 05 -->
+    <article class="card" data-fx="glitch">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 扫描故障">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx scan" aria-hidden="true"></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">05</span>
+        <h2>扫描故障</h2>
+        <p>一条荧光绿扫描线掠过，字母短暂红蓝错位再归位。科技感最强，也最容易显得花。</p>
+      </div>
+    </article>
+
+    <!-- 06 -->
+    <article class="card" data-fx="jelly">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 果冻弹跳">
+            <span class="ghost fx" aria-hidden="true">X</span>
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">06</span>
+        <h2>果冻弹跳</h2>
+        <p>整个字标像果冻一样压扁再弹回，X 留下一道很淡的绿色残影。最活泼，适合轻松风格。</p>
+      </div>
+    </article>
+
+    <!-- 07 -->
+    <article class="card" data-fx="magnet">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 磁吸跟随">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">07</span>
+        <h2>磁吸跟随</h2>
+        <p>每个字母被鼠标轻轻吸过去一点，离得越近拉得越多，移开自动弹回。最“活”，要靠 JS 跟指针。</p>
+      </div>
+    </article>
+
+    <!-- 08 -->
+    <article class="card" data-fx="type">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 打字重写">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx caret" aria-hidden="true"></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">08</span>
+        <h2>打字重写</h2>
+        <p>see 逐字重新敲出来，末尾跟一根闪动的绿光标，X 先暗一下再亮。像刚输入完一条命令。</p>
+      </div>
+    </article>
+
+    <!-- 09 -->
+    <article class="card" data-fx="flow">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 流光渐变">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">09</span>
+        <h2>流光渐变</h2>
+        <p>一层青绿到奶白的高光在字面上流过，整条字标像被灯扫了一遍。最省事，纯 CSS。</p>
+      </div>
+    </article>
+
+    <!-- 10 -->
+    <article class="card" data-fx="scatter">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 拆散归位">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">10</span>
+        <h2>拆散归位</h2>
+        <p>四个字母先向不同方向弹开、各自歪一下，再啪地拼回原位。像拼图归位，动感最强。</p>
+      </div>
+    </article>
+
+    <!-- 11 -->
+    <article class="card" data-fx="neon">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 霓虹重启">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx neon" aria-hidden="true"></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">11</span>
+        <h2>霓虹重启</h2>
+        <p>字标像老霓虹灯一样闪两下才稳定亮起，背后浮一层绿雾。夜灯感，适合深色皮肤。</p>
+      </div>
+    </article>
+
+    <!-- 12 -->
+    <article class="card" data-fx="ripple">
+      <div class="demo">
+        <div class="bar">
+          <div class="brand" tabindex="0" role="button" aria-label="Xsee 涟漪扩散">
+            <span class="x">X</span><span class="see"><i>s</i><i>e</i><i>e</i></span>
+            <span class="fx ripple" aria-hidden="true"><b></b><b></b></span>
+          </div>
+          <span class="sep"></span>
+          <span class="crumb">图片浏览</span>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="no">12</span>
+        <h2>涟漪扩散</h2>
+        <p>从 X 的位置荡出两圈绿色水纹，字标轻轻起伏一下。安静但有回响，比 01 更外放。</p>
+      </div>
+    </article>
+
+  </section>
+
+  <div class="note">
+    <span class="dot"></span>
+    <span>鼠标移上去看效果；点卡片重放。动画只动 <b style="color:#c7cfd8;font-weight:600">位移 / 缩放 / 透明度 / 文字光晕</b>，不改布局，移开立刻回位。</span>
+    <span style="margin-left:auto">按 <kbd>Tab</kbd> 也能逐个聚焦</span>
+  </div>
+
+</main>
+
+<script>
+(function(){
+  var cards = Array.prototype.slice.call(document.querySelectorAll('.card'));
+
+  function lettersOf(card){
+    var b = card.querySelector('.brand');
+    if(!b) return [];
+    return [b.querySelector('.x')].concat(
+      Array.prototype.slice.call(b.querySelectorAll('.see i'))
+    );
+  }
+
+  function play(card){
+    var b = card.querySelector('.brand');
+    if(!b) return;
+    b.classList.remove('play');
+    void b.offsetWidth;
+    b.classList.add('play');
+    window.setTimeout(function(){ b.classList.remove('play'); }, 1100);
+    if(card.getAttribute('data-fx') === 'magnet'){
+      var ls = lettersOf(card);
+      ls.forEach(function(el, i){
+        el.style.transform = 'translate(' + (i % 2 ? 5 : -5) + 'px,' + (i % 2 ? -4 : 4) + 'px)';
+      });
+      window.setTimeout(function(){
+        ls.forEach(function(el){ el.style.transform = ''; });
+      }, 340);
+    }
+  }
+
+  cards.forEach(function(card){
+    card.addEventListener('click', function(){ play(card); });
+    var b = card.querySelector('.brand');
+    if(b){
+      b.addEventListener('keydown', function(e){
+        if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); play(card); }
+      });
+    }
+  });
+
+  // 07 磁吸：按指针到每个字母中心的距离把字母轻轻拉过去
+  cards.forEach(function(card){
+    if(card.getAttribute('data-fx') !== 'magnet') return;
+    var demo = card.querySelector('.demo');
+    var ls = lettersOf(card);
+    if(!demo || !ls.length) return;
+    demo.addEventListener('mousemove', function(e){
+      ls.forEach(function(el){
+        var r = el.getBoundingClientRect();
+        var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        var dx = e.clientX - cx, dy = e.clientY - cy;
+        var d = Math.sqrt(dx * dx + dy * dy) || 1;
+        var f = Math.max(0, 1 - d / 150);
+        var s = f * 7;
+        el.style.transform = 'translate(' + (dx / d * s).toFixed(2) + 'px,'
+                                      + (dy / d * s).toFixed(2) + 'px)';
+      });
+    });
+    demo.addEventListener('mouseleave', function(){
+      ls.forEach(function(el){ el.style.transform = ''; });
+    });
+  });
+
+  var all = document.getElementById('playAll');
+  if(all){
+    all.addEventListener('click', function(){
+      cards.forEach(function(card, i){
+        window.setTimeout(function(){ play(card); }, i * 170);
+      });
+    });
+  }
+})();
+</script>
+</body>
+</html>

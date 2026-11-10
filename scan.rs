@@ -7,7 +7,8 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
     FindClose, FindExInfoStandard, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     WIN32_FIND_DATAW,
 };
@@ -81,6 +82,8 @@ pub struct Item {
     pub is_dir: bool,
     /// junction、符号链接那一类：不能跟进。
     pub reparse: bool,
+    /// 隐藏或系统属性：文件选择器默认不列出来，跟资源管理器一个口径。
+    pub hidden: bool,
     pub size: u64,
     pub mtime: u32,
 }
@@ -156,6 +159,9 @@ pub fn read_level(dir: &str) -> Vec<Item> {
                     path: short_path(&format!(r"{base}\{name}")),
                     is_dir: fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                     reparse: fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+                    hidden: fd.dwFileAttributes
+                        & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)
+                        != 0,
                     size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
                     mtime: filetime_secs(&fd.ftLastWriteTime),
                 });

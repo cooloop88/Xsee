@@ -206,7 +206,7 @@ fn enabled() -> bool {
 }
 
 /// 两套缓存：缩略图（连带相似指纹）和屏幕档。各有各的索引和数据段。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Store {
     Thumb,
     Tier,
@@ -688,6 +688,14 @@ fn rewrite(s: Store, i: &mut Idx) {
 fn cached(s: Store, path: &str, bw: u32, bh: u32) -> Option<(Key, Option<Vec<u8>>)> {
     let st = stamp(path)?;
     let key = (fnv(path), bw as u16, bh as u16);
+    // 还攒在内存里没落盘的那份先认：它比盘上那条新，而且省掉读盘。
+    if let Some(jpg) = batch().lock().ok().and_then(|b| {
+        let &n = b.at.get(&(s, key))?;
+        let p = &b.items[n];
+        (p.st == st).then(|| p.jpg.clone())
+    }) {
+        return Some((key, Some(jpg)));
+    }
     let slot = {
         let i = idx(s).lock().ok()?;
         i.map.get(&key).filter(|s| s.mtime == st.mtime && s.size == st.size)?
@@ -733,10 +741,16 @@ pub fn lookup_full(path: &str, bw: u32, bh: u32) -> Option<(Rgba, bool)> {
             return None;
         }
     };
-    let has_fp = idx(Store::Thumb)
+    let has_fp = batch()
         .lock()
         .ok()
-        .and_then(|i| i.map.get(&key).map(|s| s.fp.is_some()))
+        .and_then(|b| b.at.get(&(Store::Thumb, key)).map(|&n| b.items[n].fp.is_some()))
+        .or_else(|| {
+            idx(Store::Thumb)
+                .lock()
+                .ok()
+                .and_then(|i| i.map.get(&key).map(|s| s.fp.is_some()))
+        })
         .unwrap_or(false);
     HITS.fetch_add(1, Ordering::Relaxed);
     Some((img, has_fp))
@@ -778,6 +792,12 @@ fn has_at(s: Store, path: &str, bw: u32, bh: u32) -> bool {
     }
     let Some(st) = stamp(path) else { return false };
     let key = (fnv(path), bw as u16, bh as u16);
+    // 攒在内存里还没落盘的也算有：扫描线靠这一句判"这张扫过没有"。
+    if batch().lock().map_or(false, |b| {
+        b.at.get(&(s, key)).is_some_and(|&n| b.items[n].st == st)
+    }) {
+        return true;
+    }
     idx(s).lock().map_or(false, |i| {
         i.map
             .get(&key)
@@ -871,6 +891,91 @@ pub fn tier_store_jpg(path: &str, bw: u32, bh: u32, img: &Rgba, jpg: Vec<u8>) {
     put_at(Store::Tier, path, bw, bh, img, jpg, None, false);
 }
 
+/// 攒够这么多 JPEG 字节才写一次盘。几十万张逐张写，在机械盘上就是几十万次寻道；
+/// 攒起来一次落，磁头只跑几十趟。中途崩溃这批丢掉，重扫即可。
+const BATCH_BYTES: usize = 128 * 1024 * 1024;
+
+/// 攒着待落的一张。只存 JPEG 字节和键，不存解码后的像素——那是它的十几倍大。
+struct Pending {
+    s: Store,
+    path: String,
+    st: Stamp,
+    key: Key,
+    jpg: Vec<u8>,
+    fp: Option<Fp>,
+}
+
+#[derive(Default)]
+struct Batch {
+    items: Vec<Pending>,
+    /// 按 (哪一本, 键) 找下标：读路径要先认还没落盘的那份，入队也靠它判重。
+    at: HashMap<(Store, Key), usize>,
+    bytes: usize,
+}
+
+static BATCH: OnceLock<Mutex<Batch>> = OnceLock::new();
+
+fn batch() -> &'static Mutex<Batch> {
+    BATCH.get_or_init(|| Mutex::new(Batch::default()))
+}
+
+/// 落盘单独一条线：出图线和界面线把整批交出去就走，不等磁头。通道只容一批在排队，
+/// 落盘跟不上时出图线在交接口自然减速，内存不会涨过两批。
+enum Msg {
+    Batch(Batch),
+    Done(std::sync::mpsc::Sender<()>),
+}
+
+fn flusher() -> &'static std::sync::mpsc::SyncSender<Msg> {
+    static S: OnceLock<std::sync::mpsc::SyncSender<Msg>> = OnceLock::new();
+    S.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(1);
+        std::thread::spawn(move || {
+            while let Ok(m) = rx.recv() {
+                match m {
+                    Msg::Batch(b) => flush(b),
+                    Msg::Done(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        tx
+    })
+}
+
+/// 走底层 put，不再回到 put_at：否则这些条目又被接回队列，永远落不了盘。
+fn flush(b: Batch) {
+    for p in b.items {
+        put(p.s, &p.path, p.st, p.key, p.jpg, p.fp);
+    }
+}
+
+fn hand_off(b: Batch) {
+    if b.items.is_empty() {
+        return;
+    }
+    let _ = flusher().send(Msg::Batch(b));
+}
+
+/// 把攒着的交给落盘线，不等它写完。退出目录、重建收尾、扫描收尾都走这条。
+pub fn batch_flush() {
+    let b = std::mem::take(&mut *batch().lock().unwrap());
+    hand_off(b);
+}
+
+/// 关软件：先把攒着的交出去，再等落盘线把手上的全写完才返回。调用前必须先停掉
+/// 还在出图的线程，否则它们随后塞进来的条目没人再落。
+pub fn batch_shutdown() {
+    batch_flush();
+    let (tx, rx) = std::sync::mpsc::channel();
+    if flusher().send(Msg::Done(tx)).is_ok() {
+        let _ = rx.recv();
+    }
+}
+
+/// 出图一律先进内存攒着，攒够一档、退出目录或关软件时才落盘。缩略图和屏幕档
+/// 共用这一份队列，内存上限就是 BATCH_BYTES 那一份（外加落盘线手上正在写的那份）。
 fn put_at(
     s: Store,
     path: &str,
@@ -884,17 +989,40 @@ fn put_at(
     let Some((st, key)) = stamp_key(path, bw, bh, img) else {
         return;
     };
+    // 盘上已经有这一档、原图也没动过：非强制、无指纹时不必再收一遍。
     if !force && fp.is_none() {
         if let Ok(i) = idx(s).lock() {
             if i.map
                 .get(&key)
-                .is_some_and(|s| s.mtime == st.mtime && s.size == st.size && s.len > 0)
+                .is_some_and(|v| v.mtime == st.mtime && v.size == st.size && v.len > 0)
             {
                 return;
             }
         }
     }
-    put(s, path, st, key, jpg, fp)
+    let full = {
+        let mut b = batch().lock().unwrap();
+        let existing = b.at.get(&(s, key)).copied();
+        if let Some(n) = existing {
+            // 队列里已经有这一张：重建那条要拿新解的盖上去，其余原样留着，不重复写。
+            if force {
+                let old = b.items[n].jpg.len();
+                b.bytes -= old;
+                b.bytes += jpg.len();
+                b.items[n] = Pending { s, path: path.to_string(), st, key, jpg, fp };
+            }
+        } else {
+            let n = b.items.len();
+            b.bytes += jpg.len();
+            b.at.insert((s, key), n);
+            b.items.push(Pending { s, path: path.to_string(), st, key, jpg, fp });
+        }
+        // 满了就整份取出、先松锁再交出去：交接那一下可能等落盘线，别攥着队列锁等。
+        (b.bytes >= BATCH_BYTES).then(|| std::mem::take(&mut *b))
+    };
+    if let Some(b) = full {
+        hand_off(b);
+    }
 }
 
 pub fn replace_jpg(path: &str, bw: u32, bh: u32, img: &Rgba, jpg: Vec<u8>, fp: Option<Fp>) {
@@ -1188,6 +1316,16 @@ pub fn attach_fp(path: &str, bw: u32, bh: u32, fp: Fp) {
     }
     let Some(st) = stamp(path) else { return };
     let key = (fnv(path), bw as u16, bh as u16);
+    // 这张还攒在内存里没落盘：指纹直接补到队列那条上，跟着它一起写，不单独落一笔。
+    if let Ok(mut b) = batch().lock() {
+        let existing = b.at.get(&(Store::Thumb, key)).copied();
+        if let Some(n) = existing {
+            if b.items[n].st == st {
+                b.items[n].fp = Some(fp);
+                return;
+            }
+        }
+    }
     let Ok(mut i) = idx(Store::Thumb).lock() else { return };
     let old = i.map.get(&key).copied();
     let (off, len, old_fp) = match old {

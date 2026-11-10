@@ -28,9 +28,9 @@ use xsee_host::{
         tokens::{Space, Tokens},
     },
     pool::Pool,
-    preview, refwin,
+    pick, preview, refwin,
     scan, shot,
-    sim, sysicon, Rgba,
+    sim, stamp_now, sysicon, Rgba,
     theme::{self, mix, Style, Theme, cref, MENU_IC_X},
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -42,7 +42,6 @@ use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -57,21 +56,12 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, GetCurrentProcessId, INFINITE, SetWaitableTimer,
-    TIMER_ALL_ACCESS,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, GetCurrentProcessId, GetCurrentThreadId, INFINITE,
+    SetWaitableTimer, TIMER_ALL_ACCESS,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
-use windows::Win32::UI::Controls::Dialogs::{
-    CC_FULLOPEN, CC_RGBINIT, CF_INITTOLOGFONTSTRUCT, CF_SCREENFONTS, CHOOSECOLORW, CHOOSEFONTW,
-    ChooseColorW, ChooseFontW, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT,
-    OFN_EXPLORER,
-    OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-};
-use windows::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
-    SHGetPathFromIDListW, StrCmpLogicalW,
-};
+use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
@@ -572,6 +562,8 @@ const BTNS: &[BtnDef] = &[
     BtnDef { id: M_CONVPAGE, slot: "conv", label: "格式转换", icon: Ik::Convert, sep: false, off: false, caret: false },
     BtnDef { id: M_CUT, slot: "cut", label: "剪切", icon: Ik::Ctx(M_CUT), sep: true, off: false, caret: false },
     BtnDef { id: M_COPYF, slot: "copy", label: "复制", icon: Ik::Ctx(M_COPYF), sep: false, off: false, caret: false },
+    BtnDef { id: M_COPY, slot: "copyto", label: "复制到", icon: Ik::Ctx(M_COPY), sep: false, off: false, caret: false },
+    BtnDef { id: M_MOVE, slot: "moveto", label: "移到", icon: Ik::Ctx(M_MOVE), sep: false, off: false, caret: false },
     BtnDef { id: M_PASTE, slot: "paste", label: "粘贴", icon: Ik::Ctx(M_PASTE), sep: false, off: false, caret: false },
     BtnDef { id: M_DEL, slot: "del", label: "删除", icon: Ik::Ctx(M_DEL), sep: false, off: false, caret: false },
     BtnDef { id: M_RENAME, slot: "rename", label: "重命名", icon: Ik::Ctx(M_RENAME), sep: false, off: false, caret: false },
@@ -807,6 +799,8 @@ const CTX_MENU: &[MenuItem] = &[
     msep(),
     mi("剪切(&T)", "Ctrl+X", M_CUT),
     mi("复制(&C)", "Ctrl+C", M_COPYF),
+    mi("复制到文件夹(&O)...", "Alt+C", M_COPY),
+    mi("移到文件夹(&M)...", "Alt+M", M_MOVE),
     mi("粘贴(&P)", "Ctrl+V", M_PASTE),
     mi("删除(&D)", "Del", M_DEL),
     mi("重命名(&R)", "F2", M_RENAME),
@@ -958,6 +952,15 @@ enum Mode {
 /// （`sim::MIN_SIDE`）——矮过它，看过的图会静默记不进指纹库。
 const THUMB_H_MIN: i32 = 100;
 const THUMB_H_MAX: i32 = 150;
+/// 列表档一列给名字留的字数上下限——这就是那个「度」。名字区按目录里
+/// **最长显示名的实量宽**走（`list_col_w`，真字体量宽），但封在这两条线里：
+/// 下限 4 个字，免得一列挤成一条；上限 14 个字，普通名字完整显示，个别
+/// 超长名在这里省略号收尾，不再把整列撑出一条长走廊。
+const LIST_NAME_MIN_CHARS: i32 = 4;
+const LIST_NAME_MAX_CHARS: i32 = 14;
+/// `list_col_w` 那份缓存的键：目录、条目版本、条目数、字体句柄、内衬、
+/// 行内图标、卡缝、扩展名显示开关。任一变了列宽就得重算。
+type ListColsKey = (u64, usize, usize, usize, i32, i32, i32, bool);
 /// 缩略图的固定模板尺寸（宽×高）。滑块只调密度，这个数不动：
 /// 解码、缓存、指纹全都按它走，一档到底。数在库那一头，画布模式那根线也读同一份。
 const THUMB_TIER: (u32, u32) = xsee_host::THUMB_TIER;
@@ -1019,6 +1022,14 @@ enum DlgKind {
     Assoc,
     /// 确认框和提示框。皮肤配色自绘，取代系统 MessageBox 的浅色窗。
     Ask,
+    /// 文件 / 文件夹 / 颜色 / 字体选择器。壳和标题仍归对话框那一套，内容在 `pick`。
+    Pick,
+}
+
+/// 选择器关窗时回给宿主的结论。`close_dlg` 是所有出口的收口，答案先存这儿带出去。
+enum PickClose {
+    Done(pick::Outcome),
+    Cancel,
 }
 
 struct Dlg {
@@ -1324,6 +1335,17 @@ struct App {
     /// 顶条这一帧实际画出来的矩形（胶囊右端会并进 ☰/窗钮那一格，比 `z.path` 宽）。
     /// 条带帧只补它的落地影，不重画顶条本体。
     title_rect: RECT,
+    /// 左上角 Xsee 字标这一帧的实际矩形（含右侧分隔线）：鼠标进没进去按它判。
+    brand_rect: RECT,
+    /// 对话框里的 Xsee 字标矩形。
+    dlg_brand_rect: RECT,
+    /// 指针正压着字标：进/出各触发一次波浪。
+    brand_hot: bool,
+    /// 字标波浪走了多少秒（0 = 从头开始）；`brand_live` 为假时画静止态。
+    brand_t: f64,
+    brand_live: bool,
+    /// 这一帧按"只补顶条"的局部帧画：波浪每帧只脏字标那一小块，不整窗重画。
+    brand_pane: bool,
     /// 顶条胶囊"装下全部内容"需要多宽（上一次绘制量出来的）。
     /// 胶囊按它收窄，面包屑和查找框之间就不会空出一大截——两边间距等于 `gap` 那一档。
     /// 0 = 还没量过，先按 940 的满宽画一帧。
@@ -1581,6 +1603,12 @@ struct App {
     dlg: Option<Dlg>,
     /// 压在确认框底下的那层窗（只有一层）：继续画但不吃点击，确认框关掉后原样换回 dlg。
     dlg_hold: Option<Dlg>,
+    /// 选择器：浮层的壳和标题归 `dlg`（`DlgKind::Pick`），内容和输入归这里。
+    pick: Option<pick::Pick>,
+    /// 选择器的三个回执：关窗后的结果、拖动时的实时值、取消。
+    pick_hooks: Option<pick::Hooks>,
+    /// 这一次关窗要回传什么。确定给结果，其余出口一律取消。
+    pick_close: Option<PickClose>,
     /// 对话框按钮表：一帧画时登记，点击只查它（先登记优先，与旧 `dlg_btns` 一致）。
     dlg_ui: ui::control::Ui,
     /// 对话框行表（页签、结果行、勾选、颜色块等）：点击只查它。
@@ -1658,6 +1686,8 @@ struct App {
     scan_skip: Arc<AtomicUsize>,
     scan_err: Arc<AtomicUsize>,
     scan_stop: Arc<AtomicBool>,
+    /// 扫描那条线的句柄。关窗时要等它收工，不然它随后攒进队列的图没人落盘。
+    scan_join: Option<std::thread::JoinHandle<()>>,
     /// 中间列表的三个过滤开关。只在浏览文件夹时生效；是"暂时藏起来"，不是设定，
     /// 所以不落盘，重启全显示。
     filt_dirs: bool,
@@ -1713,16 +1743,23 @@ struct App {
     sim_qinfo: String,
 }
 
-/// 数据库位置可以换：默认跟着主文件同级的 data；主文件装在系统目录写不动时退回
-/// 缓存目录；他在分类数据库页换过位置就认注册表里那条 db_dir。
+/// 数据库位置：分类库只会摆在 exe 旁的 data\ 或系统缓存目录，不落注册表（他 2026-11-09 定）。
+/// 本进程第一次用到时依次探一次记下；缓存的位置哪天不在盘上了（软件挪了窝）就再探一次。
+/// 两处都没有也能用：默认位置只该在真建类别、写库那一刻才长出来。
 static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn data_dir() -> PathBuf {
     let mut g = DATA_DIR.lock().unwrap();
-    if g.is_none() {
-        *g = Some(pick_data_dir());
+    if let Some(d) = g.as_ref() {
+        if d.is_dir() {
+            return d.clone();
+        }
+        // 缓存的位置没了：挪窝了，重探
+        *g = None;
     }
-    (*g).clone().unwrap_or_default()
+    let d = pick_data_dir();
+    *g = Some(d.clone());
+    d
 }
 
 /// 本该放这一份的位置：exe 旁边的 data。拿不到 exe 路径时才退回缓存目录。
@@ -1749,7 +1786,7 @@ fn dir_writable(dir: &Path) -> bool {
 
 fn pick_data_dir() -> PathBuf {
     let def = default_data_dir();
-    if let Some(d) = ui_str("db_dir").map(PathBuf::from) {
+    if let Some(d) = ui_str("db_dir").map(|s| theme::load_dir_pref(&s)) {
         // 记过位置但那儿现在写不动（盘拔了、目录删了）：回默认，别把库丢在半路。
         if d.is_absolute() && dir_writable(&d) {
             bring_db_along(&d, &def);
@@ -1804,7 +1841,7 @@ fn move_db_dir(to: &Path) -> String {
     if !cur.join("catalog.tsv").is_file() {
         // 还没建过类别，库文件本来就一份没有：直接改认新目录，没东西可复制。
         *DATA_DIR.lock().unwrap() = Some(to.to_path_buf());
-        unsafe { ui_put_str("db_dir", &to.display().to_string()) };
+        unsafe { ui_put_str("db_dir", &theme::store_dir_pref(to)) };
         return format!(
             "数据库位置已改到 {}。\n\n当前一套类别都还没建，所以那还是个空库，第一次归类时才会写出文件。",
             to.display()
@@ -1828,7 +1865,7 @@ fn move_db_dir(to: &Path) -> String {
         );
     }
     *DATA_DIR.lock().unwrap() = Some(to.to_path_buf());
-    unsafe { ui_put_str("db_dir", &to.display().to_string()) };
+    unsafe { ui_put_str("db_dir", &theme::store_dir_pref(to)) };
     format!(
         "数据库已改到 {}。\n\n原来那份还留在 {}，确认新位置没问题再自己删。\n以后每次启动都认这个位置。",
         to.display(),
@@ -2541,6 +2578,12 @@ fn app() -> &'static Mutex<App> {
             dock_w: 0,
             dock_rect: RECT::default(),
             title_rect: RECT::default(),
+            brand_rect: RECT::default(),
+            dlg_brand_rect: RECT::default(),
+            brand_hot: false,
+            brand_t: 0.0,
+            brand_live: false,
+            brand_pane: false,
             sarc_grow: 0,
             path_w: 0,
             pill_now: 0,
@@ -2681,6 +2724,9 @@ fn app() -> &'static Mutex<App> {
             ask_go: 0,
             dlg: None,
             dlg_hold: None,
+            pick: None,
+            pick_hooks: None,
+            pick_close: None,
             dlg_ui: ui::control::Ui::new(),
             dlg_row_ui: ui::control::Ui::new(),
             dlg_drag: None,
@@ -2724,6 +2770,7 @@ fn app() -> &'static Mutex<App> {
             scan_skip: Arc::new(AtomicUsize::new(0)),
             scan_err: Arc::new(AtomicUsize::new(0)),
             scan_stop: Arc::new(AtomicBool::new(false)),
+            scan_join: None,
             filt_dirs: false,
             filt_nonimg: false,
             filt_cat: false,
@@ -2831,9 +2878,112 @@ fn ext_hidden(ext_lower: &str) -> bool {
     v
 }
 
+/// 「认不认识」按资源管理器的口径：看这个扩展名的**最终关联**——`UserChoice`
+/// 优先，其次扩展名默认值、`OpenWithProgids`——找到一个真实存在、自己又没挂
+/// `AlwaysShowExt` 的 ProgID 才算认识。以前只看扩展名键自己的默认值，`.psd`
+/// 那条默认值是空的（真实关联在 UserChoice 的 `Xsee.psd` 上），被误判成
+/// 「不认识」，后缀照旧露着；资源管理器里却是藏着的（他 2026-11-09 报的）。
 fn probe_ext(ext_lower: &str) -> bool {
     unsafe {
         let key = uw(&format!(".{ext_lower}"));
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hk).0 != 0 {
+            return false;
+        }
+        let mut buf = [0u8; 1024];
+        // 扩展名键自己挂的 AlwaysShowExt 仍是第一道闸：挂了就永远露着。
+        let an = uw("AlwaysShowExt");
+        let mut sz = 0u32;
+        let always =
+            RegQueryValueExW(hk, PCWSTR(an.as_ptr()), None, None, None, Some(&mut sz)).0 == 0;
+        // 扩展名默认值（老口径）读出来当第二候选。
+        let mut sz = buf.len() as u32;
+        let def = match RegQueryValueExW(
+            hk,
+            PCWSTR::null(),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut sz),
+        ) {
+            r if r.0 == 0 => reg_sz(&buf, sz),
+            _ => String::new(),
+        };
+        let _ = RegCloseKey(hk);
+        if always {
+            return false;
+        }
+        // UserChoice：Explorer 对这个扩展名的最终选择，最权威。
+        let uc = uw(&format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{ext_lower}\\UserChoice"
+        ));
+        let mut choice = String::new();
+        let mut hku = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(uc.as_ptr()), None, KEY_READ, &mut hku).0 == 0 {
+            let pn = uw("ProgId");
+            let mut sz = buf.len() as u32;
+            if RegQueryValueExW(
+                hku,
+                PCWSTR(pn.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut sz),
+            )
+            .0 == 0
+            {
+                choice = reg_sz(&buf, sz);
+            }
+            let _ = RegCloseKey(hku);
+        }
+        if progid_hides_ext(&choice) || progid_hides_ext(&def) {
+            return true;
+        }
+        // OpenWithProgids 里再扫一遍：装过它能开的那些 ProgID，第一个
+        // 真实存在又没挂 AlwaysShowExt 的就算认识。
+        let mut hk2 = HKEY::default();
+        if RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hk2).0 == 0
+        {
+            let ow = uw("OpenWithProgids");
+            let mut sub = HKEY::default();
+            if RegOpenKeyExW(hk2, PCWSTR(ow.as_ptr()), None, KEY_READ, &mut sub).0 == 0 {
+                let mut name = [0u16; 160];
+                for i in 0.. {
+                    let mut nlen = name.len() as u32;
+                    let e = RegEnumValueW(
+                        sub,
+                        i,
+                        Some(PWSTR(name.as_mut_ptr())),
+                        &mut nlen,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    if e.0 != 0 {
+                        break;
+                    }
+                    if progid_hides_ext(&String::from_utf16_lossy(&name[..nlen as usize])) {
+                        let _ = RegCloseKey(sub);
+                        let _ = RegCloseKey(hk2);
+                        return true;
+                    }
+                }
+                let _ = RegCloseKey(sub);
+            }
+            let _ = RegCloseKey(hk2);
+        }
+        false
+    }
+}
+
+/// ProgID 真实存在（HKCR 合并视图下开得了键）且没挂 AlwaysShowExt 才算数。
+fn progid_hides_ext(progid: &str) -> bool {
+    if progid.is_empty() {
+        return false;
+    }
+    unsafe {
+        let key = uw(progid);
         let mut hk = HKEY::default();
         if RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hk).0 != 0 {
             return false;
@@ -2842,28 +2992,19 @@ fn probe_ext(ext_lower: &str) -> bool {
         let mut sz = 0u32;
         let always =
             RegQueryValueExW(hk, PCWSTR(an.as_ptr()), None, None, None, Some(&mut sz)).0 == 0;
-        let mut known = false;
-        if !always {
-            let mut buf = [0u8; 1024];
-            let mut sz = buf.len() as u32;
-            let r = RegQueryValueExW(
-                hk,
-                PCWSTR::null(),
-                None,
-                None,
-                Some(buf.as_mut_ptr()),
-                Some(&mut sz),
-            );
-            known = r.0 == 0
-                && buf[..(sz as usize).min(buf.len())]
-                    .iter()
-                    .take_while(|&&b| b != 0)
-                    .count()
-                    > 0;
-        }
         let _ = RegCloseKey(hk);
-        !always && known
+        !always
     }
+}
+
+/// 注册表读出来的 REG_SZ：按字节长度换算成 u16 数，到 NUL 截断。
+fn reg_sz(buf: &[u8], cb: u32) -> String {
+    let n = (cb as usize).min(buf.len()) / 2;
+    let u: Vec<u16> = buf[..n * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&u).trim_end_matches('\0').to_string()
 }
 
 /// 排列图标用的三把钥匙：文件名、扩展名、类型说明。
@@ -3022,6 +3163,13 @@ impl App {
         ((self.th.icon as f64 * self.zoom_f()).round() as i32).max(14)
     }
 
+    /// 行内图标右边到文件名起点那一截。原来垫了整个图标的半宽再让一个 `gap`
+    /// （约 25 逻辑像素），图标和字之间空得比名字还宽；收成原来的三分之一
+    /// （他 2026-11-09 定）。画名字、量名字、判点没点在字上，三处都读这一处。
+    fn name_gap(&self) -> i32 {
+        (self.row_icon() / 2 + self.th.gap) / 3
+    }
+
     /// 缩略图真正显示的那块（边距之外）：宽度按格子的宽:高比例跟着高度走。
     fn thumb_box(&self) -> (u32, u32) {
         let h = (self.zoom() as f64 * self.scale).round().max(1.0) as u32;
@@ -3049,7 +3197,11 @@ impl App {
             Mode::List | Mode::Detail => {
                 // 这两档的行高跟着本档那一格缩放数等比走（他 2026-11-03 定：
                 // 顶栏 −/+ 四档都能调，各档分开记）。列宽不动，长的只有行高。
-                let h = ((self.th.row + 4) as f64 * self.zoom_f()).round().max(1.0) as i32;
+                // 2026-11-09：先在 tree_row_h 之外垫 4 的行间缝（30），去掉缝
+                // 按 th.row（26），真机上前后两个文件夹之间还是空；这一版直接
+                // 让行高贴着行内图标走（row_icon()=24），两者同一个数、同一档
+                // 缩放，中间不再另留空白。`g.tree_row_h` 从此只管目录树。
+                let h = self.row_icon();
                 (self.th.cell_w, h)
             }
         }
@@ -3100,9 +3252,51 @@ impl App {
         }
     }
 
-    /// 列表档一列多宽：只放图标和文件名，跟缩略图格子同宽，窗口够宽就多排几列。
+    /// 列表档一列多宽：两侧内衬 + 行内图标 + 到名字的缝 + 名字区。
+    /// 名字区按当前目录里**最长的一条显示名**用真字体实量（`text_w` 自带
+    /// 每串缓存，量过的串不再走 GDI），再收进 4 / 14 字的上下限：
+    /// 普通名字完整显示，个别超长名在封顶处省略号收尾，列与列之间只留
+    /// 固定内衬。换目录、排序、缩放、换字号后键变了才重算，其余每帧读缓存。
+    /// `cell_rect` / `hit` / `cols_n` 三处都读这一份，画在哪和点得到哪永远一致。
     fn list_col_w(&self) -> i32 {
-        self.th.cell_w.max(1)
+        static C: Mutex<(ListColsKey, i32)> = Mutex::new(((0, 0, 0, 0, 0, 0, 0, false), 0));
+        let font = self.th.font.max(1);
+        let min_name = LIST_NAME_MIN_CHARS * font;
+        let max_name = (LIST_NAME_MAX_CHARS + 1) * font;
+        let key: ListColsKey = (
+            fnv64(self.dir.to_string_lossy().as_bytes()),
+            self.stamp,
+            self.entries.len(),
+            self.font.0 as usize,
+            self.th.pad,
+            self.row_icon(),
+            self.th.gap,
+            hide_ext_on(),
+        );
+        if let Ok(c) = C.lock() {
+            if c.0 == key {
+                return c.1;
+            }
+        }
+        // 名字就是拿 `self.font` 画的，量出来的宽和布局同一套单位，
+        // 不再用「全角一个字号、半角零点五五」去估。
+        let longest = unsafe {
+            let hdc = GetDC(None);
+            let w = (0..self.entries.len())
+                .map(|i| text_w(hdc, &self.disp(i), self.font))
+                .max()
+                .unwrap_or(0);
+            let _ = ReleaseDC(None, hdc);
+            w
+        };
+        // 多让一个字：实量按字形来，个别名字真排出来会略宽，不留这点
+        // 余量最长那条反而会被省略号咬掉尾巴。
+        let name_w = (longest + font).clamp(min_name, max_name);
+        let cw = self.th.pad * 2 + self.row_icon() + self.name_gap() + name_w;
+        if let Ok(mut c) = C.lock() {
+            *c = (key, cw);
+        }
+        cw
     }
 
     fn cols_n(&self, gw: i32) -> usize {
@@ -3150,7 +3344,7 @@ impl App {
         let k = self.scale;
         let right = g.right - s.gap;
         let isz = self.row_icon();
-        let name0 = g.left + s.pad + isz + isz / 2 + s.gap;
+        let name0 = g.left + s.pad + isz + self.name_gap();
         let cw = |i: usize| ((self.col_w[i] as f64 * k).round() as i32).max((28.0 * k) as i32);
         // 五列从左往右排，各自多宽就是多宽：拖一条边界只改它左边那一列，
         // 右边那几列只跟着挪位置，宽度一格也不动。以前四条定宽列是从右往左锚的，
@@ -3353,11 +3547,7 @@ impl App {
                     return usize::MAX;
                 }
                 let i = (r as usize) * cols as usize + c as usize;
-                if i >= n {
-                    usize::MAX
-                } else {
-                    i
-                }
+                if i >= n { usize::MAX } else { i }
             }
             _ => {
                 let cw = self.cell_w(g);
@@ -3402,7 +3592,7 @@ impl App {
             }
             Mode::List => {
                 let isz = self.row_icon();
-                let left = r.left + self.th.pad + isz + isz / 2 + self.th.gap;
+                let left = r.left + self.th.pad + isz + self.name_gap();
                 RECT { left, top: r.top, right: r.right - self.th.pad, bottom: r.bottom }
             }
             _ => {
@@ -3543,6 +3733,8 @@ impl App {
         self.fix_total = 0;
         self.fix_done = 0;
         self.fix_bad = 0;
+        // 这一轮重做的图攒在内存里，收尾就落盘，别等下次换目录。
+        cache::batch_flush();
     }
 
     /// 重数这一层的总字节：先让状态栏空着，后台数完心跳再补上。
@@ -3560,6 +3752,8 @@ impl App {
 
     /// 换目录。push=false 给后退/前进用，不能把历史越推越长。
     fn goto(&mut self, dir: &str, hwnd: HWND, push: bool) {
+        // 退出上一个目录：它攒在内存里的缩略图这就交出去落盘。
+        cache::batch_flush();
         // 来源五花八门（面包屑、历史、拖拽、参数），斜杠先归一。
         let mut d = dir.replace('/', "\\");
         if d.len() > 3 && d.ends_with('\\') {
@@ -4006,6 +4200,12 @@ impl App {
             }
             if let Some(ed) = self.dlg_edit {
                 let _ = SendMessageW(ed, WM_SETFONT, Some(WPARAM(self.zf[theme::Z_DLG].f.0 as usize)), Some(LPARAM(1)));
+            }
+            // 选择器里的框走的是同一支标准字：换肤/改号之后也要跟着换手。
+            if let Some(p) = self.pick.as_ref() {
+                for ed in p.edits.values() {
+                    let _ = SendMessageW(*ed, WM_SETFONT, Some(WPARAM(self.zf[theme::Z_DLG].f.0 as usize)), Some(LPARAM(1)));
+                }
             }
             if let Some(ed) = self.ren_edit {
                 // 改名框创建时拿的是当时的 g.font——一帧画完停在对话框那一块上，取同一支。
@@ -6284,6 +6484,12 @@ fn fine(s: &Theme) -> bool {
     s.style.is_fine()
 }
 
+/// 地面是不是纯色。条带帧把上一屏整体搬 dy，墙也跟着搬：纯色平移不变，搬过来的
+/// 像素逐位对得上；渐变 / 图片墙会整片错位，那几档退回整块重画。
+fn wall_solid() -> bool {
+    theme::visual().bg() == glass::BG_SOLID
+}
+
 /// 弹层行位：普通行高与上内衬都问皮肤（稿子 32 / 6），皮肤没配就回落到老口径
 /// （`Size::Lg` / `MENU_INSET`，行横贯整条）。`ui::menu::draw_panel` 只认这份
 /// `(序号, 矩形)`；行序就是登记序。
@@ -7233,7 +7439,9 @@ unsafe fn paint_title(hdc: HDC, a: &mut App, s: &Theme, rc: &RECT) {
         let title = xsee_host::viewer::title();
         // 左端先立同一枚 Xsee 字标，文件名紧接着它右边那格起排。
         let all = if let Some((padl, _)) = brand_seg {
-            glass::brand(hdc, s, g, padl)
+            let (bw, rect) = glass::brand_wave(hdc, s, g, padl, a.brand_t, a.brand_live);
+            a.brand_rect = rect;
+            bw
         } else {
             0
         };
@@ -8128,7 +8336,9 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     // 软件名当 logo 用：`glass::brand` 是三扇窗共用的唯一实现（主窗、查看窗、编辑窗
     // 同一处起笔、同一号字、同一道分隔线）。字标右边那道组间分隔线也算在这一段里，
     // 整行内容从线右边起排——place_row 的起点、查找框左让位、面包屑 bx0 全用 content_l。
-    let brand_all = glass::brand(hdc, s, p, padl);
+    let brand_all = glass::brand_wave(hdc, s, p, padl, a.brand_t, a.brand_live);
+    a.brand_rect = brand_all.1;
+    let brand_all = brand_all.0;
     let content_l = p.left + padl + brand_all;
 
     let zslot = cfg.item("zoom");
@@ -11587,7 +11797,8 @@ unsafe fn conv_command(hwnd: HWND, id: usize, x: i32, r: &RECT, dbl: bool) -> bo
             return true;
         }
         C_BROWSE_OUT => {
-            if let Some(dir) = browse_for_folder(hwnd, "选择输出文件夹") {
+            let init = app().lock().unwrap().conv_out.clone();
+            pick_folder(hwnd, "选择输出文件夹", &init, |hwnd, dir| unsafe {
                 let ed = {
                     let mut g = app().lock().unwrap();
                     g.conv_out = dir.clone();
@@ -11598,7 +11809,7 @@ unsafe fn conv_command(hwnd: HWND, id: usize, x: i32, r: &RECT, dbl: bool) -> bo
                     set_edit_text(ed, &dir);
                 }
                 refresh(hwnd);
-            }
+            });
             return true;
         }
         C_SYNC => {
@@ -13436,6 +13647,7 @@ unsafe fn paint_grid(
     // 列表 / 详细两档也不铺整行底：只有选中行上 `sel_face` 色纱，空白行直接露底图。
     // 卡片档的行缝同理，透出来的就是同一条底图。
     let listy = matches!(a.mode, Mode::List | Mode::Detail);
+    let solid_wall = wall_solid();
     // 底色只有底图这一层：卡片自己是白，落在底图上才分得出浮片。
     // 条带帧成不成就看补缝：缝里的底图补回来了才留 band，补不成所有格子重画。
     // `seam_skip()`（XSEE_SEAM=0）的实验口径：滑动中整段跳过贴缝。影子跟卡一起被
@@ -13446,6 +13658,19 @@ unsafe fn paint_grid(
     if band.is_some() {
         if seam_skip() {
             // 实验口径：不贴缝，影子也就不用重铸（见下面跳过分支）。
+        } else if listy {
+            // 列表 / 详细两档的行不铺底、直接露墙，露墙的地方就是整块网格，没有"缝"
+            // 可补。纯色墙平移不变，搬过来的行逐位对得上；渐变 / 图片墙会整片错位，
+            // 这两档退回整块重画。
+            if !solid_wall {
+                band = None;
+            } else if let Some(b) = band {
+                // 行自己不铺底：ScrollDC 搬完，新露出来那条里还是上一行的旧像素，
+                // 不先贴回墙，新字就排在旧字上，滚一帧叠一层（他 2026-11-10 报的
+                // 列表滚动文字重叠）。卡片档靠 ground_gaps + 不透明卡面盖住，这两档
+                // 只有这一条带子要补。
+                paste_card_wall(hdc, &b);
+            }
         } else if !ground_gaps(hdc, a, &g, s) {
             band = None;
         }
@@ -13544,15 +13769,18 @@ unsafe fn paint_grid(
                 // 位置烘进去的，跟着搬运就整体错位，卡边一圈对不上墙。
                 // 这格必须整卡重画（重画里会先 paste_card_wall 再叠半透明）。
                 // 这一拍刚到的缩略图同理：搬过来的是上一屏那张空卡，跳过去就一直是空的。
-                if sheer || fresh.contains(&i) {
+                // 纯色墙下卡面里那截墙平移不变，图标档没有缩略图可等、整屏都是透墙卡面，
+                // 跳过去才是条带的意义；列表 / 详细两档压根不画卡面，sheer 与它们无关。
+                let sheer_hold = sheer && !listy && !(a.mode == Mode::Small && solid_wall);
+                if sheer_hold || fresh.contains(&i) {
                     // 落到下面整卡重画。
                 } else {
                     // 补缝刚把行缝贴回了墙，这格卡底下的落地影也一起被擦了
                     // （影不在搬运的像素里——它在缝里，缝已经被贴成墙）。
                     // 原样补一道：只补卡底以下那截，卡片自己的像素碰都不碰。
                     // `seam_skip()` 时不补：缝没贴墙，搬过来的影子本来就是对的，
-                    // 再叠一遍只会影上加影。
-                    if fine(s) && !seam_skip() {
+                    // 再叠一遍只会影上加影。列表 / 详细两档的行没有落地影。
+                    if fine(s) && !listy && !seam_skip() {
                         let hot_t = if i == a.hover {
                             ease_css(a.card_t)
                         } else if i == a.card_off {
@@ -13645,13 +13873,15 @@ unsafe fn paint_grid(
             if !is_dir && a.cat_flag(i) {
                 let t = (9.0 * k).round().max(7.0) as i32;
                 let ty = r.top + (r.bottom - r.top - isz) / 2;
-                let tag = RECT { left: ib.right - t, top: ty, right: ib.right, bottom: ty + t };
+                // 角标压在图标自己的右上角：图标右边到名字只剩三分之一截，
+                // 还挂在图标槽右缘就会蹭到第一个字上。
+                let tag = RECT { left: ib.left + isz - t, top: ty, right: ib.left + isz, bottom: ty + t };
                 fill(hdc, &tag, s.skin.text(TextRole::Secondary));
             }
             // 列表档一列只放图标 + 名字，名字从本单位格的图标右边起；
             // 详细资料还是整行排，名字按表头那条列线走。
             let (nl, nr) = if a.mode == Mode::List {
-                (r.left + s.pad + isz + isz / 2 + s.gap, r.right - s.pad)
+                (r.left + s.pad + isz + a.name_gap(), r.right - s.pad)
             } else {
                 (cx.name, (cx.typ - 4).min(cx.right).max(cx.name))
             };
@@ -15451,7 +15681,8 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
         DlgKind::SimSearch => (560.0, 664.0 + THUMB_TIER.1 as f64 / k),
         // 关联页：顶部说明、三组五列格式勾选（56 个扩展名正好排满）、底下结果行和三个按钮。
         DlgKind::Assoc => (620.0, 620.0),
-        DlgKind::Ask => return None,
+        // 选择器的宽高按内容算（`pick::Pick::size`），由 open_pick 自己摆。
+        DlgKind::Ask | DlgKind::Pick => return None,
     };
     Some(((w * k).round() as i32, (h * k).round() as i32))
 }
@@ -15477,7 +15708,8 @@ fn dlg_title(kind: DlgKind, ask: &str) -> &str {
         DlgKind::ScanRule => "扫描排除规则",
         DlgKind::SimSearch => "以图搜图",
         DlgKind::Assoc => "文件关联",
-        DlgKind::Ask => ask,
+        // 选择器的标题和确认框一样，开窗那一刻定下存在 `ask_title` 里。
+        DlgKind::Ask | DlgKind::Pick => ask,
     }
 }
 
@@ -15507,7 +15739,7 @@ fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
         DlgKind::RenameCat => (72.0, 28.0, 16.0),
         // 皮肤设置窗已在上面单独处理（输入框走正页那条基线）。
         DlgKind::FmtOpt | DlgKind::Skin | DlgKind::CatDb | DlgKind::ThumbDb | DlgKind::ScanRule | DlgKind::SimSearch
-        | DlgKind::Assoc | DlgKind::Ask => return None,
+        | DlgKind::Assoc | DlgKind::Ask | DlgKind::Pick => return None,
     };
     Some(RECT {
         left: r.left + (16.0 * k) as i32,
@@ -15682,48 +15914,6 @@ fn rn_preview(a: &App, live_tpl: &str) -> Vec<(String, String)> {
 unsafe fn swatch(hdc: HDC, r: &RECT, c: u32, s: &Theme, hot: bool) {
     fill(hdc, r, c);
     frame(hdc, r, if hot { s.skin.acc } else { s.skin.line });
-}
-
-unsafe fn pick_color(hwnd: HWND, initial: u32) -> Option<u32> {
-    let mut custom = [COLORREF(0); 16];
-    let mut cc = CHOOSECOLORW {
-        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-        hwndOwner: hwnd,
-        rgbResult: cref(initial),
-        lpCustColors: custom.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN,
-        ..Default::default()
-    };
-    if ChooseColorW(&mut cc).as_bool() {
-        let v = cc.rgbResult.0;
-        Some(((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff))
-    } else {
-        None
-    }
-}
-
-unsafe fn pick_font(hwnd: HWND, face: &str, px: i32) -> Option<String> {
-    let mut lf = LOGFONTW::default();
-    lf.lfHeight = -px.max(9);
-    lf.lfCharSet = DEFAULT_CHARSET;
-    for (i, c) in face.encode_utf16().take(lf.lfFaceName.len() - 1).enumerate() {
-        lf.lfFaceName[i] = c;
-    }
-    let mut cf = CHOOSEFONTW {
-        lStructSize: std::mem::size_of::<CHOOSEFONTW>() as u32,
-        hwndOwner: hwnd,
-        lpLogFont: &mut lf,
-        iPointSize: (px * 75) / 10,
-        Flags: CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT,
-        ..Default::default()
-    };
-    if ChooseFontW(&mut cf).as_bool() {
-        let n = lf.lfFaceName.iter().position(|c| *c == 0).unwrap_or(lf.lfFaceName.len());
-        let s = String::from_utf16_lossy(&lf.lfFaceName[..n]);
-        if s.is_empty() { None } else { Some(s) }
-    } else {
-        None
-    }
 }
 
 /// 步进两档字号里的「标准字」。皮肤设置窗开着时改的是草稿：界面上马上跟着变，点确定才写文件。
@@ -16357,13 +16547,29 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
     // 第 6 色的空白色/贴图同样不在这里落笔：对话框是画在主窗缓冲里的浮层，
     // 壳面底下直接就是主窗那一层（空白层/四栏），透出来的就是它。
     let tr = RECT { left: tbar.left + (12.0 * k) as i32, top: tbar.top, right: tbar.right - (st.bw + st.pad + (6.0 * k) as i32), bottom: tbar.bottom };
-    txt(hdc, &tr, dlg_title(kind, &ask_title), st.ink, a.font_b, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    let ttxt = dlg_title(kind, &ask_title);
+    txt(hdc, &tr, ttxt, st.ink, a.font_b, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     let xr = RECT {
         left: tbar.right - st.pad - st.bw,
         top: tbar.top + (tbar.bottom - tbar.top - st.bh) / 2,
         right: tbar.right - st.pad,
         bottom: tbar.top + (tbar.bottom - tbar.top - st.bh) / 2 + st.bh,
     };
+    // 小窗标题栏中间那枚 Xsee 字标：纯静态、不登记命中（他 2026-11-10 要的）。
+    // 夹在标题字和 ✕ 之间的空白里居中；两边让不出 12 设计像素就不画，绝不压字。
+    if !matches!(kind, DlgKind::Ask) {
+        let tw = text_w(hdc, ttxt, a.font_b);
+        let bw = glass::brand_w(hdc, s, tbar.bottom - tbar.top);
+        let left = tbar.left + (tbar.right - tbar.left - bw) / 2;
+        let gap = (12.0 * k) as i32;
+        if left >= tr.left + tw + gap && left + bw <= xr.left - gap {
+            let bar = RECT { left, top: tbar.top, right: left + bw, bottom: tbar.bottom };
+            let (_, rect) = glass::brand_wave(hdc, s, bar, 0, a.brand_t, a.brand_live);
+            a.dlg_brand_rect = rect;
+        } else {
+            a.dlg_brand_rect = RECT::default();
+        }
+    }
     let xhot = over(&xr, a.pt.0, a.pt.1);
     // 标题条关闭 ✕：常态主墨黑档（深色条上即它的亮墨）、悬停主题色本体。
     let xic = icon_ink(
@@ -17762,6 +17968,13 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 dlg_button(hdc, a, s, r1, D_OK, "确定", true);
             }
         }
+        DlgKind::Pick => {
+            // 壳和标题条上面已经画好；正文、外框、行、滚动条、色块、预览都归 pick。
+            // 输入框是原生子窗口，由 `place_pick_edits` 摆，这里只画它们的自绘外框。
+            if let Some(p) = a.pick.as_mut() {
+                p.paint(hdc, rect, tbar.bottom, &s.skin, k, a.font, a.font_sm_b, a.pt, &mut a.dlg_ui);
+            }
+        }
         DlgKind::Skin => {
             // 这个窗里改的一切都先进草稿，再马上叠到界面上：色块、字号、字体和主窗口一起跟着变，
             // 敢随便试。点确定弹一个窗问一句要不要写进皮肤文件，取消就退回打开那一刻。
@@ -18320,7 +18533,8 @@ unsafe fn set_edit_text(ed: HWND, s: &str) {
 }
 
 unsafe fn place_edit(hwnd: HWND) {
-    let _ = hwnd;
+    // 选择器那几格跟对话框的框同一口径：换尺寸、换档、拖完松手都从这里一起摆。
+    place_pick_edits(hwnd);
     // 锁只用来读"框该摆哪儿"，读到就松：下面的藏/露会同步发 EN_KILLFOCUS/EN_SETFOCUS
     // 回 WM_COMMAND，那条路还要拿这把 app 锁，攥着锁做这几下就是自己把自己锁死。
     let (ed, r, k) = {
@@ -18960,7 +19174,11 @@ unsafe fn assoc_recheck(hwnd: HWND) {
         // 同一句话只组一次：状态栏和关联页底部那句是同一个结论的两个落点。
         g.msg = line.clone();
         g.assoc_msg = line;
-        g.flash = Some(Instant::now());
+        // 这里不点火整窗提示纱（g.flash）。那层纱是给"用户刚办成一件事"的反馈
+        // （剪切/复制/设壁纸），而启动复查是后台自愈：exe 挪了窝（拷到别的目录、
+        // 重编后换文件夹跑）时注册表里的关联还指着旧路径，每次换目录第一次启动
+        // 都会改一遍——要是也过纱，就是"换个文件夹进软件必闪一下"（他 2026-11-09 报的）。
+        // 结论走状态栏和关联页，不再抢整窗的戏。
     }
     refresh(hwnd);
 }
@@ -19108,6 +19326,226 @@ unsafe fn open_ask(hwnd: HWND, title: &str, body: &str, yes: bool, cmd: usize) {
         let _ = DestroyWindow(ed);
     }
     refresh(hwnd);
+}
+
+/// 打开选择器（文件 / 文件夹 / 颜色 / 字体）。壳、标题条、✕ 仍归对话框那一套画，
+/// 内容和输入归 `pick`；`hooks` 的三个回执在窗关掉之后才跑。
+/// 和确认框一样只叠一层：已有设置窗就先压到 `dlg_hold` 上，答完换回来。
+unsafe fn open_pick(hwnd: HWND, p: pick::Pick, hooks: pick::Hooks) {
+    let mut dlg_ed: Option<HWND> = None;
+    {
+        let mut g = app().lock().unwrap();
+        if g.dlg.is_some() {
+            // 已经有确认框压着一层，或者这本来就是另一扇选择器：不再叠第二层。
+            if g.dlg_hold.is_some() || g.dlg.as_ref().is_some_and(|d| d.kind == DlgKind::Pick) {
+                return;
+            }
+            g.dlg_hold = g.dlg.take();
+            dlg_ed = g.dlg_edit.take();
+        }
+        g.open_menu = None;
+        g.open_sub = None;
+        let k = g.scale;
+        let rc = client(hwnd);
+        let (w, h) = p.size(k);
+        let title = p.title();
+        g.pick = Some(p);
+        g.pick_hooks = Some(hooks);
+        g.pick_close = None;
+        g.dlg = Some(Dlg {
+            kind: DlgKind::Pick,
+            rect: dlg_rect(&rc, w, h),
+            fmt: 0,
+            opt: encode::Opt::default(),
+            scope_db: false,
+            combo_open: false,
+            ask_title: title,
+            ask_body: String::new(),
+            ask_yes: false,
+            ask_cmd: 0,
+            look_draft: Default::default(),
+            skin_before: Default::default(),
+            look_keep: false,
+            save_as: false,
+            arm_del: false,
+            vis_scroll: 0,
+        });
+    }
+    if let Some(ed) = dlg_ed {
+        let _ = DestroyWindow(ed);
+    }
+    place_pick_edits(hwnd);
+    refresh(hwnd);
+}
+
+/// 处理一次选择器输入：先把框里的字收进来，再交给 pick，最后把结果写回框和屏幕。
+/// 所有鼠标/键盘入口都走这一条，输入框和状态不会各说各话。
+unsafe fn pick_do(hwnd: HWND, f: impl FnOnce(&mut pick::Pick, RECT, i32, f64) -> pick::Act) {
+    let (act, texts) = {
+        let mut g = app().lock().unwrap();
+        let Some((rect, top, k)) = g
+            .dlg
+            .as_ref()
+            .filter(|d| d.kind == DlgKind::Pick)
+            .map(|d| (d.rect, d.rect.top + refwin::glass_strip(&g.th).h, g.scale))
+        else {
+            return;
+        };
+        let Some(p) = g.pick.as_mut() else { return };
+        // 顺序不能反：先收用户的字，动作改完状态后再写回框。反了会把刚打的字盖掉。
+        let _ = p.sync_from_edits();
+        let act = f(p, rect, top, k);
+        let texts: Vec<(usize, String)> =
+            p.edit_rects(rect, top, k).into_iter().map(|(id, _)| (id, p.edit_text(id))).collect();
+        (act, texts)
+    };
+    // 框里那一份跟着状态走：只在这份真变了时才写（用户正在打的字不会被按回去）。
+    for (id, text) in texts {
+        let ed = app().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(&id).copied());
+        if let Some(ed) = ed {
+            if edit_text(ed) != text {
+                set_edit_text(ed, &text);
+            }
+        }
+    }
+    pick_after(hwnd, act);
+}
+
+/// 选择器一次动作之后的收尾：确定/取消关窗，实时值交给宿主，焦点/捕获照办。
+unsafe fn pick_after(hwnd: HWND, act: pick::Act) {
+    match act {
+        pick::Act::None => {}
+        pick::Act::Accept => {
+            close_pick(hwnd, true);
+            return;
+        }
+        pick::Act::Cancel => {
+            close_pick(hwnd, false);
+            return;
+        }
+        pick::Act::Live(live) => {
+            let cb = app().lock().unwrap().pick_hooks.as_ref().and_then(|h| h.live.clone());
+            if let Some(cb) = cb {
+                cb(hwnd, live);
+            }
+        }
+        pick::Act::FocusList => {
+            let _ = SetFocus(Some(hwnd));
+        }
+        pick::Act::Capture => {
+            let _ = SetCapture(hwnd);
+        }
+    }
+    place_pick_edits(hwnd);
+    // 新建文件夹那一档要直接进改名：框建好之后把焦点交过去。
+    let focus = {
+        let mut g = app().lock().unwrap();
+        g.pick.as_mut().and_then(|p| p.take_focus())
+    };
+    if let Some(id) = focus {
+        let ed = app().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(&id).copied());
+        if let Some(ed) = ed {
+            let _ = SetFocus(Some(ed));
+            let _ = SendMessageW(ed, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+    refresh(hwnd);
+}
+
+/// 选择器的原生输入框：该有几只、摆哪儿、框里是什么字，每次输入后对齐一遍。
+/// 建/毁/摆全在锁外做：销毁带焦点的 EDIT 会同步发 EN_KILLFOCUS 回 WM_COMMAND，
+/// 那条路还要拿这把 app 锁。
+unsafe fn place_pick_edits(hwnd: HWND) {
+    let (want, font, k, dragging) = {
+        let g = app().lock().unwrap();
+        let Some(d) = g.dlg.as_ref().filter(|d| d.kind == DlgKind::Pick) else { return };
+        let Some(p) = g.pick.as_ref() else { return };
+        let top = d.rect.top + refwin::glass_strip(&g.th).h;
+        let want: Vec<(usize, RECT, String)> = p
+            .edit_rects(d.rect, top, g.scale)
+            .into_iter()
+            .map(|(id, r)| (id, r, p.edit_text(id)))
+            .collect();
+        (want, g.zf[theme::Z_DLG].f, g.scale, DRAGGING.load(Ordering::Relaxed))
+    };
+    // 这一场不再需要的框（退出改名、关掉文件名框）先摘柄、锁外销毁。
+    let stale: Vec<HWND> = {
+        let mut g = app().lock().unwrap();
+        let Some(p) = g.pick.as_mut() else { return };
+        let ids: Vec<usize> = want.iter().map(|(id, _, _)| *id).collect();
+        let stale: Vec<usize> = p.edits.keys().copied().filter(|id| !ids.contains(id)).collect();
+        stale.into_iter().filter_map(|id| p.edits.remove(&id)).collect()
+    };
+    for ed in stale {
+        let _ = DestroyWindow(ed);
+    }
+    for (id, r, text) in &want {
+        let have = app().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(id).copied());
+        let ed = match have {
+            Some(ed) => ed,
+            None => {
+                let spec = ui::field::FieldSpec {
+                    id: *id,
+                    text: text.as_str(),
+                    numeric: false,
+                    max_len: 0,
+                    center: false,
+                };
+                let Some(ed) = ui::field::open(hwnd, *r, k, &spec, font) else { continue };
+                let kept = {
+                    let mut g = app().lock().unwrap();
+                    match g.pick.as_mut() {
+                        Some(p) => {
+                            p.edits.insert(*id, ed);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if !kept {
+                    let _ = DestroyWindow(ed);
+                    return;
+                }
+                ed
+            }
+        };
+        // 拖浮层期间框一步都不挪：真子窗口一挪系统就在新位置自己画一份，
+        // 父窗口那几帧跟不上，一路拖出叠影（与 `place_edit` 同一条理由）。
+        if dragging {
+            if IsWindowVisible(ed).as_bool() {
+                DLG_EDIT_FOCUS.store(GetFocus() == ed, Ordering::Relaxed);
+                let _ = ShowWindow(ed, SW_HIDE);
+            }
+            continue;
+        }
+        ui::field::place(ed, *r, k);
+        if !IsWindowVisible(ed).as_bool() {
+            let _ = ShowWindow(ed, SW_SHOWNOACTIVATE);
+            if DLG_EDIT_FOCUS.swap(false, Ordering::Relaxed) {
+                let _ = SetFocus(Some(ed));
+            }
+        }
+    }
+}
+
+/// 关选择器。`accept` 为真时把当前选中的结果交给宿主；没有可交的结果（文件名还是空的）
+/// 就不关窗。真正的拆除和回执都在 `close_dlg`，所有出口（✕、Esc、确定）走同一条路。
+unsafe fn close_pick(hwnd: HWND, accept: bool) {
+    let out = {
+        let mut g = app().lock().unwrap();
+        let Some(p) = g.pick.as_mut() else { return };
+        // 点确定时框里最后那几个字也算数。
+        let _ = p.sync_from_edits();
+        if accept { p.outcome() } else { None }
+    };
+    if accept && out.is_none() {
+        return;
+    }
+    app().lock().unwrap().pick_close = Some(match out {
+        Some(o) if accept => PickClose::Done(o),
+        _ => PickClose::Cancel,
+    });
+    close_dlg(hwnd);
 }
 
 /// 头一回点「以图搜图」先讲一页：这一页怎么使、库和文件夹在哪维护、规则怎么写。
@@ -19284,110 +19722,57 @@ unsafe fn skin_save_as(hwnd: HWND) {
     app().lock().unwrap().msg = format!("已另存为皮肤「{name}」");
 }
 
-/// 导入/导出用的系统文件框。过滤器只列 `.skin`，起步落在当前皮肤目录。
-unsafe fn pick_skin_file(hwnd: HWND, save: bool) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 1024];
-    if save {
-        let name = app().lock().unwrap().skin.clone();
-        for (i, c) in name.encode_utf16().take(buf.len() - 1).enumerate() {
-            buf[i] = c;
-        }
-    }
-    let filter: Vec<u16> = "皮肤文件 (*.skin)\0*.skin\0所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
-    let dir: Vec<u16> = theme::skin_dir().to_string_lossy().encode_utf16().chain([0]).collect();
-    let title_w = pw(if save { "导出皮肤" } else { "导入皮肤" });
-    let ext_w = pw("skin");
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrInitialDir: PCWSTR(dir.as_ptr()),
-        lpstrTitle: PCWSTR(title_w.as_ptr()),
-        Flags: OFN_EXPLORER
-            | OFN_PATHMUSTEXIST
-            | OFN_HIDEREADONLY
-            | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
-        lpstrDefExt: PCWSTR(ext_w.as_ptr()),
-        ..Default::default()
-    };
-    let ok = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
-    if !ok.as_bool() {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let mut p = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
-    if save
-        && p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() != Some("skin")
-    {
-        p.set_extension("skin");
-    }
-    Some(p)
-}
-
-/// 第 6 色选一张贴图 / 窗口背景选一张图：只返回路径，落笔分别在 `glass::blank`、`glass::photo_ground`。
-unsafe fn pick_image(hwnd: HWND, title: &str) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 1024];
-    let filter: Vec<u16> = "图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title_w = pw(title);
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrTitle: PCWSTR(title_w.as_ptr()),
-        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_FILEMUSTEXIST,
-        ..Default::default()
-    };
-    if !GetOpenFileNameW(&mut ofn).as_bool() {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
-}
-
-/// 第 6 色选一张贴图。
-unsafe fn pick_blank_image(hwnd: HWND) -> Option<PathBuf> {
-    pick_image(hwnd, "选择空白区贴图")
-}
-
-/// 窗口背景选一张图（背景模式选「图片」时铺整窗）。
-unsafe fn pick_bg_image(hwnd: HWND) -> Option<PathBuf> {
-    pick_image(hwnd, "选择背景图片")
-}
-
 /// 导入一套 .skin：只读成草稿，点确定/另存为才真正落盘；读不懂就只报一句。
 unsafe fn skin_import(hwnd: HWND) {
-    let Some(p) = pick_skin_file(hwnd, false) else { return };
-    match theme::look_of_file(&p) {
-        Ok(look) => {
-            let mut g = app().lock().unwrap();
-            if let Some(d) = g.dlg.as_mut() {
-                d.look_draft = look;
-                d.save_as = false;
-                d.arm_del = false;
-                d.vis_scroll = 0;
+    let dir = theme::skin_dir().to_string_lossy().to_string();
+    pick_open_files(
+        hwnd,
+        "导入皮肤",
+        &dir,
+        vec![("皮肤文件".to_string(), vec!["skin".to_string()]), ("所有文件".to_string(), Vec::new())],
+        false,
+        move |hwnd, files| unsafe {
+            let Some(first) = files.into_iter().next() else { return };
+            let p = PathBuf::from(first);
+            match theme::look_of_file(&p) {
+                Ok(look) => {
+                    let mut g = app().lock().unwrap();
+                    if let Some(d) = g.dlg.as_mut() {
+                        d.look_draft = look;
+                        d.save_as = false;
+                        d.arm_del = false;
+                        d.vis_scroll = 0;
+                    }
+                    g.apply_draft(hwnd);
+                    g.msg = format!("已把「{}」读成草稿；点确定或另存为才会留下。", p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+                    drop(g);
+                }
+                Err(e) => {
+                    app().lock().unwrap().msg = format!("导入失败：{e}");
+                }
             }
-            g.apply_draft(hwnd);
-            g.msg = format!("已把「{}」读成草稿；点确定或另存为才会留下。", p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
-            drop(g);
-        }
-        Err(e) => {
-            app().lock().unwrap().msg = format!("导入失败：{e}");
-        }
-    }
-    refresh(hwnd);
+            refresh(hwnd);
+        },
+    );
 }
 
 /// 导出：把当前草稿按 `theme::skin_text` 写成一份 .skin，和「另存为」同一个格式。
 unsafe fn skin_export(hwnd: HWND) {
-    let Some(p) = pick_skin_file(hwnd, true) else { return };
+    let dir = theme::skin_dir().to_string_lossy().to_string();
+    pick_save_file(
+        hwnd,
+        "导出皮肤",
+        &dir,
+        vec![("皮肤文件".to_string(), vec!["skin".to_string()]), ("所有文件".to_string(), Vec::new())],
+        "skin",
+        "",
+        move |hwnd, path| unsafe {
+            skin_export_to(hwnd, Path::new(&path));
+        },
+    );
+}
+
+unsafe fn skin_export_to(hwnd: HWND, p: &Path) {
     let (cur, draft, base) = {
         let g = app().lock().unwrap();
         let Some(d) = g.dlg.as_ref() else { return };
@@ -19465,6 +19850,20 @@ unsafe fn drop_dlg_edit() {
 unsafe fn close_dlg(hwnd: HWND) {
     drop_dlg_edit();
     drop_rule_edits();
+    // 选择器：输入框句柄、回执、这一次的结论都在这里一次摘干净。
+    // 句柄先摘、锁外销毁：DestroyWindow 会同步发 EN_KILLFOCUS 回 WM_COMMAND。
+    let (pick_edits, pick_hooks, pick_close) = {
+        let mut g = app().lock().unwrap();
+        let edits = g
+            .pick
+            .take()
+            .map(|p| p.edits.into_values().collect::<Vec<HWND>>())
+            .unwrap_or_default();
+        (edits, g.pick_hooks.take(), g.pick_close.take())
+    };
+    for ed in pick_edits {
+        let _ = DestroyWindow(ed);
+    }
     let revert = {
         let mut g = app().lock().unwrap();
         // 皮肤设置窗是边改边在界面上预览的，所以取消、Esc、"不覆盖"这些出口都得把
@@ -19474,8 +19873,8 @@ unsafe fn close_dlg(hwnd: HWND) {
             _ => None,
         };
         g.dlg = None;
-    g.dlg_ui.clear();
-    g.dlg_row_ui.clear();
+        g.dlg_ui.clear();
+        g.dlg_row_ui.clear();
         // 确认框关掉不算关窗：把压在底下那层设置窗换回来，界面维持预览的样子，人还在窗里。
         g.dlg = g.dlg_hold.take();
         // 窗都关了，拖动这件事跟着作废（不然那个短路会把刷新一直按下）。
@@ -19497,6 +19896,22 @@ unsafe fn close_dlg(hwnd: HWND) {
     }
     let _ = SetFocus(Some(hwnd));
     refresh(hwnd);
+    // 选择器的回执放到最后：它可能顺手再开一扇窗（比如导入确认），
+    // 上面那些关窗收尾都已经落定，不会被这一执行覆盖。
+    if let Some(mut h) = pick_hooks {
+        match pick_close {
+            Some(PickClose::Done(o)) => {
+                if let Some(f) = h.done.take() {
+                    f(hwnd, o);
+                }
+            }
+            _ => {
+                if let Some(f) = h.cancel.take() {
+                    f(hwnd);
+                }
+            }
+        }
+    }
 }
 
 fn walk_images(dir: &Path, key: &str, depth: usize, out: &mut Vec<String>) {
@@ -19979,7 +20394,7 @@ unsafe fn start_dir_scan(hwnd: HWND, only: Option<usize>) {
         (done, added, skip, err, stop)
     };
     refresh(hwnd);
-    std::thread::spawn(move || {
+    let h = std::thread::spawn(move || {
         job::init_com();
         // 找图和出图同时跑：两路分头揽文件夹，找到一张就投进通道，四路从通道里取着出图。
         // 以前是先把整棵目录树走完才开始出图——慢盘上光是把几十万个文件名念一遍就要几十秒，
@@ -20152,6 +20567,9 @@ unsafe fn start_dir_scan(hwnd: HWND, only: Option<usize>) {
         for h in handles {
             let _ = h.join();
         }
+        // 出图线都收了，把还攒着的交出去落盘。中途停止也要落：图已经做出来了，丢掉就得重扫。
+        // 下面那条"已扫目录"状态才是停下来就不写的，两件事分开。
+        cache::batch_flush();
         let lanes_end = gate.lanes();
         let stopped = stop.load(Ordering::Relaxed);
         // 走完的文件夹整批落盘。中途停下的这一趟一条都不写：那轮没走完，
@@ -20212,6 +20630,7 @@ unsafe fn start_dir_scan(hwnd: HWND, only: Option<usize>) {
             let _ = PostMessageW(Some(hwnd), WM_PV, WPARAM(0), LPARAM(0));
         }
     });
+    app().lock().unwrap().scan_join = Some(h);
 }
 
 /// 以图搜图那一页不模态：这一下落在浮层外面，就算底下那屏的。判据只写这一处，
@@ -20432,14 +20851,6 @@ unsafe fn start_sim_search(hwnd: HWND) {
     });
 }
 
-/// 备份文件夹名里的时间戳：2026-10-21_014530。
-unsafe fn stamp_now() -> String {
-    let st = GetLocalTime();
-    format!(
-        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    )
-}
 
 const DB_TAR: &str = r"C:\Windows\System32\tar.exe";
 
@@ -20733,6 +21144,8 @@ unsafe fn start_thumb_all(hwnd: HWND) {
             let m = bad.load(Ordering::Relaxed);
             let miss = gone.load(Ordering::Relaxed);
             let stopped = stop.load(Ordering::Relaxed);
+            // 重做的这些先交出去落盘，再报结果。
+            cache::batch_flush();
             let mut g = app().lock().unwrap();
             g.db_thumb = if stopped {
                 format!("重建已停止：这一轮重做了 {n} / {total} 张，其中 {m} 张对不上，已全部换成重解的。")
@@ -21231,135 +21644,110 @@ unsafe fn dlg_ok(hwnd: HWND) {
                 D_COVER_YES,
             );
         }
+        // 选择器的回车已经由 key() 转给 pick 自己判（这里只兜住别的入口误调）。
+        DlgKind::Pick => {}
     }
 }
 
-unsafe fn browse_for_folder(hwnd: HWND, title: &str) -> Option<String> {
-    let mut disp = [0u16; 260];
-    let bi = BROWSEINFOW {
-        hwndOwner: hwnd,
-        pszDisplayName: PWSTR(disp.as_mut_ptr()),
-        lpszTitle: PCWSTR(pw(title).as_ptr()),
-        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-        ..Default::default()
-    };
-    let pidl = SHBrowseForFolderW(&bi);
-    if pidl.is_null() {
-        return None;
-    }
-    let mut buf = [0u16; 260];
-    let ok = SHGetPathFromIDListW(pidl, &mut buf);
-    CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
-    if !ok.as_bool() {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end]))
+// 自绘选择器的几个入口壳：壳、标题条、按钮排全归 `open_pick`，这里只把
+// 「选完之后做什么」包成回执。回执在窗关掉之后才跑；取消什么都不动。
+
+unsafe fn pick_folder<F>(hwnd: HWND, title: &str, init_dir: &str, f: F)
+where
+    F: FnOnce(HWND, String) + Send + 'static,
+{
+    let spec = pick::FileSpec::folder(title, init_dir);
+    let hooks = pick::Hooks::done(move |hwnd, out| {
+        if let pick::Outcome::Paths(mut v) = out {
+            if !v.is_empty() {
+                f(hwnd, v.remove(0));
+            }
+        }
+    });
+    open_pick(hwnd, pick::Pick::file(spec), hooks);
 }
 
-unsafe fn browse_for_file(
+/// 同 `pick_folder`，另带一个取消时的回执（有的老流程取消也要留一句话）。
+unsafe fn pick_folder_dc<F, C>(hwnd: HWND, title: &str, init_dir: &str, f: F, c: C)
+where
+    F: FnOnce(HWND, String) + Send + 'static,
+    C: FnOnce(HWND) + Send + 'static,
+{
+    let spec = pick::FileSpec::folder(title, init_dir);
+    let hooks = pick::Hooks::done(move |hwnd, out| {
+        if let pick::Outcome::Paths(mut v) = out {
+            if !v.is_empty() {
+                f(hwnd, v.remove(0));
+            }
+        }
+    })
+    .cancel(c);
+    open_pick(hwnd, pick::Pick::file(spec), hooks);
+}
+
+unsafe fn pick_open_files<F>(
     hwnd: HWND,
     title: &str,
-    save: bool,
-    def_name: &str,
-    init_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 1024];
-    for (i, c) in def_name.encode_utf16().take(buf.len() - 1).enumerate() {
-        buf[i] = c;
-    }
-    let filter: Vec<u16> =
-        "数据库备份压缩包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
-    let dir: Vec<u16> = init_dir
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default()
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let title_w = pw(title);
-    let ext_w = pw("zip");
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrInitialDir: if init_dir.is_some() { PCWSTR(dir.as_ptr()) } else { PCWSTR::null() },
-        lpstrTitle: PCWSTR(title_w.as_ptr()),
-        Flags: OFN_EXPLORER
-            | OFN_PATHMUSTEXIST
-            | OFN_HIDEREADONLY
-            | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST },
-        lpstrDefExt: PCWSTR(ext_w.as_ptr()),
-        ..Default::default()
-    };
-    let ok = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
-    if !ok.as_bool() {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let mut p = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
-    if save
-        && p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref()
-            != Some("zip")
-    {
-        p.set_extension("zip");
-    }
-    Some(p)
+    init_dir: &str,
+    filters: Vec<(String, Vec<String>)>,
+    multi: bool,
+    f: F,
+) where
+    F: FnOnce(HWND, Vec<String>) + Send + 'static,
+{
+    let spec = pick::FileSpec::open(title, init_dir, filters, multi);
+    let hooks = pick::Hooks::done(move |hwnd, out| {
+        if let pick::Outcome::Paths(v) = out {
+            f(hwnd, v);
+        }
+    });
+    open_pick(hwnd, pick::Pick::file(spec), hooks);
 }
 
-/// 挑一张用来找的图片。过滤器只列能读的图，起步落在当前这个文件夹。
-unsafe fn pick_sim_image(hwnd: HWND) -> Vec<String> {
-    // 多选：GetOpenFileNameW 回来的是一串「目录\0名1\0名2\0…\0\0」，
-    // 缓冲区要能装下几十条全名，1024 字符只够两三张，直接开 32K。
-    let mut buf = vec![0u16; 32 * 1024];
-    let filter: Vec<u16> = "图像文件 (*.jpg *.png *.gif *.bmp *.tif *.webp)\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp\0所有文件 (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let dir: Vec<u16> = app()
-        .lock()
-        .unwrap()
-        .dir
-        .to_string_lossy()
-        .to_string()
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    let title_w = pw("挑用来找的图片（按住 Ctrl 可多选）");
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        nFilterIndex: 1,
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrInitialDir: PCWSTR(dir.as_ptr()),
-        lpstrTitle: PCWSTR(title_w.as_ptr()),
-        Flags: OFN_EXPLORER
-            | OFN_PATHMUSTEXIST
-            | OFN_FILEMUSTEXIST
-            | OFN_HIDEREADONLY
-            | OFN_ALLOWMULTISELECT,
-        ..Default::default()
-    };
-    if !GetOpenFileNameW(&mut ofn).as_bool() {
-        return Vec::new();
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let first = String::from_utf16_lossy(&buf[..end]);
-    // 只选一张时，第一段就是那条完整路径（没有后面那串光文件名）
-    if buf.get(end + 1).map(|&c| c == 0).unwrap_or(true) {
-        return vec![first];
-    }
-    let rest = &buf[end + 1..];
-    let names: Vec<String> = rest
-        .split(|&c| c == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf16_lossy(s))
-        .collect();
-    let sep = if first.ends_with('\\') { String::new() } else { "\\".to_string() };
-    names.into_iter().map(|n| format!("{first}{sep}{n}")).collect()
+unsafe fn pick_save_file<F>(
+    hwnd: HWND,
+    title: &str,
+    init_dir: &str,
+    filters: Vec<(String, Vec<String>)>,
+    def_ext: &str,
+    def_name: &str,
+    f: F,
+) where
+    F: FnOnce(HWND, String) + Send + 'static,
+{
+    let spec = pick::FileSpec::save(title, init_dir, filters, def_ext, def_name);
+    let hooks = pick::Hooks::done(move |hwnd, out| {
+        if let pick::Outcome::Paths(mut v) = out {
+            if !v.is_empty() {
+                f(hwnd, v.remove(0));
+            }
+        }
+    });
+    open_pick(hwnd, pick::Pick::file(spec), hooks);
+}
+
+unsafe fn pick_color_dlg<F>(hwnd: HWND, initial: u32, f: F)
+where
+    F: FnOnce(HWND, u32) + Send + 'static,
+{
+    let hooks = pick::Hooks::done(move |hwnd, out| {
+        if let pick::Outcome::Color(c) = out {
+            f(hwnd, c);
+        }
+    });
+    open_pick(hwnd, pick::Pick::color(initial), hooks);
+}
+
+unsafe fn pick_font_dlg<F>(hwnd: HWND, face: &str, px: i32, f: F)
+where
+    F: FnOnce(HWND, String) + Send + 'static,
+{
+    let hooks = pick::Hooks::done(move |hwnd, out| {
+        if let pick::Outcome::Font(s) = out {
+            f(hwnd, s);
+        }
+    });
+    open_pick(hwnd, pick::Pick::font(face, px), hooks);
 }
 
 fn reg_get(name: &str) -> String {
@@ -22231,9 +22619,11 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     // 非浮栏布局（栏推开网格）：展开帧里整个网格逐帧平移，位移 = 本帧左缘 - 上帧左缘。
     let rail_push = rail_anim && !s.layout.left.float();
     let grid_dx = if rail_push { z.grid.left - g.grid_prev_left } else { 0 };
-    let pane_req = rail_anim || g.rail_pane || g.tree_pane;
+    let brand_pane = g.brand_pane;
+    let pane_req = rail_anim || g.rail_pane || g.tree_pane || brand_pane;
     g.rail_pane = false;
     g.tree_pane = false;
+    g.brand_pane = false;
     let pane_frame = !only_grid
         && pane_req
         && !drag
@@ -22254,7 +22644,13 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && (((ur.right - ur.left) as i64 * (ur.bottom - ur.top) as i64
             <= (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 * 45 / 100)
             || rail_anim)
-        && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree)));
+        && (cross(&ur, &z.rail) || (z.tree.right > z.tree.left && cross(&ur, &z.tree))
+            // 字标波浪：脏区落在顶条那一格里，按顶条局部帧画。
+            || (brand_pane
+                && cross(
+                    &ur,
+                    &RECT { left: rc.left, top: rc.top, right: rc.right, bottom: z.path.bottom },
+                )));
     // 底图刚作废/重建（尺寸或皮肤/布局签名变了）：这一帧强制整窗重画，帧尾把成品
     // 抄回 base。条带/局部快路这一刻都不能接——base 是空的，接了下一帧悬停就从
     // 空底图拷出旧皮肤（换皮肤残留旧背景的前科）。
@@ -22447,8 +22843,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && g.paint_ok
         && !g.grid_stale
         && dy != 0
-        && dy.abs() < gh
-        && matches!(g.mode, Mode::Grid | Mode::Small);
+        && dy.abs() < gh;
     let mut force: Vec<RECT> = Vec::new();
     if only_grid && band_ok {
         let _ = ScrollDC(mem, 0, -dy, Some(&z.grid), Some(&z.grid), None, None);
@@ -23335,6 +23730,20 @@ unsafe fn wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let (z, _) = layout(hwnd);
     let mut g = app().lock().unwrap();
     if g.dlg.is_some() {
+        // 选择器浮层是模态的：滚轮落在里面交给自己那几条列表，落在外面也不滚底下那屏。
+        if let Some((rect, top, k)) =
+            g.dlg.as_ref().filter(|d| d.kind == DlgKind::Pick).map(|d| {
+                (d.rect, d.rect.top + refwin::glass_strip(&g.th).h, g.scale)
+            })
+        {
+            let changed = over(&rect, pt.x, pt.y)
+                && g.pick.as_mut().is_some_and(|p| p.wheel(rect, top, k, d as i32));
+            drop(g);
+            if changed {
+                refresh(hwnd);
+            }
+            return;
+        }
         // 以图搜图那一页是不模态的：滚轮落在它的结果表里就滚表，落在别处就当这页不存在。
         let free = g.dlg.as_ref().is_some_and(|d| d.kind == DlgKind::SimSearch);
         if free && over(&g.sim_list, pt.x, pt.y) {
@@ -23649,7 +24058,19 @@ unsafe fn anim_tick(hwnd: HWND) {
     // 点进去打字那几帧输入框还活着——光标在闪、字在改，不能因为指针滑出框就打断，
     // 所以判据是「悬停 或 输入框还在」。
     g.sarc_t = step_t(g.sarc_t, g.sarc_hot || !g.sarc_ed.0.is_null(), dt, MOTION);
+    // 字标波浪（方案 04）：一条固定时长的单向时间线，和翻面同一口径，不走 step_t。
+    // 悬停进入从 0 起跑；走完这一拍就画静止态并摘掉记号，指针还压着也不再重播
+    // （稿子里 `animation` 不是 infinite，悬停期间只跳一轮）。
+    let brand_was = g.brand_live && g.brand_t < glass::BRAND_WAVE_DUR;
+    if brand_was {
+        g.brand_t = (g.brand_t + dt).min(glass::BRAND_WAVE_DUR);
+        if g.brand_t >= glass::BRAND_WAVE_DUR {
+            g.brand_t = 0.0;
+            g.brand_live = false;
+        }
+    }
     let glass_moving = g.rail_t != 0.0 && g.rail_t != 1.0 || g.zoom.busy()
+        || brand_was
         || g.card_t != 0.0 && g.card_t != 1.0
         || g.card_off != usize::MAX
         || g.pop_kind != 0 && g.pop_t < 1.0
@@ -23714,6 +24135,13 @@ unsafe fn anim_tick(hwnd: HWND) {
                 None => dirty = Some(r),
             }
         }
+    }
+    // 字标波浪这一帧只脏字标那一格：字母最大上浮 3 设计像素，左右再给底线扫过留点余量。
+    // `brand_pane` 标给 `render_into` 走顶条局部帧，不把整窗重画一遍。
+    if brand_was {
+        let margin = (10.0 * g.th.scale).round() as i32;
+        union_rect(&mut dirty, inflate_rect(g.brand_rect, margin));
+        g.brand_pane = true;
     }
     // 这一拍新到的格子也并进脏区。滚动中 invalidate 只盖条带那一块，
     // 不把它们带进来，`render_into` 的 skip 判据会先跳过——图到了也画不上。
@@ -23874,6 +24302,26 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
     let (z, rc) = layout(hwnd);
     let mut g = app().lock().unwrap();
     g.pt = (x, y);
+    // 选择器浮层：悬停高亮和拉框都只认它自己那张命中表，底下网格一并不跟。
+    if g.dlg_drag.is_none() {
+        if let Some((rect, top, k)) = g.dlg.as_ref().filter(|d| d.kind == DlgKind::Pick)
+            .map(|d| (d.rect, d.rect.top + refwin::glass_strip(&g.th).h, g.scale))
+        {
+            let redraw = match g.pick.as_mut() {
+                Some(p) if p.dragging() => {
+                    let _ = p.drag_move(rect, top, k, x, y);
+                    true
+                }
+                Some(p) => p.mouse_move(rect, top, k, x, y),
+                None => false,
+            };
+            drop(g);
+            if redraw {
+                refresh(hwnd);
+            }
+            return;
+        }
+    }
     // 磁吸那档按指针到图标中心的偏移跟手，坐标每一下都得报给同一枚接口。
     g.zoom.set_pt(x, y);
     // 兜底闸门：菜单浮层开着时，它的窗持着鼠标捕获，主窗本来收不到移动；
@@ -23902,6 +24350,27 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
     // 指针压在弹层上时，底下那层的悬停一律不算：弹层浮在它们上面，反应从底下透出来
     // 看着就是穿透（他 2026-11-03：在菜单上滑动，下面的窗口也有反应）。
     let on_pop = g.on_pop(x, y);
+    // 左上角字标：指针进入就起一轮波浪（方案 04），移开立刻画回静止态。
+    // 波浪走完会自己收掉（`anim_tick` 里 `brand_live=false`）；这里只负责起跑和归位，
+    // 两次状态变化都当场把字标那一格刷一遍，旧的中途字形不会留在屏上。
+    let bhot = !on_pop && (
+        (g.dlg.is_none() && over(&g.brand_rect, x, y)) || 
+        (g.dlg.is_some() && over(&g.dlg_brand_rect, x, y))
+    );
+    if bhot != g.brand_hot {
+        g.brand_hot = bhot;
+        g.brand_t = 0.0;
+        g.brand_live = bhot;
+        let rect = if g.dlg.is_some() { g.dlg_brand_rect } else { g.brand_rect };
+        if rect.right > rect.left {
+            g.brand_pane = true;
+            let margin = (10.0 * g.scale).round() as i32;
+            invalidate(hwnd, &inflate_rect(rect, margin));
+        }
+        if bhot {
+            start_anim(hwnd);
+        }
+    }
     // 指针压在左侧图标栏上、或者落在已经浮出的目录树里：这一条决定树面板在不在。
     // 只认这两块本体的矩形——以前还留了一条 250px 宽的"走廊"，指针离栏老远
     // 就把栏摊开了，和稿子 .rail:hover 不是一回事。
@@ -24321,7 +24790,7 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
             LoadCursorW(None, IDC_SIZENS).unwrap_or_default()
         } else if over(&g.addr_tr, x, y) {
             LoadCursorW(None, IDC_IBEAM).unwrap_or_default()
-        } else if g.crumb_hot.is_some() {
+        } else if g.crumb_hot.is_some() || g.brand_hot {
             LoadCursorW(None, IDC_HAND).unwrap_or_default()
         } else {
             LoadCursorW(None, IDC_ARROW).unwrap_or_default()
@@ -24375,6 +24844,17 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
         g.rail_look_press = false;
         // 点到地址栏外面就把选区摘掉，跟正文里点一下取消选中同一个道理
         let inaddr = over(&g.addr_tr, x, y);
+        // 左上角字标：点一下也起一轮波浪（同悬停），并弹出关于对话框。
+        let inbrand = (g.dlg.is_none() && over(&g.brand_rect, x, y))
+            || (g.dlg.is_some() && over(&g.dlg_brand_rect, x, y));
+        if inbrand {
+            g.brand_t = 0.0;
+            g.brand_live = true;
+            drop(g);
+            start_anim(hwnd);
+            command(hwnd, M_ABOUT);
+            return;
+        }
         if !inaddr && g.addr_sel.take().is_some() {
             drop(g);
             refresh(hwnd);
@@ -24440,6 +24920,14 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             dispatch_sim_id(hwnd, x, y, dbl, hits, rows, 0);
             return;
         };
+        // 选择器的按钮/行：命中 id 原样交回 pick。双击在它里面才有意义——
+        // 文件夹那一下是进去、文件那一下是接受，下面的"只让我行双击"那道闸不能拦。
+        if id >= pick::ID_BASE {
+            pick_do(hwnd, move |p, rect, top, k| {
+                p.click(rect, top, k, id, x, y, dbl, ctrl, shift)
+            });
+            return;
+        }
         // 双击只有结果表那一行有用（那一下是"转到这张图所在的文件夹"），其余照旧吞掉。
         if dbl && !(id >= D_SIM_ROW && id < D_SIM_ROW + SIM_ROWS) {
             return;
@@ -24476,20 +24964,25 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 }
             }
             D_DB_MOVE => {
-                let to = browse_for_folder(hwnd, "给分类数据库挑个文件夹");
-                let msg = match to {
-                    Some(p) => move_db_dir(Path::new(&p)),
-                    None => "没有选文件夹，位置没动。".to_string(),
-                };
-                let mut g = app().lock().unwrap();
-                g.db_maint = msg;
-                drop(g);
-                refresh(hwnd);
+                pick_folder_dc(
+                    hwnd,
+                    "给分类数据库挑个文件夹",
+                    "",
+                    |hwnd, p| unsafe {
+                        let msg = move_db_dir(Path::new(&p));
+                        app().lock().unwrap().db_maint = msg;
+                        refresh(hwnd);
+                    },
+                    |hwnd| unsafe {
+                        app().lock().unwrap().db_maint = "没有选文件夹，位置没动。".to_string();
+                        refresh(hwnd);
+                    },
+                );
             }
             D_DB_PRUNE => unsafe { start_db_prune(hwnd) },
             D_THUMB_PACK => unsafe { start_thumb_pack(hwnd) },
             D_SCAN_ADD => {
-                if let Some(d) = browse_for_folder(hwnd, "挑一个要扫的文件夹") {
+                pick_folder(hwnd, "挑一个要扫的文件夹", "", |hwnd, d| unsafe {
                     let mut g = app().lock().unwrap();
                     if !g.scan_dirs.iter().any(|o| o.path.eq_ignore_ascii_case(&d)) {
                         g.scan_dirs.push(ScanRoot {
@@ -24505,7 +24998,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                     }
                     drop(g);
                     refresh(hwnd);
-                }
+                });
             }
             D_SCAN_RULES => unsafe { open_rule_dlg(hwnd) },
             D_RULE_SAVE => {
@@ -24627,13 +25120,14 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             D_ASSOC_APPLY => assoc_apply(hwnd),
             D_ASSOC_DEFAULTS => assoc_open_defaults(hwnd),
             D_BROWSE => {
-                if let Some(dir) = browse_for_folder(hwnd, "选择输出文件夹") {
+                let init = app().lock().unwrap().conv_out.clone();
+                pick_folder(hwnd, "选择输出文件夹", &init, |hwnd, dir| unsafe {
                     app().lock().unwrap().conv_out = dir.clone();
                     if let Some(ed) = app().lock().unwrap().dlg_edit {
                         set_edit_text(ed, &dir);
                     }
                     refresh(hwnd);
-                }
+                });
             }
             D_QUAL => {
                 let v = pick(D_QUAL, 1, 100).unwrap_or(100);
@@ -24731,9 +25225,10 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 refresh(hwnd);
             }
             D_SKIN_DIR => {
-                if let Some(dir) = browse_for_folder(hwnd, "选择皮肤文件夹") {
+                let init = theme::skin_dir().to_string_lossy().to_string();
+                pick_folder(hwnd, "选择皮肤文件夹", &init, |hwnd, dir| unsafe {
                     skin_dir_switch(hwnd, Some(PathBuf::from(dir)));
-                }
+                });
             }
             D_SKIN_DIR_DEF => skin_dir_switch(hwnd, None),
             i if i >= D_VIS && i < D_VIS + theme::visual_keys().len() * 4 => {
@@ -24750,13 +25245,15 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                             }
                         };
                         let c = match cur { theme::VVal::C(c) => c, _ => 0 };
-                        if let Some(c) = pick_color(hwnd, c) {
+                        pick_color_dlg(hwnd, c, move |hwnd, c| unsafe {
                             let mut g = app().lock().unwrap();
                             if let Some(d) = g.dlg.as_mut() {
                                 theme::visual_set(&mut d.look_draft.visual, vk.key, theme::VVal::C(c));
                             }
                             g.apply_draft(hwnd);
-                        }
+                            drop(g);
+                            refresh(hwnd);
+                        });
                     }
                     refresh(hwnd);
                 } else {
@@ -24815,15 +25312,24 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             D_VIS_IMPORT => skin_import(hwnd),
             D_VIS_EXPORT => skin_export(hwnd),
             D_BLANK_IMG => {
-                if let Some(p) = pick_blank_image(hwnd) {
-                    let mut g = app().lock().unwrap();
-                    if let Some(d) = g.dlg.as_mut() {
-                        d.look_draft.blank_img = Some(p.to_string_lossy().to_string());
-                    }
-                    g.apply_draft(hwnd);
-                    drop(g);
-                    refresh(hwnd);
-                }
+                let init = app().lock().unwrap().dir.to_string_lossy().to_string();
+                pick_open_files(
+                    hwnd,
+                    "选择空白区贴图",
+                    &init,
+                    pick::image_filters(&["png", "jpg", "jpeg", "bmp", "gif", "webp"]),
+                    false,
+                    |hwnd, files| unsafe {
+                        let Some(p) = files.into_iter().next() else { return };
+                        let mut g = app().lock().unwrap();
+                        if let Some(d) = g.dlg.as_mut() {
+                            d.look_draft.blank_img = Some(p);
+                        }
+                        g.apply_draft(hwnd);
+                        drop(g);
+                        refresh(hwnd);
+                    },
+                );
             }
             D_BLANK_IMG_CLR => {
                 let mut g = app().lock().unwrap();
@@ -24835,17 +25341,26 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 refresh(hwnd);
             }
             D_BG_IMG => {
-                if let Some(p) = pick_bg_image(hwnd) {
-                    let mut g = app().lock().unwrap();
-                    if let Some(d) = g.dlg.as_mut() {
-                        d.look_draft.bg_img = Some(p.to_string_lossy().to_string());
-                        // 选图即切到「图片」背景档（0），不然贴图铺不上纯色/渐变墙。
-                        theme::visual_set(&mut d.look_draft.visual, "sf.bg", theme::VVal::I(0));
-                    }
-                    g.apply_draft(hwnd);
-                    drop(g);
-                    refresh(hwnd);
-                }
+                let init = app().lock().unwrap().dir.to_string_lossy().to_string();
+                pick_open_files(
+                    hwnd,
+                    "选择背景图片",
+                    &init,
+                    pick::image_filters(&["png", "jpg", "jpeg", "bmp", "gif", "webp"]),
+                    false,
+                    |hwnd, files| unsafe {
+                        let Some(p) = files.into_iter().next() else { return };
+                        let mut g = app().lock().unwrap();
+                        if let Some(d) = g.dlg.as_mut() {
+                            d.look_draft.bg_img = Some(p);
+                            // 选图即切到「图片」背景档（0），不然贴图铺不上纯色/渐变墙。
+                            theme::visual_set(&mut d.look_draft.visual, "sf.bg", theme::VVal::I(0));
+                        }
+                        g.apply_draft(hwnd);
+                        drop(g);
+                        refresh(hwnd);
+                    },
+                );
             }
             D_BG_IMG_CLR => {
                 let mut g = app().lock().unwrap();
@@ -24889,17 +25404,27 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 refresh(hwnd);
             }
             D_SIM_PICK => {
-                let v = unsafe { pick_sim_image(hwnd) };
-                if !v.is_empty() {
-                    let mut g = app().lock().unwrap();
-                    g.sim_qset = v.clone();
-                    g.sim_path = v[0].clone();
-                    g.sim_hits.clear();
-                    g.sim_sel = 0;
-                    g.sim_scroll = 0;
-                    drop(g);
-                    unsafe { sim_previews(hwnd) };
-                }
+                let init = app().lock().unwrap().dir.to_string_lossy().to_string();
+                pick_open_files(
+                    hwnd,
+                    "挑用来找的图片（按住 Ctrl 可多选）",
+                    &init,
+                    pick::image_filters(&["jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "webp"]),
+                    true,
+                    |hwnd, v| unsafe {
+                        if v.is_empty() {
+                            return;
+                        }
+                        let mut g = app().lock().unwrap();
+                        g.sim_qset = v.clone();
+                        g.sim_path = v[0].clone();
+                        g.sim_hits.clear();
+                        g.sim_sel = 0;
+                        g.sim_scroll = 0;
+                        drop(g);
+                        sim_previews(hwnd);
+                    },
+                );
             }
             D_SIM_CLIP => {
                 // 剪贴板里那些图片文件的路径。直接贴在剪贴板上的位图（截图那种）
@@ -25039,14 +25564,15 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                         g.th.font,
                     )
                 };
-                if let Some(f) = pick_font(hwnd, &face, px) {
+                pick_font_dlg(hwnd, &face, px, |hwnd, f| unsafe {
                     let mut g = app().lock().unwrap();
                     if let Some(d) = g.dlg.as_mut() {
                         d.look_draft.face = Some(f);
                     }
                     g.apply_draft(hwnd);
-                }
-                refresh(hwnd);
+                    drop(g);
+                    refresh(hwnd);
+                });
             }
             D_STD_B => toggle_tier_bold(hwnd, false),
             D_TITLE_B => toggle_tier_bold(hwnd, true),
@@ -25061,14 +25587,15 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                         None => theme::ink_four(&base)[ix],
                     }
                 };
-                if let Some(c) = pick_color(hwnd, cur) {
+                pick_color_dlg(hwnd, cur, move |hwnd, c| unsafe {
                     let mut g = app().lock().unwrap();
                     if let Some(d) = g.dlg.as_mut() {
                         d.look_draft.ink4[ix] = Some(c);
                     }
                     g.apply_draft(hwnd);
-                }
-                refresh(hwnd);
+                    drop(g);
+                    refresh(hwnd);
+                });
             }
             D_STD_DN => step_std(hwnd, -1),
             D_STD_UP => step_std(hwnd, 1),
@@ -25101,14 +25628,15 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                         None => base.slot(&slot),
                     }
                 };
-                if let Some(c) = pick_color(hwnd, cur) {
+                pick_color_dlg(hwnd, cur, move |hwnd, c| unsafe {
                     let mut g = app().lock().unwrap();
                     if let Some(d) = g.dlg.as_mut() {
                         d.look_draft.colors.insert(slot, c);
                     }
                     g.apply_draft(hwnd);
-                }
-                refresh(hwnd);
+                    drop(g);
+                    refresh(hwnd);
+                });
             }
             D_RESET_LOOK => {
                 // 草稿倒回"本皮肤默认"，界面立刻跟着退回去；盘上那层等最后那一句再决定。
@@ -26000,6 +26528,15 @@ unsafe fn key(hwnd: HWND, vk: u32) {
                 close_dlg(hwnd);
                 return;
             }
+        } else if kind == DlgKind::Pick {
+            // 选择器：Enter/Esc 在这里也是它自己的口径（框里还开着焦点时 Esc 先退框、
+            // 再一下才关窗），方向键翻列表，其它键交给 pick 判。
+            if alt {
+                return;
+            }
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            pick_do(hwnd, move |p, rect, top, k| p.key(rect, top, k, vk, ctrl, shift));
+            return;
         } else {
             if alt {
                 return;
@@ -27556,6 +28093,11 @@ unsafe fn command(hwnd: HWND, id: usize) {
         }
         M_COPY | M_MOVE => {
             let copy = id == M_COPY;
+            // 选择器是画在主页上的浮层：大图还开着就只有一片压住的画面，
+            // 人既看不见也点不到。同 M_CONV / M_HANG 那一套，先退回浏览页。
+            if xsee_host::viewer::is_open() && !xsee_host::viewer::is_leaving() {
+                leave_viewer_now(hwnd);
+            }
             let paths = app().lock().unwrap().selected_paths();
             if paths.is_empty() {
                 app().lock().unwrap().msg = "没有选中文件".to_string();
@@ -27563,9 +28105,10 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 return;
             }
             let title = if copy { "复制到文件夹" } else { "移到文件夹" };
-            if let Some(dir) = browse_for_folder(hwnd, title) {
+            let init = app().lock().unwrap().dir.to_string_lossy().to_string();
+            pick_folder(hwnd, title, &init, move |hwnd, dir| unsafe {
                 transfer_to_folder(hwnd, paths, dir, copy);
-            }
+            });
         }
         M_CONV => {
             // 大图态点这三样先退回浏览页（他 2026-11-09 定）：动作结果得在主页面上看。
@@ -27741,11 +28284,21 @@ unsafe fn command(hwnd: HWND, id: usize) {
         M_DBBACKUP => {
             let stamp = unsafe { stamp_now() };
             let def = format!("XseeBK_{stamp}.zip");
-            let d = db_dir();
-            let init = Some(d.as_path());
-            if let Some(p) = browse_for_file(hwnd, "导出数据库", true, &def, init) {
-                start_db_task(hwnd, 1, Some(p));
-            }
+            let init = db_dir().to_string_lossy().to_string();
+            pick_save_file(
+                hwnd,
+                "导出数据库",
+                &init,
+                vec![
+                    ("数据库备份压缩包".to_string(), vec!["zip".to_string()]),
+                    ("所有文件".to_string(), Vec::new()),
+                ],
+                "zip",
+                &def,
+                |hwnd, p| unsafe {
+                    start_db_task(hwnd, 1, Some(PathBuf::from(p)));
+                },
+            );
         }
         M_DBIMPORT => {
             // 先选目录、再确认；确认框点"是"会重发这条命令，这次才真导入。
@@ -27768,19 +28321,28 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 }
             } else {
                 // 从库所在的那个目录起手：备份包多半就压在那儿旁边。
-                let d = db_dir();
-                let Some(pkg) =
-                    browse_for_file(hwnd, "选择要导入的数据库压缩包", false, "", Some(d.as_path()))
-                else {
-                    return;
-                };
-                app().lock().unwrap().db_import_src = Some(pkg.clone());
-                let body = format!(
-                    "导入会用\n{}\n这个压缩包里的数据库覆盖当前数据库，不是合并。\n\n\
-                     导入前会自动把当前数据库完整备份成压缩包。\n\n要继续吗？",
-                    pkg.display()
+                let init = db_dir().to_string_lossy().to_string();
+                pick_open_files(
+                    hwnd,
+                    "选择要导入的数据库压缩包",
+                    &init,
+                    vec![
+                        ("数据库备份压缩包".to_string(), vec!["zip".to_string()]),
+                        ("所有文件".to_string(), Vec::new()),
+                    ],
+                    false,
+                    |hwnd, files| unsafe {
+                        let Some(first) = files.into_iter().next() else { return };
+                        let pkg = PathBuf::from(first);
+                        app().lock().unwrap().db_import_src = Some(pkg.clone());
+                        let body = format!(
+                            "导入会用\n{}\n这个压缩包里的数据库覆盖当前数据库，不是合并。\n\n\
+                             导入前会自动把当前数据库完整备份成压缩包。\n\n要继续吗？",
+                            pkg.display()
+                        );
+                        open_ask(hwnd, "导入数据库", &body, true, M_DBIMPORT);
+                    },
                 );
-                open_ask(hwnd, "导入数据库", &body, true, M_DBIMPORT);
             }
         }
         M_EXTAPP => {
@@ -30109,8 +30671,6 @@ fn cmd_of(c: xsee_host::viewer::Cmd) -> (usize, bool) {
         // 大图工具条上那颗「编辑」直接开编辑窗，不弹下拉：那一串（外部程序、
         // 转方向、外部命令）在列表的工具栏和右键里都有。
         Edit => (M_EDITOR, false),
-        MoveTo => (M_MOVE, false),
-        CopyTo => (M_COPY, false),
         Delete => (M_DEL, true),
         Prop => (M_PROP, false),
         Up => (M_UP, true),
@@ -30392,6 +30952,11 @@ unsafe fn view_input(
         return Some(LRESULT(0));
     }
     if !v::is_open() {
+        return None;
+    }
+    // 大图上压着一层选择器：那几下拉框/列表的手势归宿主那一套，别当成画布操作
+    // （拖图、框选、双击退回都不该在浮层上跑）。
+    if app().lock().unwrap().dlg.as_ref().is_some_and(|d| d.kind == DlgKind::Pick) {
         return None;
     }
     // 大图里弹出的右键菜单是宿主那套：菜单开着的时候这一串消息整条交给宿主，
@@ -30802,7 +31367,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let mut pt = POINT { x: sx, y: sy };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let (title, btns, crumbs, on_dlg) = {
+            let (title, btns, crumbs, on_dlg, on_brand) = {
                 let g = app().lock().unwrap();
                 // 浏览态能拖窗口的就是顶上那条玻璃：整条按浮片的位置算，
                 // 条以下的正文一律归客户区，不然图片墙上面一段拖不动鼠标。
@@ -30814,7 +31379,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 浮层能被拖到标题栏那一条上，它画在上层：那一片的点击归它。
                 // 否则 HTCAPTION 先被系统拿去拖主窗口，浮层连鼠标消息都收不到。
                 let on = g.dlg.as_ref().is_some_and(|d| over(&d.rect, pt.x, pt.y));
-                (t, g.ui.rects(), g.crumb_ui.rects_first_wins(), on)
+                // 字标也得放行：HTCAPTION 那一片的移动会变成 WM_NCMOUSEMOVE，
+                // 悬停波浪和点击弹关于都走不到。对话框开着时照旧归标题栏拖拽。
+                let b = g.dlg.is_none() && over(&g.brand_rect, pt.x, pt.y);
+                (t, g.ui.rects(), g.crumb_ui.rects_first_wins(), on, b)
             };
             if on_dlg {
                 return LRESULT(HTCLIENT as isize);
@@ -30824,6 +31392,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 段上的跳转、悬停提亮、手型光标一个都到不了。
                 if btns.iter().any(|(_, r)| over(r, pt.x, pt.y))
                     || crumbs.iter().any(|(_, r)| over(r, pt.x, pt.y))
+                    || on_brand
                 {
                     return LRESULT(HTCLIENT as isize);
                 }
@@ -31401,6 +31970,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // 选择器里拉滚动条：松手收尾，这一趟拖动只归它自己，底下的拖拽账一并不碰。
+            let pick_drag = {
+                let mut g = app().lock().unwrap();
+                match g.pick.as_mut() {
+                    Some(p) if p.dragging() => {
+                        p.drag_end();
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if pick_drag {
+                let _ = ReleaseCapture();
+                refresh(hwnd);
+                return LRESULT(0);
+            }
             let (cat_drag, to, was_drag, band_done) = {
                 let mut g = app().lock().unwrap();
                 // 松手的这一下是不是刚拖完分隔条或列边界：是的话摆位要记一次
@@ -31495,6 +32080,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 捕获被别人抢走（系统菜单、别的事务）就算拖动到此为止：状态清干净，
             // 立刻补一帧全量重绘。少这一手，那个短路会把界面一直按在半路不动。
             let mut g = app().lock().unwrap();
+            // 选择器里正拉着滚动条/色块：同一件事，松手账一起清掉。
+            if let Some(p) = g.pick.as_mut() {
+                if p.dragging() {
+                    p.drag_end();
+                }
+            }
             let band = g.band.take().is_some();
             if band {
                 g.band_add.clear();
@@ -31569,7 +32160,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if code == 0x0300 {
                 // 编辑框内容变了：批量重命名和搜索的提示要跟着重画
                 let id = (wparam.0 & 0xffff) as usize;
-                if (E_TW..E_TW + E_N).contains(&id) {
+                if (pick::E_PATH..=pick::E_RENAME).contains(&id) {
+                    // 选择器的框：每敲一个字收一次，确定键的亮暗、颜色预览、改名框内容都跟着走。
+                    // 走 pick_do 是为了把那几种「边打边看」的回执一起发出去。
+                    pick_do(hwnd, |p, _, _, _| p.sync_from_edits());
+                } else if (E_TW..E_TW + E_N).contains(&id) {
                     // 面板上的格子只回写字段；它们的值不参与自绘，每敲一个字重画整屏没必要。
                     let text = edit_text(HWND(lparam.0 as *mut core::ffi::c_void));
                     let mut g = app().lock().unwrap();
@@ -31602,16 +32197,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            // 关窗再兜一次全量：中途哪个调整点漏写了，这一笔补上。得趁窗口还亮着问它的
+            // 摆放——藏掉之后 showCmd 就是 SW_HIDE，最大化那一位会被抹平。
+            ui_save(&app().lock().unwrap(), hwnd);
+            // 界面先消失，写盘那几秒在后台走：点关闭的人不该对着一个不动的窗口等磁头。
+            // 摘出去的参考图、编辑窗、屏顶那根线都是各自独立的顶层窗，销毁主窗带不走它们，
+            // 得一并藏掉，否则它们会在屏幕上僵到进程真退出那一刻。
+            unsafe extern "system" fn hide(h: HWND, _: LPARAM) -> windows::core::BOOL {
+                let _ = ShowWindow(h, SW_HIDE);
+                windows::core::BOOL(1)
+            }
+            let _ = EnumThreadWindows(GetCurrentThreadId(), Some(hide), LPARAM(0));
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             // 独立浮层菜单先拆掉（它持有位图/DC，不能跟着主窗一起漏）
             ctx_pop_close(false);
-            // 关窗再兜一次全量：中途哪个调整点漏写了，这一笔补上
-            ui_save(&app().lock().unwrap(), hwnd);
             let _ = KillTimer(Some(hwnd), TMR);
+            // 摘掉帧节拍：窗口没了主循环还要靠 WM_QUIT 退出，ANIM_ON 留着会让它
+            // 一直对着已销毁的窗口补帧，永远走不到取消息那一步。
+            stop_anim(hwnd);
             destroy_conv_edits();
             xsee_host::drop::unregister(hwnd);
-            if let Some(p) = app().lock().unwrap().pool.take() {
-                p.shutdown();
+            // 出图的两条线这就开始收工，但等它们和写盘都挪到消息循环外去做。
+            {
+                let mut g = app().lock().unwrap();
+                g.scan_stop.store(true, Ordering::Relaxed);
+                if let Some(p) = g.pool.as_ref() {
+                    p.shutdown();
+                }
             }
             PostQuitMessage(0);
             LRESULT(0)
@@ -32014,6 +32630,19 @@ fn main() {
             DispatchMessageW(&m);
         }
         let _ = DestroyAcceleratorTable(haccel);
+        // 界面已经没了，这时才等出图的两条线收工、把攒在内存里的图写干净。
+        // 顺序反了的话，它们随后塞进队列的那批就跟着进程一起没了。
+        let (pool, scan) = {
+            let mut g = app().lock().unwrap();
+            (g.pool.take(), g.scan_join.take())
+        };
+        if let Some(p) = pool {
+            p.join();
+        }
+        if let Some(h) = scan {
+            let _ = h.join();
+        }
+        cache::batch_shutdown();
     }
 }
 
