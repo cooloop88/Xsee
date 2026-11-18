@@ -10,6 +10,7 @@ pub mod dec;
 pub mod acr3_tone;
 pub mod dcp;
 pub mod denoise_art;
+pub mod lens;
 pub mod drag;
 pub mod drop;
 pub mod edit;

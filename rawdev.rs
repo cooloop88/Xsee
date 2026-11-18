@@ -273,6 +273,8 @@ pub fn develop_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 /// 1.8 倍以上，PPG 插出来的那些超奈奎斯特细节留不住，而合桶这一步顺手把
 /// 噪声平均掉 4 份，后面降噪也轻。22MP 的 CR2 实测显影 265ms → 135ms。
 pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
+    // 固定镜头机畸变校正参数：闭包内 decode 后填充，出口处应用（见末尾）。
+    let mut distortion: Option<(&'static [(f64, f64, f64, f64)], f64, f64)> = None;
     // rawler 里有 todo!()/panic!() 的角落（冷门格式、没见过的 CFA）：
     // 解码线程死一个少一个，接住当"解不动"处理，别让它真死。
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -304,6 +306,20 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
         // 四色（RGBE）传感器：rawler 的四色转换没有相机自己的白平衡，亮部会被
         // 拉成霓虹绿（Sony DSC-F828 的 SRF 就是这样）。这类机型最后要拿机内预览
         // 把色相收回来，见 chroma_from_preview。
+        // 固定镜头机的畸变校正（LensFun ptlens）：从 EXIF 读焦距 + 按机型取系数表。
+        if std::env::var_os("XSEE_NO_DISTORT").is_none() {
+            distortion = crate::lens::distortion_params(&raw.clean_make, &raw.clean_model)
+                .and_then(|(tbl, sensor_w)| crate::lens::read_focal(path).map(|f| (tbl, sensor_w, f)));
+        }
+        let apply_distortion = move |w: u32, h: u32, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
+            match distortion {
+                Some((tbl, sensor_w, focal)) => {
+                    let out = crate::lens::undistort_bgra(w as usize, h as usize, &bgra, tbl, focal, sensor_w, 1.06);
+                    (w, h, out)
+                }
+                None => (w, h, bgra),
+            }
+        };
         let four = matches!(
             &raw.photometric,
             rawler::rawimage::RawPhotometricInterpretation::Cfa(c) if c.colors.plane_count() == 4
@@ -422,11 +438,13 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
                 {
                     dcp_mark(path, true);
                     art_mark(path, true);
-                    return Some((px.width as u32, px.height as u32, bgra));
+                    let (w, h, bgra) = apply_distortion(px.width as u32, px.height as u32, bgra);
+                    return Some((w, h, bgra));
                 }
             }
         }
         intermediate_to_bgra(inter, path, four, None, dcp_ready.as_ref())
+            .map(|(w, h, bgra)| apply_distortion(w, h, bgra))
     }))
     .unwrap_or(None)
 }
