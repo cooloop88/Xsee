@@ -218,6 +218,10 @@ name = "undistort"
 path = "bin/undistort.rs"
 
 [[bin]]
+name = "geomcmp"
+path = "bin/geomcmp.rs"
+
+[[bin]]
 name = "pathcmp"
 path = "bin/pathcmp.rs"
 

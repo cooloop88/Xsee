@@ -174,15 +174,16 @@ pub enum DistMode {
 pub struct SonyDist {
     model: &'static str,      // 匹配 clean_model 小写
     nc: usize,                // 有效系数个数（= DistortionCorrParams 第一个值）
+    pub fill: f64,            // autofill 等效缩放（对拍机内预览拟合；非调色）
     coeffs: &'static [i16],   // 16 个 short（前 nc 个有效，中间可能合法为 0）
 }
 static SONY_DIST: &[SonyDist] = &[
     SonyDist {
-        model: "dsc-rx100", nc: 11,
+        model: "dsc-rx100", nc: 11, fill: 1.0,
         coeffs: &[958, 924, 826, 664, 442, 168, -148, -503, -888, -1290, -1706, 0, 0, 0, 0, 0],
     },
     SonyDist {
-        model: "nex-7", nc: 11,
+        model: "nex-7", nc: 11, fill: 0.98,
         coeffs: &[31, 0, -49, -110, -190, -287, -395, -503, -589, -625, -595, 0, 0, 0, 0, 0],
     },
 ];

@@ -324,7 +324,7 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
         let apply_distortion = move |w: u32, h: u32, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
             match distortion {
                 Some(crate::lens::DistMode::Sony(sd)) => {
-                    let out = crate::lens::undistort_sony_bgra(w as usize, h as usize, &bgra, sd, 1.0);
+                    let out = crate::lens::undistort_sony_bgra(w as usize, h as usize, &bgra, sd, sd.fill);
                     (w, h, out)
                 }
                 Some(crate::lens::DistMode::PtLens(tbl, sensor_w, focal)) => {
