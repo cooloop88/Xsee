@@ -151,7 +151,39 @@ OpenMP pragma、Cat16 部分适应分支（三台 Canon temp≥3500，走 Bradfo
 
 ---
 
-## 7. 当前进度
+## 7. 全机型支持（用户新要求：桌面 raw 文件夹 62 张图）
+
+### 7.1 数据提取方案（已验证可行）
+- **色彩矩阵**：ART 的 rgb_cam 来自 LibRaw `get_rgb_cam()`，
+  cammatrices.json 的 dcraw_matrix / rawler 的 color_matrix 都**不能**简单转换
+  （数值验证误差 ~1）。唯一可靠来源：ART-cli `-V` 日志的 `rgb_cam:[...]` 行。
+  实测 Nikon D700 也打印完整 rgb_cam。
+- 每张图跑一次 `ART-cli -V -j -o /dev/null -c <raw>`，提取：
+  - `rgb_cam`（相机→sRGB D50）
+  - `color matrix`（cmatrix，算 member）
+  - `cam_mul` / `pre_mul`（WB 基准）
+  - black/white level、crop
+  - 固化进 `art.rs` 的 CAMS 表（从 3 台扩到 ~50 台）。
+  - 这是**开发期一次性提取**，运行时零 ART 依赖。
+- 62 张图里约 6 张是 DNG/特殊格式，ART 可能不认或机型重复；实际覆盖 ~40-50 机型。
+
+### 7.2 变形识别方案
+- lensfun 6500 条 distortion 系数（56 XML、4.97MB）提取成紧凑表
+  （每条 focal/a/b/c 4×f32=16B ≈ 104KB，加相机/镜头名映射可控在 300KB 内）。
+- 按 EXIF Make/Model/FocalLength + lens model（0xA434）匹配镜头 → 插值 ptlens → 校正。
+- 只对 lensfun 里有系数的机型生效，其余跳过（用户同意：没有的变形可以不支持）。
+
+### 7.3 执行顺序
+1. 批量跑 ART-cli -V 提取 62 张图的 rgb_cam/cmatrix/wb/level → 生成数据文件
+2. 扩展 art.rs CAMS 表，cam_for 命中所有机型（当前只认 3 台 Canon）
+3. 提取 lensfun distortion 表 → Rust 静态数据
+4. lens.rs 扩展镜头匹配（按 make/model/focal/lens model）
+5. 主程序 exe 重编，体积 <15MB
+6. 逐机验收：抽样几张对拍 ART 成品
+
+---
+
+## 8. 当前进度
 
 - [x] 回退点 commit cd1d528
 - [x] 依赖闭包摸清（agent 报告：apply_cat / Neutral / color / 编辑模块）
