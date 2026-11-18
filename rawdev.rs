@@ -308,8 +308,12 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
         // 把色相收回来，见 chroma_from_preview。
         // 固定镜头机的畸变校正（LensFun ptlens）：从 EXIF 读焦距 + 按机型取系数表。
         if std::env::var_os("XSEE_NO_DISTORT").is_none() {
+            let focal = crate::lens::read_focal(path);
             distortion = crate::lens::distortion_params(&raw.clean_make, &raw.clean_model)
-                .and_then(|(tbl, sensor_w)| crate::lens::read_focal(path).map(|f| (tbl, sensor_w, f)));
+                .and_then(|(tbl, sensor_w)| focal.map(|f| (tbl, sensor_w, f)))
+                .or_else(|| focal.and_then(|f|
+                    crate::lens::distortion_params_interchangeable(&raw.clean_make, &raw.clean_model, f)
+                        .map(|(tbl, sensor_w)| (tbl, sensor_w, f))));
         }
         let apply_distortion = move |w: u32, h: u32, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
             match distortion {

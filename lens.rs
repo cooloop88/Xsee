@@ -111,6 +111,18 @@ fn coeffs_for(table: &[(f64, f64, f64, f64)], focal: f64) -> Option<(f64, f64, f
     None
 }
 
+/// E 18-55mm f/3.5-5.6 OSS（NEX-7 套头）ptlens 系数，来自 lensfun mil-sony.xml:400-406。
+/// "Taken with Sony NEX-7"，cropfactor 1.534 → sensor width 36/1.534 = 23.469mm。
+const E1855_PTLENS: &[(f64, f64, f64, f64)] = &[
+    (18.0, 0.02897, -0.08920, 0.03513),
+    (19.0, 0.02895, -0.08472, 0.03749),
+    (20.0, 0.02164, -0.05738, 0.01945),
+    (24.0, 0.01405, -0.02629, 0.00229),
+    (30.0, 0.01175, -0.02135, 0.02549),
+    (35.0, 0.00822, -0.00590, 0.00973),
+    (55.0, 0.00220, -0.00232, 0.01446),
+];
+
 /// 机型是否是已知固定镜头机（需要畸变校正）。
 pub fn model_needs_distortion(clean_make: &str, clean_model: &str) -> Option<&'static [(f64, f64, f64, f64)]> {
     let m = format!("{} {}", clean_make, clean_model).to_ascii_lowercase();
@@ -127,6 +139,18 @@ pub fn distortion_params(clean_make: &str, clean_model: &str) -> Option<(&'stati
     let m = format!("{} {}", clean_make, clean_model).to_ascii_lowercase();
     if m.contains("rx100") {
         return Some((tbl, 13.19)); // crop 2.73 → 36/2.73
+    }
+    None
+}
+
+/// 可换镜头机的畸变参数：按机型 + EXIF 焦距匹配。
+/// 目前支持 NEX-7 + E 18-55mm 套头（lensfun 系数就是这台实测的）。
+pub fn distortion_params_interchangeable(clean_make: &str, clean_model: &str, focal: f64) -> Option<(&'static [(f64, f64, f64, f64)], f64)> {
+    let m = format!("{} {}", clean_make, clean_model).to_ascii_lowercase();
+    if m.contains("nex-7") || m.contains("nex7") {
+        if focal >= 18.0 && focal <= 55.0 {
+            return Some((E1855_PTLENS, 23.469)); // crop 1.534
+        }
     }
     None
 }
