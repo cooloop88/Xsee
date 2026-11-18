@@ -69,21 +69,27 @@ pub fn read_focal(path: &str) -> Option<f64> {
     }
     let exif_ifd = exif_ifd?;
     let n = r16(exif_ifd)? as usize;
+    // 同一 tag 可能出现多次（如 RX100 有两个 0x920A，前者是坏值）；
+    // 取所有值里落在合理焦距范围（0.5..200mm）的最后一个。
+    let mut best: Option<f64> = None;
     for i in 0..n {
         let e = exif_ifd + 2 + i * 12;
         let tag = r16(e)?;
         let typ = r16(e + 2)?;
         if tag == 0x920A && typ == 5 {
-            // RATIONAL，值可能内联（8 字节正好放下）
-            let vo = if r32(e + 4)? <= 4 { e + 8 } else { r32(e + 8)? as usize };
+            let cnt = r32(e + 4)? as usize;
+            let vo = if cnt * 8 <= 4 { e + 8 } else { r32(e + 8)? as usize };
             let num = r32(vo)? as f64;
             let den = r32(vo + 4)? as f64;
             if den > 0.0 {
-                return Some(num / den);
+                let v = num / den;
+                if v >= 0.5 && v <= 200.0 {
+                    best = Some(v);
+                }
             }
         }
     }
-    None
+    best
 }
 
 /// 按焦距线性插值 ptlens 系数，返回 (a,b,c)。
@@ -177,16 +183,10 @@ pub fn undistort_bgra(
         for x in 0..w {
             let dx = (x as f64 - cx) / autofill;
             let dy = (y as f64 - cy) / autofill;
-            let rd = (dx * dx + dy * dy).sqrt() / focal_px;
-            let mut ru = rd;
-            for _ in 0..12 {
-                let f = ru * (a * ru * ru * ru + b * ru * ru + c * ru + k0);
-                if f <= 1e-12 {
-                    break;
-                }
-                ru = ru * rd / f;
-            }
-            let scale = if rd > 1e-12 { ru / rd } else { 1.0 };
+            // 输出像素 = 理想(无畸变)坐标 ru；采样输入图(畸变)的 rd = ru·f(ru)。
+            // ptlens: rd = ru*(a*ru^3 + b*ru^2 + c*ru + (1-a-b-c))，故 scale = f(ru) = rd/ru。
+            let ru = (dx * dx + dy * dy).sqrt() / focal_px;
+            let scale = a * ru * ru * ru + b * ru * ru + c * ru + k0;
             let sx = cx + dx * scale;
             let sy = cy + dy * scale;
             let x0 = sx.floor() as i64;

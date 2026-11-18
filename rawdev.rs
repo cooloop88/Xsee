@@ -314,6 +314,9 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
                 .or_else(|| focal.and_then(|f|
                     crate::lens::distortion_params_interchangeable(&raw.clean_make, &raw.clean_model, f)
                         .map(|(tbl, sensor_w)| (tbl, sensor_w, f))));
+            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                eprintln!("distort: {} {} focal={:?} hit={}", raw.clean_make, raw.clean_model, focal, distortion.is_some());
+            }
         }
         let apply_distortion = move |w: u32, h: u32, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
             match distortion {
