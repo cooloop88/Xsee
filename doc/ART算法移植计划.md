@@ -173,7 +173,20 @@ OpenMP pragma、Cat16 部分适应分支（三台 Canon temp≥3500，走 Bradfo
 - 按 EXIF Make/Model/FocalLength + lens model（0xA434）匹配镜头 → 插值 ptlens → 校正。
 - 只对 lensfun 里有系数的机型生效，其余跳过（用户同意：没有的变形可以不支持）。
 
-### 7.3 执行顺序
+### 7.3 执行顺序（进度更新 2026-11-18）
+- [x] 批量跑 ART-cli -V 提取 63 个日志（extract_all.py），60 个有 rgb_cam
+- [x] parse_logs.py 解析：56 个唯一机型，生成 cams_generated.rs
+- [x] 验证转置正确：5D3 提取值 == art.rs 已知值（完全一致）
+- [x] inject_cams.py 把 CAMS_EXT 插入 art.rs，cam_for 查两张表 + 换壳机别名
+- [x] 编译通过；48/51 桌面 RAW 机型命中 ART 链（未命中 3 张：Z5 新机/Hasselblad 中画幅/Minolta 5D）
+- [x] lensfun distortion 提取（1253 镜头/5601 系数，lensfun_generated.rs）
+- [x] **变形匹配策略评估**：桌面 51 张图里 EXIF lens model 93% 为空，
+  通用 lens 名匹配只 1/51 命中（Leica Summicron）。结论：**运行时按镜头名匹配无意义**。
+  正确策略 = 机型+焦距固化映射（RX100 固定镜头、NEX7+E18-55 套头已覆盖，
+  这两张是实际有变形的图）。其余图多为标准/长焦焦段，变形可忽略。
+- [ ] 逐机观感验收（方向差异需先统一 EXIF 旋转）
+
+### 7.3 原始执行顺序
 1. 批量跑 ART-cli -V 提取 62 张图的 rgb_cam/cmatrix/wb/level → 生成数据文件
 2. 扩展 art.rs CAMS 表，cam_for 命中所有机型（当前只认 3 台 Canon）
 3. 提取 lensfun distortion 表 → Rust 静态数据
