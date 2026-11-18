@@ -161,6 +161,85 @@ pub fn distortion_params_interchangeable(clean_make: &str, clean_model: &str, fo
     None
 }
 
+/// 畸变校正模式：Sony EXIF 曲线（优先）或 lensfun ptlens。
+#[derive(Clone, Copy)]
+pub enum DistMode {
+    Sony(&'static SonyDist),
+    PtLens(&'static [(f64, f64, f64, f64)], f64, f64), // 表, sensor_w, focal
+}
+
+/// Sony EXIF 畸变曲线（MakerNote 0x7037，exiftool 提取）。
+/// 每个 short 经 dist = short*2^-14 + 1 转成"输入半径/输出半径"缩放，
+/// 11 个 knot，半径归一化到角落=1（半对角线）。ART lensexif.cc:59-99 同款。
+pub struct SonyDist {
+    model: &'static str,      // 匹配 clean_model 小写
+    sensor_w: f64,            // mm
+    sensor_h: f64,            // mm
+    coeffs: &'static [i16],   // 16 个 short（前 nc 个有效）
+}
+static SONY_DIST: &[SonyDist] = &[
+    SonyDist {
+        model: "dsc-rx100",
+        sensor_w: 13.19, sensor_h: 8.79,
+        coeffs: &[958, 924, 826, 664, 442, 168, -148, -503, -888, -1290, -1706, 0, 0, 0, 0, 0],
+    },
+    SonyDist {
+        model: "nex-7",
+        sensor_w: 23.5, sensor_h: 15.6,
+        coeffs: &[31, 0, -49, -110, -190, -287, -395, -503, -589, -625, -595, 0, 0, 0, 0, 0],
+    },
+];
+
+/// 返回 Sony 机型的 EXIF 畸变曲线（按 clean_model 匹配）。
+pub fn sony_distortion(clean_model: &str) -> Option<&'static SonyDist> {
+    let m = clean_model.to_ascii_lowercase();
+    SONY_DIST.iter().find(|d| m.contains(d.model))
+}
+
+/// 用 Sony EXIF 曲线校正 BGRA。半径归一化到图像半对角线（角落=1），
+/// 沿 11 个 knot 线性插值 dist=coeff*2^-14+1，采样输入图 center+(x-center)*scale。
+pub fn undistort_sony_bgra(w: usize, h: usize, bgra: &[u8], sd: &SonyDist, autofill: f64) -> Vec<u8> {
+    let nc = sd.coeffs.iter().take_while(|&&v| v != 0).count().max(2);
+    let dist: Vec<f64> = sd.coeffs.iter().take(nc).map(|&v| v as f64 * (1.0 / 16384.0) + 1.0).collect();
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    // 角落半径（像素）= 半对角线
+    let r_corner = (cx * cx + cy * cy).sqrt();
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f64 - cx) / autofill;
+            let dy = (y as f64 - cy) / autofill;
+            let r = (dx * dx + dy * dy).sqrt() / r_corner; // 0..1(角落)
+            // 分段线性插值 dist
+            let t = r * (nc - 1) as f64;
+            let i = (t.floor() as usize).min(nc - 2);
+            let f = t - i as f64;
+            let scale = dist[i] * (1.0 - f) + dist[i + 1] * f;
+            let sx = cx + dx * scale;
+            let sy = cy + dy * scale;
+            let x0 = sx.floor() as i64;
+            let y0 = sy.floor() as i64;
+            let fx = sx - x0 as f64;
+            let fy = sy - y0 as f64;
+            let cl = |v: i64, m: i64| v.max(0).min(m - 1);
+            let (x0, y0) = (cl(x0, w as i64), cl(y0, h as i64));
+            let (x1, y1) = (cl(x0 + 1, w as i64), cl(y0 + 1, h as i64));
+            let p = |xx: usize, yy: usize, ch: usize| -> f32 { bgra[(yy * w + xx) * 4 + ch] as f32 };
+            let o = (y * w + x) * 4;
+            for ch in 0..3 {
+                let v = p(x0 as usize, y0 as usize, ch) * (1.0 - fx as f32) * (1.0 - fy as f32)
+                      + p(x1 as usize, y0 as usize, ch) * fx as f32 * (1.0 - fy as f32)
+                      + p(x0 as usize, y1 as usize, ch) * (1.0 - fx as f32) * fy as f32
+                      + p(x1 as usize, y1 as usize, ch) * fx as f32 * fy as f32;
+                out[o + ch] = v.max(0.0).min(255.0) as u8;
+            }
+            out[o + 3] = 255;
+        }
+    }
+    out
+}
+
 /// 对 BGRA 图做 ptlens 反向畸变校正（双线性，autofill 放大裁黑边）。
 pub fn undistort_bgra(
     w: usize,

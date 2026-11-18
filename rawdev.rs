@@ -274,7 +274,7 @@ pub fn develop_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 /// 噪声平均掉 4 份，后面降噪也轻。22MP 的 CR2 实测显影 265ms → 135ms。
 pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
     // 固定镜头机畸变校正参数：闭包内 decode 后填充，出口处应用（见末尾）。
-    let mut distortion: Option<(&'static [(f64, f64, f64, f64)], f64, f64)> = None;
+    let mut distortion: Option<crate::lens::DistMode> = None;
     // rawler 里有 todo!()/panic!() 的角落（冷门格式、没见过的 CFA）：
     // 解码线程死一个少一个，接住当"解不动"处理，别让它真死。
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -308,19 +308,26 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
         // 把色相收回来，见 chroma_from_preview。
         // 固定镜头机的畸变校正（LensFun ptlens）：从 EXIF 读焦距 + 按机型取系数表。
         if std::env::var_os("XSEE_NO_DISTORT").is_none() {
-            let focal = crate::lens::read_focal(path);
-            distortion = crate::lens::distortion_params(&raw.clean_make, &raw.clean_model)
-                .and_then(|(tbl, sensor_w)| focal.map(|f| (tbl, sensor_w, f)))
-                .or_else(|| focal.and_then(|f|
-                    crate::lens::distortion_params_interchangeable(&raw.clean_make, &raw.clean_model, f)
-                        .map(|(tbl, sensor_w)| (tbl, sensor_w, f))));
-            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
-                eprintln!("distort: {} {} focal={:?} hit={}", raw.clean_make, raw.clean_model, focal, distortion.is_some());
+            // Sony 用 EXIF MakerNote 曲线（ART lensexif.cc 同款），优先于 lensfun ptlens。
+            if let Some(sd) = crate::lens::sony_distortion(&raw.clean_model) {
+                distortion = Some(crate::lens::DistMode::Sony(sd));
+            } else {
+                let focal = crate::lens::read_focal(path);
+                distortion = crate::lens::distortion_params(&raw.clean_make, &raw.clean_model)
+                    .and_then(|(tbl, sensor_w)| focal.map(|f| (tbl, sensor_w, f)))
+                    .or_else(|| focal.and_then(|f|
+                        crate::lens::distortion_params_interchangeable(&raw.clean_make, &raw.clean_model, f)
+                            .map(|(tbl, sensor_w)| (tbl, sensor_w, f))))
+                    .map(|(tbl, sw, f)| crate::lens::DistMode::PtLens(tbl, sw, f));
             }
         }
         let apply_distortion = move |w: u32, h: u32, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
             match distortion {
-                Some((tbl, sensor_w, focal)) => {
+                Some(crate::lens::DistMode::Sony(sd)) => {
+                    let out = crate::lens::undistort_sony_bgra(w as usize, h as usize, &bgra, sd, 1.0);
+                    (w, h, out)
+                }
+                Some(crate::lens::DistMode::PtLens(tbl, sensor_w, focal)) => {
                     let out = crate::lens::undistort_bgra(w as usize, h as usize, &bgra, tbl, focal, sensor_w, 1.06);
                     (w, h, out)
                 }
