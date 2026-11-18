@@ -173,19 +173,16 @@ pub enum DistMode {
 /// 11 个 knot，半径归一化到角落=1（半对角线）。ART lensexif.cc:59-99 同款。
 pub struct SonyDist {
     model: &'static str,      // 匹配 clean_model 小写
-    sensor_w: f64,            // mm
-    sensor_h: f64,            // mm
-    coeffs: &'static [i16],   // 16 个 short（前 nc 个有效）
+    nc: usize,                // 有效系数个数（= DistortionCorrParams 第一个值）
+    coeffs: &'static [i16],   // 16 个 short（前 nc 个有效，中间可能合法为 0）
 }
 static SONY_DIST: &[SonyDist] = &[
     SonyDist {
-        model: "dsc-rx100",
-        sensor_w: 13.19, sensor_h: 8.79,
+        model: "dsc-rx100", nc: 11,
         coeffs: &[958, 924, 826, 664, 442, 168, -148, -503, -888, -1290, -1706, 0, 0, 0, 0, 0],
     },
     SonyDist {
-        model: "nex-7",
-        sensor_w: 23.5, sensor_h: 15.6,
+        model: "nex-7", nc: 11,
         coeffs: &[31, 0, -49, -110, -190, -287, -395, -503, -589, -625, -595, 0, 0, 0, 0, 0],
     },
 ];
@@ -199,7 +196,7 @@ pub fn sony_distortion(clean_model: &str) -> Option<&'static SonyDist> {
 /// 用 Sony EXIF 曲线校正 BGRA。半径归一化到图像半对角线（角落=1），
 /// 沿 11 个 knot 线性插值 dist=coeff*2^-14+1，采样输入图 center+(x-center)*scale。
 pub fn undistort_sony_bgra(w: usize, h: usize, bgra: &[u8], sd: &SonyDist, autofill: f64) -> Vec<u8> {
-    let nc = sd.coeffs.iter().take_while(|&&v| v != 0).count().max(2);
+    let nc = sd.nc.min(sd.coeffs.len());
     let dist: Vec<f64> = sd.coeffs.iter().take(nc).map(|&v| v as f64 * (1.0 / 16384.0) + 1.0).collect();
     let cx = w as f64 / 2.0;
     let cy = h as f64 / 2.0;
