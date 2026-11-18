@@ -60,8 +60,27 @@ fn build_vc5() {
     println!("cargo:rerun-if-changed=third_party/gpr_vc5");
 }
 
+/// 把 ART 1.26.11 算法（自包含 C++）编成静态库，MSVC 工具链，链接进 exe。
+fn build_artalgo() {
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("third_party/artalgo");
+    let src = root.join("artalgo.cpp");
+    if !src.is_file() {
+        return;
+    }
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .include(&root)
+        .file(&src)
+        .warnings(false)
+        .flag_if_supported("/W0")
+        .flag_if_supported("/EHsc");
+    b.compile("artalgo");
+    println!("cargo:rerun-if-changed={}", root.display());
+}
+
 fn main() {
     build_vc5();
+    build_artalgo();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=resources/xsee.rc");
     println!("cargo:rerun-if-changed=resources/xsee.ico");

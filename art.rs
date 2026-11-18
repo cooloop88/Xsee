@@ -11,6 +11,25 @@
 
 use std::sync::OnceLock;
 
+// ART 1.26.11 算法静态库（third_party/artalgo，C ABI）
+unsafe extern "C" {
+    fn artalgo_srgb_encode(linear: f32) -> u8;
+    fn artalgo_cat_create(xyz_cam: *const f32, src_w: *const f32, use_cat16: i32) -> *mut std::ffi::c_void;
+    fn artalgo_cat_destroy(ctx: *mut std::ffi::c_void);
+    fn artalgo_cat_apply(rgb: *mut f32, ctx: *mut std::ffi::c_void);
+    fn artalgo_neutral_state(
+        ws: *mut f32, iws: *mut f32, to_out: *mut f32, to_work: *mut f32,
+        rhue: *mut f32, bhue: *mut f32, yhue: *mut f32,
+        rrange: *mut f32, brange: *mut f32, yrange: *mut f32,
+    );
+    fn artalgo_neutral(
+        rgb: *mut f32, curve_lut: *const f32, to_out: *const f32, to_work: *const f32,
+        iws: *const f32, rhue: f32, bhue: f32, yhue: f32, rrange: f32, brange: f32, yrange: f32,
+    );
+    fn artalgo_expcomp(rgb: *mut f32, exp_comp: f32, black: f32);
+    fn artalgo_rec2020_to_srgb(rgb: *mut f32);
+}
+
 type M3 = [[f64; 3]; 3];
 
 pub const XYZ_SRGB: M3 = [
@@ -2209,6 +2228,14 @@ impl ArtPipe {
         }
         (ws2[0] as f32, ws2[1] as f32, ws2[2] as f32)
     }
+
+    /// C++ 路径用：只做 planes×net→cam2ws，CAT/亮度保持交给 artalgo C++ 库。
+    #[inline]
+    pub fn px_ws1(&self, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+        let p = [r as f64 * self.net[0] as f64, g as f64 * self.net[1] as f64, b as f64 * self.net[2] as f64];
+        let ws1 = mv3(&self.cam2ws, p);
+        (ws1[0] as f32, ws1[1] as f32, ws1[2] as f32)
+    }
 }
 
 /// ART 默认档的白平衡（rawimage.cc:232 `forceAutoWB=true`）：8×8 块灰度世界，
@@ -2336,29 +2363,76 @@ pub fn render(
     };
     let to_srgb = m3f(&mul3(&inv3(&RTv2_OM).unwrap(), &XYZ_REC2020));
 
+    // C++ 路径（XSEE_ART_CPP）：ART 源码照抄的 CAT + NeutralToneCurve + sRGB。
+    // Rust 侧只做 planes×net→cam2ws，其余交给静态库。
+    struct CatCtxPtr(*mut std::ffi::c_void);
+    unsafe impl Sync for CatCtxPtr {}
+    let cpp = if std::env::var_os("XSEE_ART_CPP").is_some() {
+        // curve → 65536 LUT（线性域，值 0..65535）
+        let cv = Curve::from_points(&curve, 1000);
+        let curve_lut: Vec<f32> = (0..65536).map(|i| (cv.get_val(i as f64 / 65535.0) * 65535.0) as f32).collect();
+        // neutral state
+        let (mut ws, mut iws, mut to_out, mut to_work) = ([0f32;9],[0f32;9],[0f32;9],[0f32;9]);
+        let (mut rhue, mut bhue, mut yhue, mut rrange, mut brange, mut yrange) = (0f32,0f32,0f32,0f32,0f32,0f32);
+        unsafe { artalgo_neutral_state(ws.as_mut_ptr(), iws.as_mut_ptr(), to_out.as_mut_ptr(),
+            to_work.as_mut_ptr(), &mut rhue, &mut bhue, &mut yhue, &mut rrange, &mut brange, &mut yrange); }
+        // xyz_cam = XYZ_SRGB @ rgb_cam，src_w=(1,1,1)
+        let xyz_cam_m = mul3(&XYZ_SRGB, &cam.rgb_cam);
+        let mut xyz_cam = [0f32;9];
+        for i in 0..3 { for j in 0..3 { xyz_cam[i*3+j] = xyz_cam_m[i][j] as f32; } }
+        let src_w = [1f32,1f32,1f32];
+        let ctx = unsafe { artalgo_cat_create(xyz_cam.as_ptr(), src_w.as_ptr(), 0) };
+        Some((curve_lut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, CatCtxPtr(ctx)))
+    } else { None };
+
     use rayon::prelude::*;
     // 默认档的 Denoise 暂不接（denoise_art 模块保留待换），链上其余步骤不变。
     let mut out = vec![0u8; w * h * 4];
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
             let p = planes[y * w + x];
-            let (r, g, b) = pipe.px(p[0], p[1], p[2]);
-            let (r, g, b) = match &neutral {
-                Some(n) => n.apply_px(r, g, b),
-                None => (r, g, b),
+            let (sr, sg, sb) = if let Some((clut, to_out, to_work, iws,
+                rhue, bhue, yhue, rrange, brange, yrange, ctx)) = &cpp
+            {
+                // C++ ART 源码路径
+                let (mut r, mut g, mut b) = pipe.px_ws1(p[0], p[1], p[2]);
+                let mut rgb = [r, g, b];
+                unsafe {
+                    artalgo_cat_apply(rgb.as_mut_ptr(), ctx.0);
+                    artalgo_neutral(rgb.as_mut_ptr(), clut.as_ptr(), to_out.as_ptr(),
+                        to_work.as_ptr(), iws.as_ptr(), *rhue, *bhue, *yhue, *rrange, *brange, *yrange);
+                    artalgo_rec2020_to_srgb(rgb.as_mut_ptr());
+                }
+                (rgb[0], rgb[1], rgb[2])
+            } else {
+                let (r, g, b) = pipe.px(p[0], p[1], p[2]);
+                let (r, g, b) = match &neutral {
+                    Some(n) => n.apply_px(r, g, b),
+                    None => (r, g, b),
+                };
+                let m = &to_srgb;
+                (m[0][0] * r + m[0][1] * g + m[0][2] * b,
+                 m[1][0] * r + m[1][1] * g + m[1][2] * b,
+                 m[2][0] * r + m[2][1] * g + m[2][2] * b)
             };
-            let m = &to_srgb;
-            let sr = m[0][0] * r + m[0][1] * g + m[0][2] * b;
-            let sg = m[1][0] * r + m[1][1] * g + m[1][2] * b;
-            let sb = m[2][0] * r + m[2][1] * g + m[2][2] * b;
             let o = x * 4;
             // lcms 的 float→8bit 是 round(v*255)（cmsQuickSaturateWord），不是截断
-            row[o] = (gamma2(sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            row[o + 1] = (gamma2(sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            row[o + 2] = (gamma2(sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            if cpp.is_some() {
+                row[o]   = unsafe { artalgo_srgb_encode(sb) };
+                row[o+1] = unsafe { artalgo_srgb_encode(sg) };
+                row[o+2] = unsafe { artalgo_srgb_encode(sr) };
+            } else {
+                row[o]   = (gamma2(sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                row[o+1] = (gamma2(sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                row[o+2] = (gamma2(sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
             row[o + 3] = 255;
+            let _ = (sr, sg, sb);
         }
     });
+    if let Some((_, _, _, _, _, _, _, _, _, _, ctx)) = &cpp {
+        unsafe { artalgo_cat_destroy(ctx.0); }
+    }
     if std::env::var_os("XSEE_ART_DEBUG").is_some() {
         let mut vals: Vec<f64> = out
             .chunks_exact(4)
@@ -2416,6 +2490,13 @@ pub fn render(
             "art probe sky planes={:?} net={:?} p={:?} ws1={:?} ws2={:?} n={:?} srgb_lin={:?}",
             sp, pipe.net, p3, w1, w2, [nr, ng, nb], srgb_lin
         );
+        // POC：验证 ART C++ 静态库已链接（MSVC ABI）。srgb_encode(0.5) 应为 188。
+        unsafe {
+            eprintln!(
+                "artalgo POC srgb_encode(0.5)={} (expect 188)",
+                artalgo_srgb_encode(0.5)
+            );
+        }
         let q: Vec<String> = pts
             .iter()
             .map(|&(n, fx, fy)| {
