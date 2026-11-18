@@ -45,10 +45,9 @@ struct Rec {
     fp: Fp,
 }
 
-/// 一档一张内存表。指纹只有同档才可比：同一张图从 128 档和 512 档各取一次指纹，
-/// 实测能差到一百多位（比两张不同的图还远），混在一块儿比就是乱认。
-/// 所以窗口改了缩略图高度（那一对 −/+ 或 Ctrl+滚轮），那一档的相似库等于重新开始——
-/// 和缩略图缓存按盒尺寸分键是同一件事。
+/// 内存表仍按档位分组：这是为了能读盘上历史遗留的多档记录（指纹只有同档才可比，
+/// 同一张图从两档各取一次实测能差到一百多位，混着比就是乱认）。
+/// 但**新写入只有 `crate::THUMB_TIER` 一档**，不再有"改了缩略图高度就换一档"这回事。
 struct Lib {
     maps: HashMap<(u16, u16), HashMap<String, Rec>>,
 }
@@ -128,7 +127,10 @@ fn parse(line: &[u8]) -> Option<((u16, u16), String, Rec)> {
     }
     let mut bits = [0u64; 4];
     for (i, w) in bits.iter_mut().enumerate() {
-        *w = u64::from_str_radix(&d[i * 16..i * 16 + 16], 16).ok()?;
+        // 按字节切 `str` 会 panic：`d.len() == 64` 只保证字节数，挡不住多字节字符。
+        // 用 get() 一并挡掉越界和切在字符中间两种情形。
+        let chunk = d.get(i * 16..i * 16 + 16)?;
+        *w = u64::from_str_radix(chunk, 16).ok()?;
     }
     Some((
         (bw.parse().ok()?, bh.parse().ok()?),
@@ -329,7 +331,11 @@ pub fn note(path: &str, bw: u32, bh: u32, img: &Rgba) {
 /// 相似库还没加载过就先不动——加载时从索引里一次读全。
 pub fn adopt(path: &str, bw: u32, bh: u32, fp: Option<Fp>) {
     let Some(fp) = fp else { return };
-    if !cache::on() || path.is_empty() || !usable(bw, bh) || LIB.get().is_none() || scan::excluded(path)
+    if !cache::on()
+        || path.is_empty()
+        || !usable(bw, bh)
+        || LIB.get().is_none()
+        || scan::excluded(path)
     {
         return;
     }
@@ -395,7 +401,9 @@ pub fn fill(
             continue;
         }
         prog.fetch_add(1, Ordering::Relaxed);
-        let Some(img) = cache::thumb_at(key) else { continue };
+        let Some(img) = cache::thumb_at(key) else {
+            continue;
+        };
         let fp = fingerprint(&img);
         if !cache::put_fp(key, fp) {
             continue;
@@ -411,7 +419,9 @@ pub fn entries(bw: u32, bh: u32) -> Vec<(String, Fp)> {
     if !usable(bw, bh) {
         return Vec::new();
     }
-    let Ok(l) = lib().lock() else { return Vec::new() };
+    let Ok(l) = lib().lock() else {
+        return Vec::new();
+    };
     match l.maps.get(&(bw as u16, bh as u16)) {
         Some(m) => m.values().map(|r| (r.path.clone(), r.fp)).collect(),
         None => Vec::new(),
@@ -505,7 +515,11 @@ fn oriented(img: &Rgba, m: u8) -> Rgba {
             px[d..d + 4].copy_from_slice(&img.px[s..s + 4]);
         }
     }
-    Rgba { w: ow as u32, h: oh as u32, px }
+    Rgba {
+        w: ow as u32,
+        h: oh as u32,
+        px,
+    }
 }
 
 /// 查询图要算的几份指纹。方向和参考软件那一套对齐：正的一律算，
@@ -540,14 +554,20 @@ pub fn search(
     if !usable(bw, bh) || qs.is_empty() {
         return Vec::new();
     }
-    let Ok(l) = lib().lock() else { return Vec::new() };
+    let Ok(l) = lib().lock() else {
+        return Vec::new();
+    };
     let Some(m) = l.maps.get(&(bw as u16, bh as u16)) else {
         return Vec::new();
     };
     let mut hits: Vec<(u32, String)> = m
         .iter()
         .filter_map(|(_, r)| {
-            let d = qs.iter().map(|q| distance_algo(q, &r.fp, algo)).min().unwrap_or(u32::MAX);
+            let d = qs
+                .iter()
+                .map(|q| distance_algo(q, &r.fp, algo))
+                .min()
+                .unwrap_or(u32::MAX);
             let line = if flat_fp(&r.fp, algo) {
                 max_dist.min(FLAT_MAX)
             } else {
@@ -567,28 +587,11 @@ pub fn stats_all() -> (usize, usize) {
     (l.maps.len(), l.maps.values().map(|m| m.len()).sum())
 }
 
-/// 库里账最多的一档。相似库还没读进内存就是 None——界面线程用这个版本，
-/// 别为了挑个档把整库读进来；后台先 ensure_loaded 再问就有数了。
-pub fn biggest_tier_loaded() -> Option<(u16, u16)> {
-    LIB.get()?
-        .lock()
-        .ok()?
-        .maps
-        .iter()
-        .max_by_key(|(_, m)| m.len())
-        .map(|(k, _)| *k)
-}
-
-/// 搜图用哪个档：界面线程能当场定的（缩略图视图的当前盒尺寸）就直接用；
-/// 定不了的是小图标/列表/详细资料这些自己不建缩略图的档，得借库里账最多的一档，
-/// 而账最多是哪一档要把库读进内存才知道。所以这条只许在后台线程调——
-/// 界面线程问到空就退回去了，没人会再去读库，小图标档那一页会永远说库是空的。
+/// 搜图用哪个档：调用方给得出就用它，给不出也回落到全软件定死的那一档
+/// （`THUMB_TIER`）。以前这里按「库里账最多的一档」挑档，那是多档时代的做法；
+/// 只有一档之后还挑账，旧档记录多就会一直选旧档，而且会为了挑档把整库读进内存。
 pub fn resolve_tier(want: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    if let Some(t) = want {
-        return Some(t);
-    }
-    ensure_loaded();
-    biggest_tier_loaded().map(|(bw, bh)| (bw as u32, bh as u32))
+    Some(want.unwrap_or(crate::THUMB_TIER))
 }
 
 /// 跨档搜索：查询图在哪几档有过缩略图，就各算一份指纹、各搜各的账——
@@ -608,7 +611,9 @@ pub fn search_all_tiers(
         return Vec::new();
     }
     let tiers: Vec<(u16, u16)> = {
-        let Ok(l) = lib().lock() else { return Vec::new() };
+        let Ok(l) = lib().lock() else {
+            return Vec::new();
+        };
         l.maps.keys().copied().collect()
     };
     let mut merged: Vec<(u32, String)> = Vec::new();
@@ -619,9 +624,7 @@ pub fn search_all_tiers(
         let qs = variants(&img, rot, flip);
         merged.extend(search(bw as u32, bh as u32, &qs, algo, max_dist, limit));
     }
-    merged.sort_by(|a, b| {
-        (a.0, a.1.to_ascii_lowercase()).cmp(&(b.0, b.1.to_ascii_lowercase()))
-    });
+    merged.sort_by(|a, b| (a.0, a.1.to_ascii_lowercase()).cmp(&(b.0, b.1.to_ascii_lowercase())));
     // 排序后相邻去重，留下的是差异最小的那一笔。
     merged.dedup_by(|a, b| a.1.eq_ignore_ascii_case(&b.1));
     merged
@@ -630,20 +633,30 @@ pub fn search_all_tiers(
 /// 四路并行问盘，返回没了的那些下标（升序）。exists 的耗时几乎全在慢盘上
 /// （网络盘、虚拟盘一次几毫秒，五万次就是几十秒级），并行等的就是这段；
 /// 本地盘暖机后一次几十微秒，四路照样有得赚。
-fn dead_of(paths: &[String]) -> Vec<usize> {
+/// 问盘：哪几条原图已经不在了。四路并行，`prog(已问条数, 总条数, 已死条数)`
+/// 每 256 条报一次——「移除无效索引」那件活得拿它画进度条。
+fn dead_of(paths: &[String], prog: &(dyn Fn(usize, usize, usize) + Sync)) -> Vec<usize> {
     const W: usize = 4;
+    let total = paths.len();
+    let checked = AtomicUsize::new(0);
+    let found = AtomicUsize::new(0);
     let mut dead: Vec<usize> = std::thread::scope(|s| {
         let parts: Vec<_> = (0..W)
             .map(|w| {
+                let (checked, found) = (&checked, &found);
                 s.spawn(move || {
-                    paths
-                        .iter()
-                        .skip(w)
-                        .step_by(W)
-                        .enumerate()
-                        .filter(|(_, p)| !Path::new(p).exists())
-                        .map(|(i, _)| i * W + w)
-                        .collect::<Vec<usize>>()
+                    let mut out = Vec::new();
+                    for (i, p) in paths.iter().skip(w).step_by(W).enumerate() {
+                        let n = checked.fetch_add(1, Ordering::Relaxed) + 1;
+                        if !Path::new(p).exists() {
+                            found.fetch_add(1, Ordering::Relaxed);
+                            out.push(i * W + w);
+                        }
+                        if n & 255 == 0 {
+                            prog(n, total, found.load(Ordering::Relaxed));
+                        }
+                    }
+                    out
                 })
             })
             .collect();
@@ -653,6 +666,7 @@ fn dead_of(paths: &[String]) -> Vec<usize> {
             .collect()
     });
     dead.sort_unstable();
+    prog(total, total, dead.len());
     dead
 }
 
@@ -660,7 +674,9 @@ fn dead_of(paths: &[String]) -> Vec<usize> {
 /// 指纹、缩略图记录留着（文件回来还能命中，不用重解）；索引由缩略图库重写一次压实。
 /// 没有档位口径的地方（数据库维护页）用这条；返回 (摘掉的条数, 清完还剩的条数)。
 /// 问盘同样放锁外（dead_of 四路并行），一张原图只问一次；最后短锁摘账。
-pub fn prune_all() -> (usize, usize) {
+pub fn prune_all(prog: &(dyn Fn(usize, usize, usize) + Sync)) -> (usize, usize) {
+    // 去重、排序这两步没有逐条可报的数，先给个「准备」态（total=0）。
+    prog(0, 0, 0);
     // 同一张图可能在好几档都有一笔：路径先去重，问盘只问一次。
     let mut uniq: Vec<String> = {
         let Ok(l) = lib().lock() else { return (0, 0) };
@@ -669,18 +685,32 @@ pub fn prune_all() -> (usize, usize) {
             .flat_map(|m| m.values().map(|r| r.path.clone()))
             .collect()
     };
-    uniq.sort_unstable_by_key(|p| p.to_ascii_lowercase());
+    // 排序键只算一次（`sort_by_cached_key`）。用 `sort_by_key` 的话每条比较都要
+    // `to_ascii_lowercase()` 分配一个 String：几十万条 × 十几轮比较 = 上千万次分配，
+    // 光这一句就要几百毫秒，而这里一条数据都没读到。
+    uniq.sort_by_cached_key(|p| p.to_ascii_lowercase());
     uniq.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let dead: std::collections::HashSet<String> =
-        dead_of(&uniq).into_iter().map(|i| uniq[i].to_ascii_lowercase()).collect();
+    // 判「死了没有」用哈希而不是小写字符串：下面那条循环要扫过全部档位的每一条
+    // （几十万条），每条都小写化又是一次分配。`cache::hash_of` 逐字节小写化后算
+    // fnv，不分配；真撞了只是误摘一条指纹，重扫就回来。
+    let dead: std::collections::HashSet<u64> = dead_of(&uniq, prog)
+        .into_iter()
+        .map(|i| cache::hash_of(&uniq[i]))
+        .collect();
     let mut gone = Vec::new();
     let mut left = 0usize;
     {
-        let Ok(mut l) = lib().lock() else { return (0, 0) };
+        let Ok(mut l) = lib().lock() else {
+            return (0, 0);
+        };
+        if dead.is_empty() {
+            // 一条死的都没有（常见情况）：不必逐条算哈希，直接报总数。
+            return (0, l.maps.values().map(|m| m.len()).sum());
+        }
         for (bx, m) in l.maps.iter_mut() {
             let doomed: Vec<String> = m
                 .iter()
-                .filter(|(_, r)| dead.contains(&r.path.to_ascii_lowercase()))
+                .filter(|(_, r)| dead.contains(&cache::hash_of(&r.path)))
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in &doomed {
@@ -767,8 +797,35 @@ mod tests {
         assert!(flat_fp(&z, ALGO_ALL), "全 0 就是没得比");
         assert!(flat_fp(&o, ALGO_ALL), "全 1 同样");
         assert!(!flat_fp(&mix, ALGO_ALL), "两段都有信息不该亮");
-        assert!(!flat_fp(&Fp { d: [0; 4], c: 0x2A2A }, ALGO_C), "只比 DCT 时不看 dHash");
-        assert!(flat_fp(&Fp { d: [1, 2, 3, 4], c: 0 }, ALGO_C), "只比 DCT 且 DCT 全 0 才亮");
-        assert!(flat_fp(&Fp { d: [0; 4], c: 0x2A2A }, ALGO_D), "只比 dHash 且全 0 该亮");
+        assert!(
+            !flat_fp(
+                &Fp {
+                    d: [0; 4],
+                    c: 0x2A2A
+                },
+                ALGO_C
+            ),
+            "只比 DCT 时不看 dHash"
+        );
+        assert!(
+            flat_fp(
+                &Fp {
+                    d: [1, 2, 3, 4],
+                    c: 0
+                },
+                ALGO_C
+            ),
+            "只比 DCT 且 DCT 全 0 才亮"
+        );
+        assert!(
+            flat_fp(
+                &Fp {
+                    d: [0; 4],
+                    c: 0x2A2A
+                },
+                ALGO_D
+            ),
+            "只比 dHash 且全 0 该亮"
+        );
     }
 }

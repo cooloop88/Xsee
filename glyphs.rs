@@ -45,75 +45,251 @@ pub struct Set {
 
 static G_LUCIDE_0: Glyph = Glyph {
     grid: 24.0,
-    parts: &[
-        Part { d: "M 17.97 4.29 A 2 2 0 0 1 21 6 V 18 A 2 2 0 0 1 17.97 19.71 L 7.97 13.72 A 2 2 0 0 1 7.97 10.28 z M 3 20 V 4", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-    ],
+    parts: &[Part {
+        d: "M 17.97 4.29 A 2 2 0 0 1 21 6 V 18 A 2 2 0 0 1 17.97 19.71 L 7.97 13.72 A 2 2 0 0 1 7.97 10.28 z M 3 20 V 4",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }],
 };
 static G_LUCIDE_1: Glyph = Glyph {
     grid: 24.0,
-    parts: &[
-        Part { d: "M 21 4 V 20 M 6.03 4.29 A 2 2 0 0 0 3 6 V 18 A 2 2 0 0 0 6.03 19.71 L 16.03 13.72 A 2 2 0 0 0 16.03 10.28 z", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-    ],
+    parts: &[Part {
+        d: "M 21 4 V 20 M 6.03 4.29 A 2 2 0 0 0 3 6 V 18 A 2 2 0 0 0 6.03 19.71 L 16.03 13.72 A 2 2 0 0 0 16.03 10.28 z",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }],
 };
 static G_LUCIDE_2: Glyph = Glyph {
     grid: 24.0,
-    parts: &[
-        Part { d: "M 5 12 L 12 5 L 19 12 M 12 19 V 5", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-    ],
+    parts: &[Part {
+        d: "M 5 12 L 12 5 L 19 12 M 12 19 V 5",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }],
 };
 static G_LUCIDE_3: Glyph = Glyph {
     grid: 24.0,
     parts: &[
-        Part { d: "M 21 21 L 16.66 16.66", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 3 11 A 8 8 0 1 0 19 11 A 8 8 0 1 0 3 11", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
+        Part {
+            d: "M 21 21 L 16.66 16.66",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 3 11 A 8 8 0 1 0 19 11 A 8 8 0 1 0 3 11",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
     ],
 };
 static G_LUCIDE_4: Glyph = Glyph {
     grid: 24.0,
     parts: &[
-        Part { d: "M 12 3 H 5 A 2 2 0 0 0 3 5 V 19 A 2 2 0 0 0 5 21 H 19 A 2 2 0 0 0 21 19 V 12", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 18.38 2.62 A 1 1 0 0 1 21.38 5.62 L 12.36 14.64 A 2 2 0 0 1 11.51 15.14 L 8.64 15.98 A 0.5 0.5 0 0 1 8.02 15.36 L 8.86 12.49 A 2 2 0 0 1 9.36 11.64 z", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
+        Part {
+            d: "M 12 3 H 5 A 2 2 0 0 0 3 5 V 19 A 2 2 0 0 0 5 21 H 19 A 2 2 0 0 0 21 19 V 12",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 18.38 2.62 A 1 1 0 0 1 21.38 5.62 L 12.36 14.64 A 2 2 0 0 1 11.51 15.14 L 8.64 15.98 A 0.5 0.5 0 0 1 8.02 15.36 L 8.86 12.49 A 2 2 0 0 1 9.36 11.64 z",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
     ],
 };
 static G_LUCIDE_5: Glyph = Glyph {
     grid: 24.0,
     parts: &[
-        Part { d: "M 2 9 V 5 A 2 2 0 0 1 4 3 H 7.9 A 2 2 0 0 1 9.59 3.9 L 10.4 5.1 A 2 2 0 0 0 12.07 6 H 20 A 2 2 0 0 1 22 8 V 18 A 2 2 0 0 1 20 20 H 4 A 2 2 0 0 1 2 18 V 17 M 2 13 H 12", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 9 16 L 12 13 L 9 10", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
+        Part {
+            d: "M 2 9 V 5 A 2 2 0 0 1 4 3 H 7.9 A 2 2 0 0 1 9.59 3.9 L 10.4 5.1 A 2 2 0 0 0 12.07 6 H 20 A 2 2 0 0 1 22 8 V 18 A 2 2 0 0 1 20 20 H 4 A 2 2 0 0 1 2 18 V 17 M 2 13 H 12",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 9 16 L 12 13 L 9 10",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
     ],
 };
 static G_LUCIDE_6: Glyph = Glyph {
     grid: 24.0,
     parts: &[
-        Part { d: "M 10 8 H 20 A 2 2 0 0 1 22 10 V 20 A 2 2 0 0 1 20 22 H 10 A 2 2 0 0 1 8 20 V 10 A 2 2 0 0 1 10 8 Z", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 4 16 C 2.9 16 2 15.1 2 14 V 4 C 2 2.9 2.9 2 4 2 H 14 C 15.1 2 16 2.9 16 4", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
+        Part {
+            d: "M 10 8 H 20 A 2 2 0 0 1 22 10 V 20 A 2 2 0 0 1 20 22 H 10 A 2 2 0 0 1 8 20 V 10 A 2 2 0 0 1 10 8 Z",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 4 16 C 2.9 16 2 15.1 2 14 V 4 C 2 2.9 2.9 2 4 2 H 14 C 15.1 2 16 2.9 16 4",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
     ],
 };
 static G_LUCIDE_7: Glyph = Glyph {
     grid: 24.0,
-    parts: &[
-        Part { d: "M 10 11 V 17 M 14 11 V 17 M 19 6 V 20 A 2 2 0 0 1 17 22 H 7 A 2 2 0 0 1 5 20 V 6 M 3 6 H 21 M 8 6 V 4 A 2 2 0 0 1 10 2 H 14 A 2 2 0 0 1 16 4 V 6", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-    ],
+    parts: &[Part {
+        d: "M 10 11 V 17 M 14 11 V 17 M 19 6 V 20 A 2 2 0 0 1 17 22 H 7 A 2 2 0 0 1 5 20 V 6 M 3 6 H 21 M 8 6 V 4 A 2 2 0 0 1 10 2 H 14 A 2 2 0 0 1 16 4 V 6",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }],
 };
 static G_LUCIDE_8: Glyph = Glyph {
     grid: 24.0,
     parts: &[
-        Part { d: "M 2 12 A 10 10 0 1 0 22 12 A 10 10 0 1 0 2 12", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 12 16 V 12 M 12 8 H 12.01", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
+        Part {
+            d: "M 2 12 A 10 10 0 1 0 22 12 A 10 10 0 1 0 2 12",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 12 16 V 12 M 12 8 H 12.01",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
     ],
 };
 static G_LUCIDE_9: Glyph = Glyph {
     grid: 24.0,
     parts: &[
-        Part { d: "M 12 22 A 1 1 0 0 1 12 2 A 10 9 0 0 1 22 11 A 5 5 0 0 1 17 16 H 14.75 A 1.75 1.75 0 0 0 13.35 18.8 L 13.65 19.2 A 1.75 1.75 0 0 1 12.25 22 z", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 13 6.5 A 0.5 0.5 0 1 0 14 6.5 A 0.5 0.5 0 1 0 13 6.5", fill: true, even: false, alpha: 1.0, w: 0.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 13 6.5 A 0.5 0.5 0 1 0 14 6.5 A 0.5 0.5 0 1 0 13 6.5", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 17 10.5 A 0.5 0.5 0 1 0 18 10.5 A 0.5 0.5 0 1 0 17 10.5", fill: true, even: false, alpha: 1.0, w: 0.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 17 10.5 A 0.5 0.5 0 1 0 18 10.5 A 0.5 0.5 0 1 0 17 10.5", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 6 12.5 A 0.5 0.5 0 1 0 7 12.5 A 0.5 0.5 0 1 0 6 12.5", fill: true, even: false, alpha: 1.0, w: 0.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 6 12.5 A 0.5 0.5 0 1 0 7 12.5 A 0.5 0.5 0 1 0 6 12.5", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 8 7.5 A 0.5 0.5 0 1 0 9 7.5 A 0.5 0.5 0 1 0 8 7.5", fill: true, even: false, alpha: 1.0, w: 0.0, dx: 0.0, dy: 0.0 },
-        Part { d: "M 8 7.5 A 0.5 0.5 0 1 0 9 7.5 A 0.5 0.5 0 1 0 8 7.5", fill: false, even: false, alpha: 1.0, w: 2.0, dx: 0.0, dy: 0.0 },
+        Part {
+            d: "M 12 22 A 1 1 0 0 1 12 2 A 10 9 0 0 1 22 11 A 5 5 0 0 1 17 16 H 14.75 A 1.75 1.75 0 0 0 13.35 18.8 L 13.65 19.2 A 1.75 1.75 0 0 1 12.25 22 z",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 13 6.5 A 0.5 0.5 0 1 0 14 6.5 A 0.5 0.5 0 1 0 13 6.5",
+            fill: true,
+            even: false,
+            alpha: 1.0,
+            w: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 13 6.5 A 0.5 0.5 0 1 0 14 6.5 A 0.5 0.5 0 1 0 13 6.5",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 17 10.5 A 0.5 0.5 0 1 0 18 10.5 A 0.5 0.5 0 1 0 17 10.5",
+            fill: true,
+            even: false,
+            alpha: 1.0,
+            w: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 17 10.5 A 0.5 0.5 0 1 0 18 10.5 A 0.5 0.5 0 1 0 17 10.5",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 6 12.5 A 0.5 0.5 0 1 0 7 12.5 A 0.5 0.5 0 1 0 6 12.5",
+            fill: true,
+            even: false,
+            alpha: 1.0,
+            w: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 6 12.5 A 0.5 0.5 0 1 0 7 12.5 A 0.5 0.5 0 1 0 6 12.5",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 8 7.5 A 0.5 0.5 0 1 0 9 7.5 A 0.5 0.5 0 1 0 8 7.5",
+            fill: true,
+            even: false,
+            alpha: 1.0,
+            w: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Part {
+            d: "M 8 7.5 A 0.5 0.5 0 1 0 9 7.5 A 0.5 0.5 0 1 0 8 7.5",
+            fill: false,
+            even: false,
+            alpha: 1.0,
+            w: 2.0,
+            dx: 0.0,
+            dy: 0.0,
+        },
     ],
 };
 /// 编译进 exe 的出厂默认那一套（theme::DEFAULT_LAYOUT 指向的 key）：
@@ -127,7 +303,23 @@ fn builtin_default() -> Set {
     if let Some(s) = parse_set_text(BUILTIN_ICONS) {
         return s;
     }
-    Set { key: "lucide", label: "Lucide · 线", glyphs: [Some(&G_LUCIDE_0), Some(&G_LUCIDE_1), Some(&G_LUCIDE_2), Some(&G_LUCIDE_3), Some(&G_LUCIDE_4), Some(&G_LUCIDE_5), Some(&G_LUCIDE_6), Some(&G_LUCIDE_7), Some(&G_LUCIDE_8), Some(&G_LUCIDE_9)], named: &[] }
+    Set {
+        key: "lucide",
+        label: "Lucide · 线",
+        glyphs: [
+            Some(&G_LUCIDE_0),
+            Some(&G_LUCIDE_1),
+            Some(&G_LUCIDE_2),
+            Some(&G_LUCIDE_3),
+            Some(&G_LUCIDE_4),
+            Some(&G_LUCIDE_5),
+            Some(&G_LUCIDE_6),
+            Some(&G_LUCIDE_7),
+            Some(&G_LUCIDE_8),
+            Some(&G_LUCIDE_9),
+        ],
+        named: &[],
+    }
 }
 
 /// 全部可用的图标库：skins\图标\ 下的 *.icons 一套一个文件，按文件名开头的序号排；
@@ -163,7 +355,10 @@ fn load_all() -> Vec<Set> {
             loaded.push((ord, s));
         }
     }
-    if !loaded.iter().any(|(_, e)| e.key == crate::theme::DEFAULT_LAYOUT) {
+    if !loaded
+        .iter()
+        .any(|(_, e)| e.key == crate::theme::DEFAULT_LAYOUT)
+    {
         loaded.push((2, builtin_default()));
     }
     loaded.sort_by_key(|(o, _)| *o);
@@ -196,7 +391,14 @@ fn parse_set_text(text: &str) -> Option<Set> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             // 先把上一块的笔收尾再开新块：漏了这一步，前一块会被后一块的笔接着画进去。
-            flush_block(&mut cur, &mut cur_name, grid, &mut parts, &mut glyphs, &mut named);
+            flush_block(
+                &mut cur,
+                &mut cur_name,
+                grid,
+                &mut parts,
+                &mut glyphs,
+                &mut named,
+            );
             let inner = line[1..line.len() - 1].trim();
             if let Some(nm) = inner.strip_prefix("n=") {
                 if !nm.is_empty() {
@@ -231,7 +433,14 @@ fn parse_set_text(text: &str) -> Option<Set> {
             }
         }
     }
-    flush_block(&mut cur, &mut cur_name, grid, &mut parts, &mut glyphs, &mut named);
+    flush_block(
+        &mut cur,
+        &mut cur_name,
+        grid,
+        &mut parts,
+        &mut glyphs,
+        &mut named,
+    );
     if key.is_empty() {
         return None;
     }
@@ -299,8 +508,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::*;
 
 use crate::theme::{cref, mix};
 /// SVG 路径 → 折线。设计稿里的 d 只用到 M/L/H/V/C/S/A/Z（含相对形式），
@@ -336,7 +545,15 @@ fn svg_toks(d: &str) -> Vec<(char, f64)> {
     out
 }
 
-fn arc_pts(out: &mut Vec<(f64, f64)>, p0: (f64, f64), rx: f64, ry: f64, large: bool, sweep: bool, p1: (f64, f64)) {
+fn arc_pts(
+    out: &mut Vec<(f64, f64)>,
+    p0: (f64, f64),
+    rx: f64,
+    ry: f64,
+    large: bool,
+    sweep: bool,
+    p1: (f64, f64),
+) {
     let ((x0, y0), (x1, y1)) = (p0, p1);
     if rx == 0.0 || ry == 0.0 {
         out.push(p1);
@@ -357,7 +574,8 @@ fn arc_pts(out: &mut Vec<(f64, f64)>, p0: (f64, f64), rx: f64, ry: f64, large: b
     let (cxp, cyp) = (coef * rx * dy / ry, coef * -ry * dx / rx);
     let (cx, cy) = ((x0 + x1) / 2.0 + cxp, (y0 + y1) / 2.0 + cyp);
     let ang = |ux: f64, uy: f64, vx: f64, vy: f64| {
-        let dot = (ux * vx + uy * vy) / ((ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt()).max(1e-12);
+        let dot = (ux * vx + uy * vy)
+            / ((ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt()).max(1e-12);
         let mut a = dot.clamp(-1.0, 1.0).acos();
         if ux * vy - uy * vx < 0.0 {
             a = -a;
@@ -365,7 +583,12 @@ fn arc_pts(out: &mut Vec<(f64, f64)>, p0: (f64, f64), rx: f64, ry: f64, large: b
         a
     };
     let th1 = ang(1.0, 0.0, (dx - cxp) / rx, (dy - cyp) / ry);
-    let mut dth = ang((dx - cxp) / rx, (dy - cyp) / ry, (-dx - cxp) / rx, (-dy - cyp) / ry);
+    let mut dth = ang(
+        (dx - cxp) / rx,
+        (dy - cyp) / ry,
+        (-dx - cxp) / rx,
+        (-dy - cyp) / ry,
+    );
     if !sweep && dth > 0.0 {
         dth -= std::f64::consts::TAU;
     }
@@ -479,7 +702,8 @@ fn parse_path_raw(d: &str) -> Vec<Vec<(f64, f64)>> {
                     }
                     (a, b)
                 } else {
-                    ctrl.map(|(a, b)| (2.0 * cx - a, 2.0 * cy - b)).unwrap_or((cx, cy))
+                    ctrl.map(|(a, b)| (2.0 * cx - a, 2.0 * cy - b))
+                        .unwrap_or((cx, cy))
                 };
                 let (mut x2, mut y2) = (num(&t, &mut i), num(&t, &mut i));
                 let (mut x, mut y) = (num(&t, &mut i), num(&t, &mut i));
@@ -494,8 +718,14 @@ fn parse_path_raw(d: &str) -> Vec<Vec<(f64, f64)>> {
                 for k in 1..=n {
                     let t = k as f64 / n as f64;
                     let m = 1.0 - t;
-                    let px = m * m * m * ox + 3.0 * m * m * t * x1 + 3.0 * m * t * t * x2 + t * t * t * x;
-                    let py = m * m * m * oy + 3.0 * m * m * t * y1 + 3.0 * m * t * t * y2 + t * t * t * y;
+                    let px = m * m * m * ox
+                        + 3.0 * m * m * t * x1
+                        + 3.0 * m * t * t * x2
+                        + t * t * t * x;
+                    let py = m * m * m * oy
+                        + 3.0 * m * m * t * y1
+                        + 3.0 * m * t * t * y2
+                        + t * t * t * y;
                     cur.push((px, py));
                 }
                 ctrl = Some((x2, y2));
@@ -519,7 +749,11 @@ fn parse_path_raw(d: &str) -> Vec<Vec<(f64, f64)>> {
             }
             'Z' => {
                 if let Some(&f) = cur.first() {
-                    if cur.last().map(|p| (p.0 - f.0).abs() > 0.01 || (p.1 - f.1).abs() > 0.01).unwrap_or(true) {
+                    if cur
+                        .last()
+                        .map(|p| (p.0 - f.0).abs() > 0.01 || (p.1 - f.1).abs() > 0.01)
+                        .unwrap_or(true)
+                    {
                         cur.push(f);
                     }
                 }
@@ -555,7 +789,11 @@ pub unsafe fn irestore(hdc: HDC, ob: HGDIOBJ, op: HGDIOBJ, br: HBRUSH) {
 pub unsafe fn icon_pen(w: f64, u: f64, col: u32) -> HPEN {
     let width = (w * u).round().max(1.0) as u32;
     let style = PEN_STYLE(PS_GEOMETRIC.0 | PS_ENDCAP_ROUND.0 | PS_JOIN_ROUND.0);
-    let lb = LOGBRUSH { lbStyle: BS_SOLID, lbColor: cref(col), ..Default::default() };
+    let lb = LOGBRUSH {
+        lbStyle: BS_SOLID,
+        lbColor: cref(col),
+        ..Default::default()
+    };
     let pen = ExtCreatePen(style, width, &lb, None);
     if pen.0.is_null() {
         CreatePen(PS_GEOMETRIC, width as i32, cref(col))
@@ -577,7 +815,11 @@ pub unsafe fn fill_svg_rule(
     even: bool,
     d: &str,
 ) {
-    let c = if alpha >= 0.999 { col } else { mix(col, bg, 1.0 - alpha) };
+    let c = if alpha >= 0.999 {
+        col
+    } else {
+        mix(col, bg, 1.0 - alpha)
+    };
     let old = SetPolyFillMode(hdc, if even { ALTERNATE } else { WINDING });
     // 一条 path 里的多个子路径必须一次交出去，孔洞才挖得出来：逐条 Polygon
     // 会把每个子路径都当成实心形单独填，实心档的“i”“齿轮孔”就全糊成一块饼。
@@ -588,10 +830,10 @@ pub unsafe fn fill_svg_rule(
             continue;
         }
         counts.push(sub.len() as i32);
-        pts.extend(
-            sub.iter()
-                .map(|(a, b)| POINT { x: x + (a * u).round() as i32, y: y + (b * u).round() as i32 }),
-        );
+        pts.extend(sub.iter().map(|(a, b)| POINT {
+            x: x + (a * u).round() as i32,
+            y: y + (b * u).round() as i32,
+        }));
     }
     if !counts.is_empty() {
         let (ob, op, br) = ibrush(hdc, c);
@@ -616,7 +858,10 @@ pub unsafe fn stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64, d: 
         }
         let v: Vec<POINT> = pts
             .iter()
-            .map(|(a, b)| POINT { x: x + (a * u).round() as i32, y: y + (b * u).round() as i32 })
+            .map(|(a, b)| POINT {
+                x: x + (a * u).round() as i32,
+                y: y + (b * u).round() as i32,
+            })
             .collect();
         let _ = Polyline(hdc, &v);
     }
@@ -625,16 +870,49 @@ pub unsafe fn stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64, d: 
     let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
-pub unsafe fn ell_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, bg: u32, alpha: f64, cx: f64, cy: f64, r: f64) {
-    let c = if alpha >= 0.999 { col } else { mix(col, bg, 1.0 - alpha) };
-    let (px, py, pr) = (x + (cx * u).round() as i32, y + (cy * u).round() as i32, (r * u).round().max(1.0) as i32);
+pub unsafe fn ell_svg(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    u: f64,
+    col: u32,
+    bg: u32,
+    alpha: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) {
+    let c = if alpha >= 0.999 {
+        col
+    } else {
+        mix(col, bg, 1.0 - alpha)
+    };
+    let (px, py, pr) = (
+        x + (cx * u).round() as i32,
+        y + (cy * u).round() as i32,
+        (r * u).round().max(1.0) as i32,
+    );
     let (ob, op, br) = ibrush(hdc, c);
     let _ = Ellipse(hdc, px - pr, py - pr, px + pr, py + pr);
     irestore(hdc, ob, op, br);
 }
 
-pub unsafe fn ell_stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64, cx: f64, cy: f64, r: f64) {
-    let (px, py, pr) = (x + (cx * u).round() as i32, y + (cy * u).round() as i32, (r * u).round().max(1.0) as i32);
+pub unsafe fn ell_stroke_svg(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    u: f64,
+    col: u32,
+    w: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) {
+    let (px, py, pr) = (
+        x + (cx * u).round() as i32,
+        y + (cy * u).round() as i32,
+        (r * u).round().max(1.0) as i32,
+    );
     let pen = icon_pen(w, u, col);
     let op = SelectObject(hdc, HGDIOBJ(pen.0));
     let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
@@ -644,11 +922,13 @@ pub unsafe fn ell_stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64,
     let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
-
 thread_local! {
     /// 图标抗锯齿瓷砖：键 = (图形地址, 边长, 墨色)。图标是静止的，同键只烘一次；
     /// 悬停/换肤的颜色尺寸组合有限，涨过上限整表丢掉重建（同文字瓷砖的口径）。
     static AA_TILES: std::cell::RefCell<HashMap<(usize, i32, u32), HBITMAP>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// 手绘图标（编辑窗那套）的 AA 瓷砖，和 Glyph 那张分开，免得 key 撞地址段。
+    static AA_DRAW_TILES: std::cell::RefCell<HashMap<(usize, i32, u32), HBITMAP>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -696,7 +976,11 @@ unsafe fn aa_tile(hdc: HDC, g: &Glyph, sz: i32, col: u32) -> Option<HBITMAP> {
         let px = (p.dx as f64 * u).round() as i32;
         let py = (p.dy as f64 * u).round() as i32;
         // 描边零件原本就不吃 opacity（paint 的描边支没传 alpha），只有实心零件折灰度。
-        let gray = if p.fill { (p.alpha.clamp(0.0, 1.0) * 255.0).round() as u32 } else { 255 };
+        let gray = if p.fill {
+            (p.alpha.clamp(0.0, 1.0) * 255.0).round() as u32
+        } else {
+            255
+        };
         let gc = gray | (gray << 8) | (gray << 16);
         if p.fill {
             fill_svg_rule(mem, px, py, u, gc, 0, 1.0, p.even, p.d);
@@ -757,6 +1041,131 @@ unsafe fn aa_tile(hdc: HDC, g: &Glyph, sz: i32, col: u32) -> Option<HBITMAP> {
     Some(tile)
 }
 
+/// 把任意手绘图形（编辑窗那套 `icon_sq`）烘成抗锯齿瓷砖再贴屏。
+///
+/// 和 `aa_tile` 同一套 4× 超采样 + 盒式平均 + 墨色预乘，只是把"按 Glyph.parts 画"
+/// 换成调用方给的闭包。编辑窗的底坞图标原来是 `stroke_svg`/`fill_svg` 直画到屏幕 DC，
+/// GDI 的 Polyline 没有抗锯齿、斜线圆弧一步一台阶，和别的窗口那套 AA 瓷砖比就发虚。
+/// `draw(dc, u, gray)`：在 dc 的 [0,big] 方格上用 `gray`（灰度墨）把图形画一遍，
+/// 实心零件把 opacity 折进 gray、描边用纯 gray，和 `aa_tile` 的灰度口径一致。
+pub unsafe fn aa_draw(
+    hdc: HDC,
+    key: usize,
+    x: i32,
+    y: i32,
+    sz: i32,
+    col: u32,
+    draw: impl FnOnce(HDC, f64, u32),
+) -> bool {
+    if let Some(b) = aa_bake_draw(hdc, key, sz, col, draw) {
+        return crate::glass::scratch_blit(hdc, x, y, sz, sz, b);
+    }
+    false
+}
+
+/// `aa_draw` 的烘瓷砖部分，单独拿出来的目的是让不等边（果冻压扁）那档也能先烘一枚
+/// 正方形 AA 瓷砖、再按 scratch_blit_box 拉伸贴过去，一样保住抗锯齿。
+pub unsafe fn aa_bake_draw(
+    hdc: HDC,
+    key: usize,
+    sz: i32,
+    col: u32,
+    draw: impl FnOnce(HDC, f64, u32),
+) -> Option<HBITMAP> {
+    const SS: i32 = 4;
+    if sz <= 0 || sz > 256 {
+        return None;
+    }
+    let key = (key, sz, col);
+    if let Some(b) = AA_DRAW_TILES.with(|m| m.borrow().get(&key).copied()) {
+        return Some(b);
+    }
+    let big = sz * SS;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: big,
+            biHeight: -big,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cover_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let cover = match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut cover_bits, None, 0) {
+        Ok(c) if !cover_bits.is_null() => c,
+        Ok(c) => {
+            let _ = DeleteObject(HGDIOBJ(c.0));
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let mem = crate::glass::scratch_dc(hdc);
+    let old = SelectObject(mem, HGDIOBJ(cover.0));
+    {
+        let px = cover_bits as *mut u32;
+        for i in 0..(big * big) as usize {
+            *px.add(i) = 0xff000000;
+        }
+    }
+    let u = big as f64 / 24.0; // 编辑窗 icon_sq 一律 24 网格
+    draw(mem, u, 0x00ffffff);
+    SelectObject(mem, old);
+
+    let bmi_t = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biWidth: sz,
+            biHeight: -sz,
+            ..bmi.bmiHeader
+        },
+        ..Default::default()
+    };
+    let mut tile_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let tile = match CreateDIBSection(Some(hdc), &bmi_t, DIB_RGB_COLORS, &mut tile_bits, None, 0) {
+        Ok(t) if !tile_bits.is_null() => t,
+        Ok(t) => {
+            let _ = DeleteObject(HGDIOBJ(t.0));
+            let _ = DeleteObject(HGDIOBJ(cover.0));
+            return None;
+        }
+        Err(_) => {
+            let _ = DeleteObject(HGDIOBJ(cover.0));
+            return None;
+        }
+    };
+    let (cr, cg, cb) = ((col >> 16) & 255, (col >> 8) & 255, col & 255);
+    let src = cover_bits as *const u32;
+    let dst = tile_bits as *mut u32;
+    for ty in 0..sz {
+        for tx in 0..sz {
+            let mut sum = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    sum += *src.add(((ty * SS + sy) * big + tx * SS + sx) as usize) & 255;
+                }
+            }
+            let a = (sum + 8) / (SS * SS) as u32;
+            *dst.add((ty * sz + tx) as usize) = (a << 24)
+                | (((cr * a + 127) / 255) << 16)
+                | (((cg * a + 127) / 255) << 8)
+                | ((cb * a + 127) / 255);
+        }
+    }
+    let _ = DeleteObject(HGDIOBJ(cover.0));
+    AA_DRAW_TILES.with(|m| {
+        let mut t = m.borrow_mut();
+        if t.len() >= 512 {
+            for (_, b) in t.drain() {
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+        }
+        t.insert(key, tile);
+    });
+    Some(tile)
+}
+
 /// 按图标自带的网格把一枚 Glyph 画进 sz×sz 的方格里。工具栏和菜单共用这一份算法。
 pub unsafe fn paint(hdc: HDC, g: &Glyph, x: i32, y: i32, sz: i32, col: u32, bg: u32) {
     // GDI 的 Polyline/Polygon 没有抗锯齿，斜线圆弧一步一个台阶（他 2026-11-09 报
@@ -802,7 +1211,14 @@ pub unsafe fn paint_box(hdc: HDC, g: &Glyph, x: i32, y: i32, w: i32, h: i32, col
 /// 手绘矢量图标画进不等边格子：给一支世界变换，把 `draw` 画的 w×w 正方形
 /// （`draw` 收到的边长就是 w）纵向拉伸到 h。果冻按压那档手绘图标走这里；
 /// 字形/文字不吃 GDI 变换，别拿它套。
-pub unsafe fn vector_box(hdc: HDC, x: i32, y: i32, w: i32, h: i32, draw: impl FnOnce(HDC, i32, i32, i32)) {
+pub unsafe fn vector_box(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    draw: impl FnOnce(HDC, i32, i32, i32),
+) {
     if w <= 0 || h <= 0 {
         return;
     }
@@ -812,7 +1228,14 @@ pub unsafe fn vector_box(hdc: HDC, x: i32, y: i32, w: i32, h: i32, draw: impl Fn
     }
     let saved = SaveDC(hdc);
     let _ = SetGraphicsMode(hdc, GM_ADVANCED);
-    let xf = XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: h as f32 / w as f32, eDx: x as f32, eDy: y as f32 };
+    let xf = XFORM {
+        eM11: 1.0,
+        eM12: 0.0,
+        eM21: 0.0,
+        eM22: h as f32 / w as f32,
+        eDx: x as f32,
+        eDy: y as f32,
+    };
     if SetWorldTransform(hdc, &xf).as_bool() {
         draw(hdc, 0, 0, w);
     } else {

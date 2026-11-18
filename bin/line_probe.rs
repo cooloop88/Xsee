@@ -1,10 +1,10 @@
 // 只起画布模式那根线，用来量画面和"按住拖"那一下的开销，不碰主程序。
 // 用法：line_probe [图片路径...]            —— 挂上线，进消息循环（截图用）
 //       line_probe --float [图片路径]        —— 只起一扇摘下来的悬浮图，把关闭/缩放/旋转各打一遍
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
@@ -31,9 +31,7 @@ fn main() {
     } else {
         args
     };
-    unsafe {
-        xsee_host::line::toggle(HWND::default());
-    }
+    xsee_host::line::toggle(HWND::default());
     for img in &imgs {
         xsee_host::line::hang(img);
     }
@@ -61,7 +59,13 @@ fn float_only(args: &[String]) {
         .iter()
         .find(|a| !a.starts_with("--"))
         .cloned()
-        .unwrap_or_else(|| format!("{}{}wall_test.jpg", env!("CARGO_MANIFEST_DIR"), std::path::MAIN_SEPARATOR_STR));
+        .unwrap_or_else(|| {
+            format!(
+                "{}{}wall_test.jpg",
+                env!("CARGO_MANIFEST_DIR"),
+                std::path::MAIN_SEPARATOR_STR
+            )
+        });
     let k = unsafe { GetDpiForSystem() } as f64 / 96.0;
     xsee_host::job::init_com();
     let Ok(t) = xsee_host::job::make(&img, xsee_host::THUMB_TIER.0, xsee_host::THUMB_TIER.1) else {
@@ -83,12 +87,30 @@ fn float_only(args: &[String]) {
     };
     let r0 = rect(hwnd);
     let (sw0, sh0) = (r0.right - r0.left, r0.bottom - r0.top);
-    eprintln!("nat={:?} 起来={}x{} at ({},{})", nat, sw0, sh0, r0.left, r0.top);
+    eprintln!(
+        "nat={:?} 起来={}x{} at ({},{})",
+        nat, sw0, sh0, r0.left, r0.top
+    );
 
     // —— 1. 拖右下角改尺寸：这会儿还没转，卡片坐标就是窗口坐标 ——
-    send(hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(pack(sw0 - 3, sh0 - 3)));
-    send(hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(pack(sw0 + 77, sh0 + 53)));
-    send(hwnd, WM_LBUTTONUP, WPARAM(0), LPARAM(pack(sw0 + 77, sh0 + 53)));
+    send(
+        hwnd,
+        WM_LBUTTONDOWN,
+        WPARAM(0),
+        LPARAM(pack(sw0 - 3, sh0 - 3)),
+    );
+    send(
+        hwnd,
+        WM_MOUSEMOVE,
+        WPARAM(0),
+        LPARAM(pack(sw0 + 77, sh0 + 53)),
+    );
+    send(
+        hwnd,
+        WM_LBUTTONUP,
+        WPARAM(0),
+        LPARAM(pack(sw0 + 77, sh0 + 53)),
+    );
     let r1 = rect(hwnd);
     let (sw1, sh1) = (r1.right - r1.left, r1.bottom - r1.top);
     eprintln!("拖右下角往外 80px -> {}x{}  {}", sw1, sh1, yes(sw1 > sw0));
@@ -137,12 +159,14 @@ fn float_only(args: &[String]) {
         (sw / 2.0 + c * dx - s * dy).round() as i32,
         (sh / 2.0 + s * dx + c * dy).round() as i32,
     );
-    eprintln!("卡片={}x{} 那颗在卡片里=({},{}) 换算到窗口=({},{})", cw, ch, bx, by, wx, wy);
-    send(hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(pack(wx, wy)));
     eprintln!(
-        "点那颗之后窗口还在吗={}",
-        unsafe { IsWindow(Some(hwnd)).as_bool() }
+        "卡片={}x{} 那颗在卡片里=({},{}) 换算到窗口=({},{})",
+        cw, ch, bx, by, wx, wy
     );
+    send(hwnd, WM_LBUTTONDOWN, WPARAM(0), LPARAM(pack(wx, wy)));
+    eprintln!("点那颗之后窗口还在吗={}", unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+    });
 }
 
 /// `--menu`：起一扇悬浮图就守着，不跑关闭/缩放那套探针——给右键菜单的冒烟用，
@@ -152,7 +176,13 @@ fn menu_hold(args: &[String]) {
         .iter()
         .find(|a| !a.starts_with("--"))
         .cloned()
-        .unwrap_or_else(|| format!("{}{}wall_test.jpg", env!("CARGO_MANIFEST_DIR"), std::path::MAIN_SEPARATOR_STR));
+        .unwrap_or_else(|| {
+            format!(
+                "{}{}wall_test.jpg",
+                env!("CARGO_MANIFEST_DIR"),
+                std::path::MAIN_SEPARATOR_STR
+            )
+        });
     let k = unsafe { GetDpiForSystem() } as f64 / 96.0;
     xsee_host::job::init_com();
     let Ok(t) = xsee_host::job::make(&img, xsee_host::THUMB_TIER.0, xsee_host::THUMB_TIER.1) else {
@@ -187,7 +217,9 @@ fn find(title: &str) -> Option<HWND> {
     let t: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let c: Vec<u16> = "XseeRefFloat".encode_utf16().chain([0]).collect();
     unsafe {
-        let Ok(h) = FindWindowW(PCWSTR(c.as_ptr()), PCWSTR(t.as_ptr())) else { return None };
+        let Ok(h) = FindWindowW(PCWSTR(c.as_ptr()), PCWSTR(t.as_ptr())) else {
+            return None;
+        };
         (!h.is_invalid()).then_some(h)
     }
 }

@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use image::{DynamicImage, ExtendedColorType, ImageFormat, RgbaImage};
-use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
+use windows::core::PCWSTR;
 
 pub const FORMATS: &[(&str, &str, &str)] = &[
     ("JPEG", "jpg", "JFIF 联合图像专家组"),
@@ -222,6 +222,17 @@ fn orient_rgba(path: &str, rgba: RgbaImage) -> Result<RgbaImage, String> {
 /// image 能吃的直接吃；PSD 没有全尺寸解码器时退回档内 JPEG 预览。
 pub fn decode(path: &str, for_preview: bool) -> Result<RgbaImage, String> {
     let lower = path.to_ascii_lowercase();
+    let is_raw = crate::preview::is_raw(path);
+    crate::job::init_com();
+    // RAW 的编辑/转换要真解析数据：一律真显影（预览到不了原尺寸，拿它编辑等于
+    // 在缩略图上动刀）。**必须排在所有通用解码器前面**：DNG / IIQ / 3FR 这些是
+    // TIFF 外壳，`image::open`（tiff feature）会把档内预览当成整图打开，WIC 又
+    // 只认自己那套——谁先接住谁就把真显影截胡了。显影不出来才落回普通口径。
+    if is_raw && crate::job::raw_dev_on() {
+        if let Ok(v) = crate::job::decode_view_raw(path, 0, 0) {
+            return Ok(bgra_to_rgba(v.w, v.h, v.px));
+        }
+    }
     let is_jpg = [".jpg", ".jpeg", ".jpe", ".jfif"]
         .iter()
         .any(|e| lower.ends_with(e));
@@ -242,7 +253,6 @@ pub fn decode(path: &str, for_preview: bool) -> Result<RgbaImage, String> {
             return orient_rgba(path, img.to_rgba8());
         }
     }
-    crate::job::init_com();
     if let Ok(v) = crate::job::decode_view(path, 0, 0) {
         return Ok(bgra_to_rgba(v.w, v.h, v.px));
     }
@@ -299,7 +309,9 @@ pub fn batch_set(paths: &[String]) -> HashSet<String> {
 }
 
 fn path_key(s: &str) -> String {
-    s.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+    s.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
 /// 把一个文件转成目标格式。返回输出路径和字节数；撞名跳过时返回 Skipped。
@@ -335,7 +347,12 @@ pub fn convert_file_x(
     let stem = rename
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .or_else(|| Path::new(src).file_stem().and_then(|s| s.to_str()).map(|s| s.to_string()))
+        .or_else(|| {
+            Path::new(src)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+        })
         .ok_or("文件名不合法")?;
     let stem = stem.as_str();
     let out = target_path(src, out_dir, stem, ext, policy, batch)?;
@@ -496,9 +513,9 @@ fn resize_to(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
 /// 用 GDI 把文字画进一张 32 位 DIB，再按黑色底的亮度当覆盖率叠回 RGBA。
 /// 这样中英文、系统任意字体都能用，不需要自带字模。
 fn draw_watermark(img: &mut RgbaImage, wm: &Watermark) {
-    use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::*;
+    use windows::core::{HSTRING, PCWSTR};
 
     let text = wm.text.trim();
     if text.is_empty() {
@@ -540,7 +557,16 @@ fn draw_watermark(img: &mut RgbaImage, wm: &Watermark) {
         let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
         // GDI 不写 alpha，内存又没清零，先把底刷黑：文字以外的地方覆盖率自然为 0
         let black = CreateSolidBrush(COLORREF(0));
-        let _ = FillRect(mem, &RECT { left: 0, top: 0, right: w, bottom: h }, black);
+        let _ = FillRect(
+            mem,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            black,
+        );
         let _ = DeleteObject(HGDIOBJ(black.0));
         let _ = SetBkMode(mem, TRANSPARENT);
         // 画白色文字，读回来时取 RGB 最大值当覆盖率，边缘抗锯齿就是软过渡
@@ -564,8 +590,18 @@ fn draw_watermark(img: &mut RgbaImage, wm: &Watermark) {
         );
         let old_font = SelectObject(mem, HGDIOBJ(font.0));
         let mut u: Vec<u16> = text.encode_utf16().collect();
-        let mut calc = RECT { left: 0, top: 0, right: w, bottom: h };
-        let _ = DrawTextW(mem, &mut u, &mut calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        let mut calc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let _ = DrawTextW(
+            mem,
+            &mut u,
+            &mut calc,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
         let tw = (calc.right - calc.left).min(w);
         let th = (calc.bottom - calc.top).min(h);
         let m = (px / 3).max(4);
@@ -576,7 +612,12 @@ fn draw_watermark(img: &mut RgbaImage, wm: &Watermark) {
             4 => ((w - tw) / 2, (h - th) / 2),
             _ => ((w - tw - m).max(m), (h - th - m).max(m)),
         };
-        let mut r = RECT { left: x, top: y, right: x + tw, bottom: y + th };
+        let mut r = RECT {
+            left: x,
+            top: y,
+            right: x + tw,
+            bottom: y + th,
+        };
         let _ = DrawTextW(mem, &mut u, &mut r, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
         // 叠回原图
         let op = wm.opacity.min(100) as f32 / 100.0;
@@ -756,8 +797,13 @@ fn encode_jpeg(
             enc.add_app_segment(1, exif)
                 .map_err(|e| format!("EXIF 写入失败：{e}"))?;
         }
-        enc.encode(img.as_raw(), img.width() as u16, img.height() as u16, ColorType::Rgba)
-            .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+        enc.encode(
+            img.as_raw(),
+            img.width() as u16,
+            img.height() as u16,
+            ColorType::Rgba,
+        )
+        .map_err(|e| format!("JPEG 编码失败：{e}"))?;
     }
     let mut f = File::create(path).map_err(|e| format!("建不了 {}：{e}", path.display()))?;
     f.write_all(&buf).map_err(|e| e.to_string())?;
@@ -778,7 +824,12 @@ fn encode_std(img: &RgbaImage, path: &Path, fmt: usize, opt: &Opt) -> Result<(),
             _ => CompressionType::Best,
         };
         PngEncoder::new_with_quality(&mut w, comp, FilterType::Adaptive)
-            .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgba8,
+            )
             .map_err(|e| format!("PNG 编码失败：{e}"))?;
     } else {
         let format = match fmt {
@@ -787,9 +838,12 @@ fn encode_std(img: &RgbaImage, path: &Path, fmt: usize, opt: &Opt) -> Result<(),
             _ => return Err("未知格式".to_string()),
         };
         let dynimg = DynamicImage::ImageRgba8(img.clone());
-        dynimg
-            .write_to(&mut w, format)
-            .map_err(|e| format!("{} 编码失败：{e}", FORMATS.get(fmt).map(|f| f.0).unwrap_or("图片")))?;
+        dynimg.write_to(&mut w, format).map_err(|e| {
+            format!(
+                "{} 编码失败：{e}",
+                FORMATS.get(fmt).map(|f| f.0).unwrap_or("图片")
+            )
+        })?;
     }
     w.flush().map_err(|e| e.to_string())?;
     Ok(())
@@ -798,7 +852,8 @@ fn encode_std(img: &RgbaImage, path: &Path, fmt: usize, opt: &Opt) -> Result<(),
 // ---- EXIF：复制源文件的 EXIF 并把方向归零；需要缩略图时另拼一张小的 ----
 
 fn jpeg_exif(img: &RgbaImage, src: Option<&str>, opt: &Opt) -> Option<Vec<u8>> {
-    let want_thumb = opt.thumb == 2 || opt.dcf || (opt.thumb == 1 && src.and_then(source_exif).is_some());
+    let want_thumb =
+        opt.thumb == 2 || opt.dcf || (opt.thumb == 1 && src.and_then(source_exif).is_some());
     if want_thumb {
         return Some(build_exif(img));
     }
@@ -883,7 +938,11 @@ fn neutralize_orientation(exif: &mut [u8]) {
         }
         if rd16(t, e) == 0x0112 {
             let val = rd16(t, e + 8);
-            let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
+            let one = if le {
+                1u16.to_le_bytes()
+            } else {
+                1u16.to_be_bytes()
+            };
             let _ = val;
             t[e + 8..e + 10].copy_from_slice(&one);
             return;

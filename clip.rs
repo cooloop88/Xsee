@@ -3,8 +3,7 @@
 
 use std::path::Path;
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HGLOBAL, HANDLE, GlobalFree};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -12,14 +11,19 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
     SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Ole::{
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
+};
 use windows::Win32::UI::Shell::{
     CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, FILEOPERATION_FLAGS, FO_DELETE,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_SILENT, FileOperation,
-    HDROP, IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
-    SHFileOperationW, SHFILEOPSTRUCTW,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_SILENT,
+    FileOperation, HDROP, IFileOperation, IFileOperationProgressSink, IShellItem,
+    SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW,
 };
+use windows::core::{HSTRING, PCWSTR};
 
 fn wide_list(paths: &[String]) -> Vec<u16> {
     let mut w = Vec::new();
@@ -61,7 +65,8 @@ pub fn copy_paths(paths: &[String], cut: bool) -> Result<(), String> {
                 let head = std::mem::size_of::<DROPFILES>();
                 let bytes = head + wide.len() * 2;
                 // ZEROINIT：DROPFILES 的 pt/fNC 也算在结构里，别把堆上的脏字节发给系统。
-                let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes).map_err(|e| e.to_string())?;
+                let h =
+                    GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes).map_err(|e| e.to_string())?;
                 let res = (|| -> Result<(), String> {
                     let p = GlobalLock(h);
                     if p.is_null() {
@@ -70,12 +75,21 @@ pub fn copy_paths(paths: &[String], cut: bool) -> Result<(), String> {
                     let df = p as *mut DROPFILES;
                     (*df).pFiles = head as u32;
                     (*df).fWide = windows::core::BOOL(1);
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), (p as *mut u8).add(head) as *mut u16, wide.len());
+                    std::ptr::copy_nonoverlapping(
+                        wide.as_ptr(),
+                        (p as *mut u8).add(head) as *mut u16,
+                        wide.len(),
+                    );
                     let _ = GlobalUnlock(h);
-                    SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0))).map_err(|e| e.to_string())?;
+                    SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0)))
+                        .map_err(|e| e.to_string())?;
                     let fmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
                     if fmt != 0 {
-                        let eff = if cut { DROPEFFECT_MOVE.0 } else { DROPEFFECT_COPY.0 };
+                        let eff = if cut {
+                            DROPEFFECT_MOVE.0
+                        } else {
+                            DROPEFFECT_COPY.0
+                        };
                         if let Some(mem) = global_u32(eff) {
                             if SetClipboardData(fmt, Some(mem)).is_err() {
                                 // 投放失败系统不接管这块，自己还回去。
@@ -117,7 +131,8 @@ pub fn copy_text(s: &str) -> Result<(), String> {
                     }
                     std::ptr::copy_nonoverlapping(wide.as_ptr(), p as *mut u16, wide.len());
                     let _ = GlobalUnlock(h);
-                    SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(h.0))).map_err(|e| e.to_string())?;
+                    SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(h.0)))
+                        .map_err(|e| e.to_string())?;
                     Ok(())
                 })();
                 if res.is_err() {
@@ -230,12 +245,20 @@ fn op_err(e: &windows::core::Error) -> String {
 pub fn same_folder(src: &str, dir: &str) -> bool {
     fn norm(p: &str) -> String {
         let s = p.replace('/', "\\");
-        let s = if s.len() > 3 { s.trim_end_matches('\\') } else { s.as_str() };
+        let s = if s.len() > 3 {
+            s.trim_end_matches('\\')
+        } else {
+            s.as_str()
+        };
         s.to_ascii_lowercase()
     }
     // 文件夹带尾分隔符时 Path::parent 会认错上一级，先去掉尾分隔符再取父目录。
     let bare = src.trim_end_matches(['\\', '/']);
-    let bare = if bare.len() == 2 && bare.ends_with(':') { src } else { bare };
+    let bare = if bare.len() == 2 && bare.ends_with(':') {
+        src
+    } else {
+        bare
+    };
     let Some(par) = Path::new(bare).parent() else {
         return false;
     };
@@ -249,7 +272,10 @@ pub fn same_folder(src: &str, dir: &str) -> bool {
 /// 几十个小文件光这笔固定开销就好几秒（实测每个 0.13~0.6 秒，比拷字节本身贵得多），
 /// 所以同目录粘贴一堆小图比资源管理器慢一大截。
 /// `items` 是 (源, 目标完整路径) 对；返回实际落地的那些、没落地的个数、首条错误。
-pub fn transfer_many(items: &[(String, String)], cut: bool) -> (Vec<(String, String)>, usize, String) {
+pub fn transfer_many(
+    items: &[(String, String)],
+    cut: bool,
+) -> (Vec<(String, String)>, usize, String) {
     if items.is_empty() {
         return (Vec::new(), 0, String::new());
     }
@@ -285,7 +311,9 @@ pub fn transfer_many(items: &[(String, String)], cut: bool) -> (Vec<(String, Str
                 let mut dir_item: Option<IShellItem> = None;
                 for (src, dst) in items {
                     let dst_path = Path::new(dst);
-                    let Some(name) = dst_path.file_name().map(|n| n.to_string_lossy().to_string())
+                    let Some(name) = dst_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
                     else {
                         if err.is_empty() {
                             err = "目标名不合法".to_string();
@@ -377,9 +405,7 @@ pub fn transfer_many(items: &[(String, String)], cut: bool) -> (Vec<(String, Str
             (None, _) => false,
             // 搬走 = 源没了、目标在；源还在说明这项没动
             (Some(_), _) if cut => !Path::new(src).exists(),
-            (Some(m), Some((len, t))) => {
-                m.len() == *len && m.modified().ok().as_ref() == Some(t)
-            }
+            (Some(m), Some((len, t))) => m.len() == *len && m.modified().ok().as_ref() == Some(t),
             (Some(_), None) => true,
         };
         if landed {
@@ -395,12 +421,19 @@ pub fn transfer_many(items: &[(String, String)], cut: bool) -> (Vec<(String, Str
 }
 
 /// 把剪贴板里那批文件落进 `dir`。返回（成功的 源→目标 对，跳过的个数，失败原因）。
-pub fn paste_into(paths: &[String], dir: &str, cut: bool) -> (Vec<(String, String)>, usize, String) {
+pub fn paste_into(
+    paths: &[String],
+    dir: &str,
+    cut: bool,
+) -> (Vec<(String, String)>, usize, String) {
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut skip = 0;
     let out = Path::new(dir);
     for p in paths {
-        let Some(name) = Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()) else {
+        let Some(name) = Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+        else {
             skip += 1;
             continue;
         };

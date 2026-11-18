@@ -6,11 +6,11 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use windows::core::PCWSTR;
 use windows::Win32::Graphics::Gdi::{
-    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, CreateFontW, DEFAULT_CHARSET, FW_NORMAL,
-    FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, FW_NORMAL, FW_SEMIBOLD,
+    HFONT, OUT_DEFAULT_PRECIS,
 };
+use windows::core::PCWSTR;
 
 /// 默认界面字面。
 pub const UI_FACE: &str = "Microsoft YaHei UI";
@@ -29,7 +29,11 @@ pub unsafe fn make(face: &str, px: i32, bold: bool) -> HFONT {
         0,
         0,
         0,
-        if bold { FW_SEMIBOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+        if bold {
+            FW_SEMIBOLD.0 as i32
+        } else {
+            FW_NORMAL.0 as i32
+        },
         0,
         0,
         0,

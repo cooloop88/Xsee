@@ -14,12 +14,12 @@
 
 use std::path::Path;
 
-use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTUPINFOW,
 };
+use windows::core::{PCWSTR, PWSTR};
 
 pub struct Cmd {
     pub name: String,
@@ -85,11 +85,17 @@ fn q(s: &str) -> String {
 }
 
 fn stem(path: &str) -> String {
-    Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 fn leaf(path: &str) -> String {
-    Path::new(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// 展开参数模板。占位符之外的原样留着，所以 `-resize 50%%` 这种写法出来的就是 `50%`。
@@ -166,10 +172,19 @@ mod tests {
         let f = vec!["C:\\a b\\x y.jpg".to_string(), "C:\\d\\z.png".to_string()];
         // %n / %N 都指着选中的第一张：批量改名那类用法要的是同一个落点
         let s = expand("i %f -o %n.%N %%z", &f, "C:\\out").unwrap();
-        assert_eq!(s, "i \"C:\\a b\\x y.jpg\" \"C:\\d\\z.png\" -o \"x y\".\"x y.jpg\" %z");
-        assert_eq!(expand("%d\\log", &f, "C:\\out").unwrap(), "\"C:\\out\"\\log");
+        assert_eq!(
+            s,
+            "i \"C:\\a b\\x y.jpg\" \"C:\\d\\z.png\" -o \"x y\".\"x y.jpg\" %z"
+        );
+        assert_eq!(
+            expand("%d\\log", &f, "C:\\out").unwrap(),
+            "\"C:\\out\"\\log"
+        );
         // 空格不能把一条路径劈成两个参数
-        assert_eq!(expand("%F", &f, "C:\\out").unwrap(), "\"C:\\a b\\x y.jpg;C:\\d\\z.png\"");
+        assert_eq!(
+            expand("%F", &f, "C:\\out").unwrap(),
+            "\"C:\\a b\\x y.jpg;C:\\d\\z.png\""
+        );
     }
 
     #[test]

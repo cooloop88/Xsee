@@ -3,16 +3,16 @@
 //! 接收拖放：资源管理器或别的程序拖过来的文件在这里变成一串本地路径，
 //! 再交给窗口自己判断是落进某个文件夹还是直接打开。
 
-use windows::core::{implement, Ref, Result};
 use windows::Win32::Foundation::{HWND, POINT, POINTL, S_OK};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, IDropTarget, IDropTarget_Impl,
     RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MODIFIERKEYS_FLAGS};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::core::{Ref, Result, implement};
 
 /// 落盘时带上客户区坐标；copy=true 表示按住 Ctrl 复制，否则落进文件夹就是移动。
 pub type DropFn = fn(HWND, Vec<String>, i32, i32, bool);
@@ -167,7 +167,11 @@ impl IDropTarget_Impl for Target_Impl {
             (self.on_drop)(hwnd, paths, x, y, copy);
         }
         unsafe {
-            *pdweffect = if folder && !copy { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+            *pdweffect = if folder && !copy {
+                DROPEFFECT_MOVE
+            } else {
+                DROPEFFECT_COPY
+            };
         }
         Ok(())
     }

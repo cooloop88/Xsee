@@ -9,12 +9,12 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use windows::core::HSTRING;
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
+use windows::core::HSTRING;
 
 unsafe fn mkconv(
     factory: &IWICImagingFactory,
@@ -82,10 +82,7 @@ unsafe fn probe(path: &str, mode: &str, w: u32, h: u32) -> Result<(), Box<dyn Er
     let frame = dec.GetFrame(0)?;
     let (mut nw, mut nh) = (0u32, 0u32);
     frame.GetSize(&mut nw, &mut nh)?;
-    println!(
-        "native {nw}x{nh}  {:.1} MP",
-        nw as f64 * nh as f64 / 1e6
-    );
+    println!("native {nw}x{nh}  {:.1} MP", nw as f64 * nh as f64 / 1e6);
     if mode == "size" {
         return Ok(());
     }
@@ -104,7 +101,11 @@ unsafe fn probe(path: &str, mode: &str, w: u32, h: u32) -> Result<(), Box<dyn Er
             say("整张原尺寸", &format!("{nw}x{nh}"), buf.len(), t);
         }
         "box" => {
-            let (bw, bh) = if w > 0 && h > 0 { (w, h) } else { (11314, 5657) };
+            let (bw, bh) = if w > 0 && h > 0 {
+                (w, h)
+            } else {
+                (11314, 5657)
+            };
             let sc = factory.CreateBitmapScaler()?;
             sc.Initialize(&frame, bw, bh, WICBitmapInterpolationModeFant)?;
             let buf = conv(&factory, &sc, bw, bh)?;
@@ -139,9 +140,7 @@ unsafe fn probe(path: &str, mode: &str, w: u32, h: u32) -> Result<(), Box<dyn Er
             );
             // 位置错还是数值差：把裁块去撞整张里各个偏移，撞得最准的那个就是它真实落点
             let (dx, dy) = best_offset(&full, nw, &a, &rect);
-            println!(
-                "裁块在整张里的实际落点偏移 dx={dx} dy={dy}（应为 0 0）"
-            );
+            println!("裁块在整张里的实际落点偏移 dx={dx} dy={dy}（应为 0 0）");
         }
         "dump" => {
             let full = conv(&factory, &frame, nw, nh)?;
@@ -191,11 +190,7 @@ fn avg_diff(a: &[u8], b: &[u8]) -> f64 {
         s += (a[i] as i32 - b[i] as i32).unsigned_abs() as u64;
         n += 1;
     }
-    if n == 0 {
-        0.0
-    } else {
-        s as f64 / n as f64
-    }
+    if n == 0 { 0.0 } else { s as f64 / n as f64 }
 }
 
 fn err_at(full: &[u8], nw: u32, x: i32, y: i32, rc: &WICRect, a: &[u8]) -> f64 {

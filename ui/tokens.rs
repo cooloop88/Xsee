@@ -92,7 +92,10 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn new(k: f64) -> Self {
-        Self { k, v: crate::theme::visual() }
+        Self {
+            k,
+            v: crate::theme::visual(),
+        }
     }
 
     pub fn px(&self, v: f64) -> i32 {
@@ -222,7 +225,10 @@ mod tests {
 
     #[test]
     fn zero_radius_means_square_not_floor_two() {
-        let v = crate::theme::Visual { radius: Some(0), ..crate::theme::Visual::DEFAULTS };
+        let v = crate::theme::Visual {
+            radius: Some(0),
+            ..crate::theme::Visual::DEFAULTS
+        };
         let t = Tokens { k: 1.0, v };
         assert_eq!(t.radius_of(), 0);
         assert_eq!(t.radius(30), 0, "皮肤把圆角设成 0 时不许再保底 2px");
@@ -267,7 +273,11 @@ mod tests {
     fn one_radius_and_heights_follow_dpi() {
         for k in [1.0f64, 1.25, 1.5] {
             let t = Tokens::new(k);
-            assert_eq!(t.radius_of(), (RADIUS as f64 * k).round() as i32, "{k}: 圆角只有一个值");
+            assert_eq!(
+                t.radius_of(),
+                (RADIUS as f64 * k).round() as i32,
+                "{k}: 圆角只有一个值"
+            );
             assert_eq!(t.radius(100), t.radius_of(), "{k}: 高度够时就是同一值");
             assert!(t.radius(4) <= 2, "{k}: 极矮件在接口内钳到 2，不留到调用处");
         }

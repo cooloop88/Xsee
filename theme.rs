@@ -19,14 +19,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::COLORREF;
+use windows::core::PCWSTR;
 
 use crate::ui::layout::Layout;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 /// 五色契约：整个界面只允许这五个基色，其余槽位一律由它们按固定比例混出来，
@@ -157,7 +156,11 @@ static INK4: [std::sync::atomic::AtomicU32; 4] = [
 /// 不再各自算色，一律在 [`ink_snap`] 这里就近归回这四支。
 pub fn ink_four(s: &Skin) -> [u32; 4] {
     let (ink, inv) = (s.ink, s.ink_inv);
-    let (black, white) = if lum(ink) <= lum(inv) { (ink, inv) } else { (inv, ink) };
+    let (black, white) = if lum(ink) <= lum(inv) {
+        (ink, inv)
+    } else {
+        (inv, ink)
+    };
     [black, white, s.ink_dim, s.acc]
 }
 
@@ -652,7 +655,9 @@ pub const FONT_TITLE_DEF: i32 = 15;
 
 /// 每一块的正文平时用的是哪一支笔。状态栏、预览详情靠次文画，其余靠正文。
 /// 逐块字色退场后这张表只给 `zone_theme` 的旧路径兜底，设置页不再按它取色。
-pub const ZONE_INK: [&str; NZ] = ["ink", "ink", "ink", "ink", "dim", "ink", "ink", "dim", "ink", "ink"];
+pub const ZONE_INK: [&str; NZ] = [
+    "ink", "ink", "ink", "ink", "dim", "ink", "ink", "dim", "ink", "ink",
+];
 
 /// 缩略图下缘那枚格式牌（JPG/PNG…）不算版块：它只压在图上、不参与十块的排版，
 /// 字号和字色单独存两项。字号没单独设过就跟着「缩略图标题」那一块走，
@@ -764,12 +769,12 @@ impl Visual {
         space_xxl: Some(24.0),
         space_xxxl: Some(32.0),
         opacity: Some(0.0),
-        blur_sigma: Some(11.0),
+        blur_sigma: Some(8.0),
         blur_radius: Some(44.0),
         tint: Some(0x000000),
         shadow_alpha: Some(0.45),
         shadow_blur: Some(22.0),
-        shadow_dy: Some(7.0),
+        shadow_dy: Some(6.0),
         hi: Some(0.45),
         stroke_w: Some(1),
         hover_mix: Some(0.22),
@@ -922,54 +927,330 @@ impl VVal {
 }
 
 static VISUAL_KEYS: [VKey; 46] = [
-    VKey { group: "几何", key: "g.radius", cn: "圆角", kind: VKind::Int, def: VVal::I(10) },
-    VKey { group: "几何", key: "g.field_h", cn: "输入框高", kind: VKind::Int, def: VVal::I(28) },
-    VKey { group: "几何", key: "g.bar_h", cn: "顶条高", kind: VKind::Int, def: VVal::I(56) },
-    VKey { group: "几何", key: "g.path_h", cn: "路径条高", kind: VKind::Int, def: VVal::I(25) },
-    VKey { group: "几何", key: "g.path_h_loose", cn: "松版路径条高", kind: VKind::Int, def: VVal::I(30) },
-    VKey { group: "几何", key: "g.tab_pad", cn: "页签内衬", kind: VKind::Int, def: VVal::I(5) },
-    VKey { group: "几何", key: "g.tab_gap", cn: "页签缝", kind: VKind::Int, def: VVal::I(3) },
-    VKey { group: "几何", key: "g.check", cn: "勾选框边长", kind: VKind::Int, def: VVal::I(13) },
-    VKey { group: "几何", key: "g.sb_w", cn: "滚动条宽", kind: VKind::Int, def: VVal::I(8) },
-    VKey { group: "几何", key: "g.sb_min", cn: "滑块最短", kind: VKind::Int, def: VVal::I(24) },
-    VKey { group: "几何", key: "g.slider_track", cn: "滑条轨厚", kind: VKind::Int, def: VVal::I(6) },
-    VKey { group: "几何", key: "g.slider_thumb", cn: "滑块头宽", kind: VKind::Int, def: VVal::I(3) },
-    VKey { group: "几何", key: "g.tree_row_h", cn: "树行高", kind: VKind::Int, def: VVal::I(26) },
-    VKey { group: "几何", key: "g.card_pad", cn: "卡片内衬", kind: VKind::Int, def: VVal::I(3) },
+    VKey {
+        group: "几何",
+        key: "g.radius",
+        cn: "圆角",
+        kind: VKind::Int,
+        def: VVal::I(10),
+    },
+    VKey {
+        group: "几何",
+        key: "g.field_h",
+        cn: "输入框高",
+        kind: VKind::Int,
+        def: VVal::I(28),
+    },
+    VKey {
+        group: "几何",
+        key: "g.bar_h",
+        cn: "顶条高",
+        kind: VKind::Int,
+        def: VVal::I(56),
+    },
+    VKey {
+        group: "几何",
+        key: "g.path_h",
+        cn: "路径条高",
+        kind: VKind::Int,
+        def: VVal::I(25),
+    },
+    VKey {
+        group: "几何",
+        key: "g.path_h_loose",
+        cn: "松版路径条高",
+        kind: VKind::Int,
+        def: VVal::I(30),
+    },
+    VKey {
+        group: "几何",
+        key: "g.tab_pad",
+        cn: "页签内衬",
+        kind: VKind::Int,
+        def: VVal::I(5),
+    },
+    VKey {
+        group: "几何",
+        key: "g.tab_gap",
+        cn: "页签缝",
+        kind: VKind::Int,
+        def: VVal::I(3),
+    },
+    VKey {
+        group: "几何",
+        key: "g.check",
+        cn: "勾选框边长",
+        kind: VKind::Int,
+        def: VVal::I(13),
+    },
+    VKey {
+        group: "几何",
+        key: "g.sb_w",
+        cn: "滚动条宽",
+        kind: VKind::Int,
+        def: VVal::I(8),
+    },
+    VKey {
+        group: "几何",
+        key: "g.sb_min",
+        cn: "滑块最短",
+        kind: VKind::Int,
+        def: VVal::I(24),
+    },
+    VKey {
+        group: "几何",
+        key: "g.slider_track",
+        cn: "滑条轨厚",
+        kind: VKind::Int,
+        def: VVal::I(6),
+    },
+    VKey {
+        group: "几何",
+        key: "g.slider_thumb",
+        cn: "滑块头宽",
+        kind: VKind::Int,
+        def: VVal::I(3),
+    },
+    VKey {
+        group: "几何",
+        key: "g.tree_row_h",
+        cn: "树行高",
+        kind: VKind::Int,
+        def: VVal::I(26),
+    },
+    VKey {
+        group: "几何",
+        key: "g.card_pad",
+        cn: "卡片内衬",
+        kind: VKind::Int,
+        def: VVal::I(3),
+    },
     // 全软件一枚图标档：chrome 图标统一从这取（见 Visual::icon）。
-    VKey { group: "排版", key: "g.icon", cn: "图标", kind: VKind::Float, def: VVal::F(18.0) },
-    VKey { group: "排版", key: "g.space_xs", cn: "间距 XS", kind: VKind::Float, def: VVal::F(4.0) },
-    VKey { group: "排版", key: "g.space_sm", cn: "间距 SM", kind: VKind::Float, def: VVal::F(8.0) },
-    VKey { group: "排版", key: "g.space_md", cn: "间距 MD", kind: VKind::Float, def: VVal::F(12.0) },
-    VKey { group: "排版", key: "g.space_lg", cn: "间距 LG", kind: VKind::Float, def: VVal::F(16.0) },
-    VKey { group: "排版", key: "g.space_xl", cn: "间距 XL", kind: VKind::Float, def: VVal::F(20.0) },
-    VKey { group: "排版", key: "g.space_xxl", cn: "间距 XXL", kind: VKind::Float, def: VVal::F(24.0) },
-    VKey { group: "排版", key: "g.space_xxxl", cn: "间距 XXXL", kind: VKind::Float, def: VVal::F(32.0) },
-    VKey { group: "表面", key: "sf.opacity", cn: "玻璃不透明度", kind: VKind::Float, def: VVal::F(0.0) },
-    VKey { group: "表面", key: "sf.blur_sigma", cn: "投影模糊 σ", kind: VKind::Float, def: VVal::F(11.0) },
-    VKey { group: "表面", key: "sf.blur_radius", cn: "玻璃模糊半径", kind: VKind::Float, def: VVal::F(44.0) },
-    VKey { group: "表面", key: "sf.tint", cn: "玻璃压色", kind: VKind::Color, def: VVal::C(0x000000) },
-    VKey { group: "表面", key: "sf.shadow_alpha", cn: "投影浓度", kind: VKind::Float, def: VVal::F(0.45) },
-    VKey { group: "表面", key: "sf.shadow_blur", cn: "投影模糊直径", kind: VKind::Float, def: VVal::F(22.0) },
-    VKey { group: "表面", key: "sf.shadow_dy", cn: "投影下沉", kind: VKind::Float, def: VVal::F(7.0) },
-    VKey { group: "表面", key: "sf.hi", cn: "内圈高光比例", kind: VKind::Float, def: VVal::F(0.45) },
-    VKey { group: "表面", key: "sf.stroke_w", cn: "外框线宽", kind: VKind::Int, def: VVal::I(1) },
-    VKey { group: "状态", key: "st.hover_mix", cn: "悬停掺色比例", kind: VKind::Float, def: VVal::F(0.22) },
-    VKey { group: "状态", key: "st.press_mix", cn: "按下掺色比例", kind: VKind::Float, def: VVal::F(0.30) },
-    VKey { group: "颜色", key: "badge_ink", cn: "格式牌字色", kind: VKind::Color, def: VVal::C(0xffffff) },
-    VKey { group: "颜色", key: "ui_ink_off", cn: "禁用图标色", kind: VKind::Color, def: VVal::C(0x8d9aa8) },
-    VKey { group: "表面", key: "sf.bg", cn: "背景模式（0图片 1纯色 2渐变）", kind: VKind::Int, def: VVal::I(0) },
-    VKey { group: "表面", key: "sf.bg_angle", cn: "渐变角度", kind: VKind::Float, def: VVal::F(180.0) },
-    VKey { group: "表面", key: "sf.bg_from", cn: "背景起点色", kind: VKind::Color, def: VVal::C(0x000000) },
-    VKey { group: "表面", key: "sf.bg_to", cn: "背景终点色", kind: VKind::Color, def: VVal::C(0x000000) },
-    VKey { group: "表面", key: "sf.frame", cn: "装饰边框（0 不画 1 上亮下暗 2 顶部柔光）", kind: VKind::Int, def: VVal::I(1) },
-    VKey { group: "几何", key: "g.ctrl_h", cn: "控件高度（按钮/路径框/输入框/数值框）", kind: VKind::Int, def: VVal::I(28) },
+    VKey {
+        group: "排版",
+        key: "g.icon",
+        cn: "图标",
+        kind: VKind::Float,
+        def: VVal::F(18.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_xs",
+        cn: "间距 XS",
+        kind: VKind::Float,
+        def: VVal::F(4.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_sm",
+        cn: "间距 SM",
+        kind: VKind::Float,
+        def: VVal::F(8.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_md",
+        cn: "间距 MD",
+        kind: VKind::Float,
+        def: VVal::F(12.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_lg",
+        cn: "间距 LG",
+        kind: VKind::Float,
+        def: VVal::F(16.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_xl",
+        cn: "间距 XL",
+        kind: VKind::Float,
+        def: VVal::F(20.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_xxl",
+        cn: "间距 XXL",
+        kind: VKind::Float,
+        def: VVal::F(24.0),
+    },
+    VKey {
+        group: "排版",
+        key: "g.space_xxxl",
+        cn: "间距 XXXL",
+        kind: VKind::Float,
+        def: VVal::F(32.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.opacity",
+        cn: "玻璃不透明度",
+        kind: VKind::Float,
+        def: VVal::F(0.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.blur_sigma",
+        cn: "投影模糊 σ",
+        kind: VKind::Float,
+        def: VVal::F(8.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.blur_radius",
+        cn: "玻璃模糊半径",
+        kind: VKind::Float,
+        def: VVal::F(44.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.tint",
+        cn: "玻璃压色",
+        kind: VKind::Color,
+        def: VVal::C(0x000000),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.shadow_alpha",
+        cn: "投影浓度",
+        kind: VKind::Float,
+        def: VVal::F(0.45),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.shadow_blur",
+        cn: "投影模糊直径",
+        kind: VKind::Float,
+        def: VVal::F(22.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.shadow_dy",
+        cn: "投影下沉",
+        kind: VKind::Float,
+        def: VVal::F(6.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.hi",
+        cn: "内圈高光比例",
+        kind: VKind::Float,
+        def: VVal::F(0.45),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.stroke_w",
+        cn: "外框线宽",
+        kind: VKind::Int,
+        def: VVal::I(1),
+    },
+    VKey {
+        group: "状态",
+        key: "st.hover_mix",
+        cn: "悬停掺色比例",
+        kind: VKind::Float,
+        def: VVal::F(0.22),
+    },
+    VKey {
+        group: "状态",
+        key: "st.press_mix",
+        cn: "按下掺色比例",
+        kind: VKind::Float,
+        def: VVal::F(0.30),
+    },
+    VKey {
+        group: "颜色",
+        key: "badge_ink",
+        cn: "格式牌字色",
+        kind: VKind::Color,
+        def: VVal::C(0xffffff),
+    },
+    VKey {
+        group: "颜色",
+        key: "ui_ink_off",
+        cn: "禁用图标色",
+        kind: VKind::Color,
+        def: VVal::C(0x8d9aa8),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.bg",
+        cn: "背景模式（1纯色 2渐变）",
+        kind: VKind::Int,
+        def: VVal::I(0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.bg_angle",
+        cn: "渐变角度",
+        kind: VKind::Float,
+        def: VVal::F(180.0),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.bg_from",
+        cn: "背景起点色",
+        kind: VKind::Color,
+        def: VVal::C(0x000000),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.bg_to",
+        cn: "背景终点色",
+        kind: VKind::Color,
+        def: VVal::C(0x000000),
+    },
+    VKey {
+        group: "表面",
+        key: "sf.frame",
+        cn: "装饰边框（0 不画 1 上亮下暗 2 顶部柔光）",
+        kind: VKind::Int,
+        def: VVal::I(1),
+    },
+    VKey {
+        group: "几何",
+        key: "g.ctrl_h",
+        cn: "控件高度（按钮/路径框/输入框/数值框）",
+        kind: VKind::Int,
+        def: VVal::I(28),
+    },
     // 第 6 / 7 色：两个独立覆盖色，0 = 不设，回落到各窗口原来的派生值。
-    VKey { group: "配色", key: "sf.blank", cn: "空白区底色（不设则自动派生）", kind: VKind::Color, def: VVal::C(0x000000) },
-    VKey { group: "配色", key: "sf.blank_mode", cn: "空白区贴图缩放（0平铺 / 1拉伸 / 2居中）", kind: VKind::Int, def: VVal::I(0) },
-    VKey { group: "配色", key: "sf.hair", cn: "四栏细边框色（不设则自动派生）", kind: VKind::Color, def: VVal::C(0x000000) },
-    VKey { group: "状态", key: "sf.sel_bg_mode", cn: "选中底（0不画 1主题色 2与栏同色）", kind: VKind::Int, def: VVal::I(1) },
-    VKey { group: "状态", key: "sf.tab_style", cn: "右栏页签样式（现状/实底/浮卡）", kind: VKind::Int, def: VVal::I(0) },
+    VKey {
+        group: "配色",
+        key: "sf.blank",
+        cn: "空白区底色（不设则自动派生）",
+        kind: VKind::Color,
+        def: VVal::C(0x000000),
+    },
+    VKey {
+        group: "配色",
+        key: "sf.blank_mode",
+        cn: "空白区贴图缩放（0平铺 / 1拉伸 / 2居中）",
+        kind: VKind::Int,
+        def: VVal::I(0),
+    },
+    VKey {
+        group: "配色",
+        key: "sf.hair",
+        cn: "四栏细边框色（不设则自动派生）",
+        kind: VKind::Color,
+        def: VVal::C(0x000000),
+    },
+    VKey {
+        group: "状态",
+        key: "sf.sel_bg_mode",
+        cn: "选中底（0不画 1主题色 2与栏同色）",
+        kind: VKind::Int,
+        def: VVal::I(1),
+    },
+    VKey {
+        group: "状态",
+        key: "sf.tab_style",
+        cn: "右栏页签样式（现状/实底/浮卡）",
+        kind: VKind::Int,
+        def: VVal::I(0),
+    },
 ];
 
 /// 设置界面用的完整键表。分组顺序：排版 / 颜色 / 表面 / 几何 / 状态。
@@ -1109,12 +1390,14 @@ fn visual_apply(v: &mut Visual, key: &str, s: &str) {
         "g.space_xxl" => v.space_xxl = f64_range(s, 0.0, 80.0),
         "g.space_xxxl" => v.space_xxxl = f64_range(s, 0.0, 80.0),
         "sf.opacity" => v.opacity = f64_range(s, 0.0, 1.0),
-        "sf.blur_sigma" => v.blur_sigma = f64_range(s, 0.0, 100.0),
+        // 投影模糊 σ 上限 8、投影下沉上限 6（2026-11-11 定）：解析与落盘同一把钳子，
+        // 皮肤正文和外观面板写多大都会被收进来。
+        "sf.blur_sigma" => v.blur_sigma = f64_range(s, 0.0, 8.0),
         "sf.blur_radius" => v.blur_radius = f64_range(s, 0.0, 400.0),
         "sf.tint" => v.tint = parse_hex(s).ok(),
         "sf.shadow_alpha" => v.shadow_alpha = f64_range(s, 0.0, 1.0),
         "sf.shadow_blur" => v.shadow_blur = f64_range(s, 0.0, 100.0),
-        "sf.shadow_dy" => v.shadow_dy = f64_range(s, 0.0, 60.0),
+        "sf.shadow_dy" => v.shadow_dy = f64_range(s, 0.0, 6.0),
         "sf.hi" => v.hi = f64_range(s, 0.0, 1.0),
         "sf.stroke_w" => v.stroke_w = i32_range(s, 0, 8),
         "st.hover_mix" => v.hover_mix = f64_range(s, 0.0, 1.0),
@@ -1267,7 +1550,10 @@ impl Look {
     pub fn face(&self) -> &str {
         // 稿子的 --ui 第一顺位是 Segoe UI，中文由字体联动补上雅黑：
         // 同一份 12 号，拉丁部分比直接上雅黑窄一圈，文件名和 "1.6 MB" 才对得上。
-        self.face.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("Segoe UI")
+        self.face
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Segoe UI")
     }
     /// 标准字号：正文、列表、标签、地址栏、格式牌、状态条都用它。
     pub fn px_std(&self, bump: i32) -> i32 {
@@ -1298,11 +1584,19 @@ impl Look {
         match self.acc_c {
             // 主题色上的字只许黑或白，老皮肤里那支近白/浅灰就近归一。
             Some(c) => {
-                if ink_dist(c, four[0]) <= ink_dist(c, four[1]) { four[0] } else { four[1] }
+                if ink_dist(c, four[0]) <= ink_dist(c, four[1]) {
+                    four[0]
+                } else {
+                    four[1]
+                }
             }
             None => {
                 let la = lum(sk.acc);
-                if (lum(four[0]) - la).abs() >= (lum(four[1]) - la).abs() { four[0] } else { four[1] }
+                if (lum(four[0]) - la).abs() >= (lum(four[1]) - la).abs() {
+                    four[0]
+                } else {
+                    four[1]
+                }
             }
         }
     }
@@ -1369,7 +1663,9 @@ fn look_from_text(text: &str) -> Look {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let (k, v) = (k.trim(), v.trim());
             let num = || v.parse::<i32>().ok();
             let on = matches!(v, "1" | "true" | "yes");
@@ -1404,19 +1700,27 @@ fn look_from_text(text: &str) -> Look {
                 // 第 6 色的贴图路径。不是颜色槽，走 `Look` 一支字符串，落笔统一在 `glass::blank`。
                 "sf.blank_img" => {
                     let p = v.trim();
-                    l.blank_img = if p.is_empty() { None } else { Some(p.to_string()) };
+                    l.blank_img = if p.is_empty() {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    };
                 }
                 // 窗口背景图片路径（`sf.bg_img`）。背景模式选「图片」时铺整窗，落笔统一在
                 // `glass::photo_ground`；空 = 不贴图，退回纯色/渐变墙。
                 "sf.bg_img" => {
                     let p = v.trim();
-                    l.bg_img = if p.is_empty() { None } else { Some(p.to_string()) };
+                    l.bg_img = if p.is_empty() {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    };
                 }
                 // 退场的旧键：静默认下，不再当成"没写过的块"。逐块字号（`z.`、
                 // `badge_px`、`tab_px`、`sim_px`）和三档老字号都并进了那两档，
                 // 读回来一律用标准字/标题字的默认，不再逐块给号。
-                "font" | "font_sm" | "font_path" | "bold" | "bold_sm" | "bold_path" | "badge_px"
-                | "tab_px" | "sim_px" => {}
+                "font" | "font_sm" | "font_path" | "bold" | "bold_sm" | "bold_path"
+                | "badge_px" | "tab_px" | "sim_px" => {}
                 // 逐块加粗的旧键 `zb.<块>` 已退场：字重只由那两档开关管，静默忽略。
                 _ if k.starts_with("z.") => {}
                 _ if k.starts_with("c.") => {
@@ -1497,7 +1801,9 @@ fn face_resolved(name: &str) -> String {
             let n = GetTextFaceW(hdc, Some(&mut buf));
             if n > 0 {
                 let k = (n as usize).min(buf.len());
-                out = String::from_utf16_lossy(&buf[..k]).trim_end_matches('\0').to_string();
+                out = String::from_utf16_lossy(&buf[..k])
+                    .trim_end_matches('\0')
+                    .to_string();
             }
             SelectObject(hdc, old);
             let _ = DeleteObject(hf.into());
@@ -1563,7 +1869,9 @@ fn look_lines(look: &Look) -> String {
 /// 认不出对应皮肤文件的（内置那套盘上没有文件）原样留着，不动它。
 pub fn migrate_skin_settings() {
     let dir = crate::cache::dir().join("skin_settings");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
     let mut left = 0;
     for e in rd.flatten() {
         let p = e.path();
@@ -1575,10 +1883,11 @@ pub fn migrate_skin_settings() {
             continue;
         };
         // 皮肤名写在这个文件自己的注释行上；文件名那串哈希认不出是谁。
-        let Some(name) = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("# skin=").map(|s| s.trim().to_string()))
-        else {
+        let Some(name) = text.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix("# skin=")
+                .map(|s| s.trim().to_string())
+        }) else {
             let _ = std::fs::remove_file(&p);
             continue;
         };
@@ -1592,9 +1901,10 @@ pub fn migrate_skin_settings() {
         };
         let add = look_lines(&look_from_text(&text));
         // 皮肤文件里已经有字那几行了（他在新版上点过覆盖），老那份不能再盖一遍。
-        let has_words = skin_text
-            .lines()
-            .any(|l| { let l = l.trim(); l.starts_with("face=") || l.starts_with("z.") || l.starts_with("badge_") });
+        let has_words = skin_text.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("face=") || l.starts_with("z.") || l.starts_with("badge_")
+        });
         if !has_words && !add.is_empty() {
             let mut merged = skin_text.trim_end_matches(['\r', '\n']).to_string();
             merged.push_str("\n# 字体与每块字号（这套皮肤自己的字，和颜色同一个文件）\n");
@@ -1633,7 +1943,9 @@ fn migrate_layout_file() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else { continue };
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             if k.trim() == "layout" && !v.trim().is_empty() {
                 // 原样搬、不在这里校验：认不出的老键留在注册表里，读的时候照样回内置档，
                 // 跟从前读文件的行为一分不差。
@@ -1668,7 +1980,11 @@ impl Skin {
     /// 皮肤里没配过这一栏就用中性次文档（`ink_dim`），不再回落到一支写死的稿子色——
     /// 那支和这七支是同一件事的两个出处，按定案收掉了。
     pub fn bar(&self, i: usize) -> u32 {
-        let c = if self.bar_ink[i] == 0 { self.ink_dim } else { self.bar_ink[i] };
+        let c = if self.bar_ink[i] == 0 {
+            self.ink_dim
+        } else {
+            self.bar_ink[i]
+        };
         self.snap4(c)
     }
 
@@ -1907,10 +2223,18 @@ impl Skin {
             }
             // 修的时候先往这张脸自己的两支字色里走：它们是五色里的两支，
             // 一路混过去不引入第六支色相，也不会把"次一级字"一步跳到正文字那么重。
-            let tgt = if contrast(ink_base, bg) >= contrast(ink_inv, bg) { ink_base } else { ink_inv };
+            let tgt = if contrast(ink_base, bg) >= contrast(ink_inv, bg) {
+                ink_base
+            } else {
+                ink_inv
+            };
             let pick = (1..=12)
                 .map(|n| mix(*fg, tgt, n as f64 / 12.0))
-                .chain(std::iter::once(if lum(bg) > 0.5 { 0x0a0a0a } else { 0xffffff }))
+                .chain(std::iter::once(if lum(bg) > 0.5 {
+                    0x0a0a0a
+                } else {
+                    0xffffff
+                }))
                 .find(|c| contrast(*c, bg) >= min);
             if let Some(c) = pick {
                 *fg = c;
@@ -2272,7 +2596,9 @@ fn parse(text: &str) -> File {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let (k, v) = (k.trim(), v.trim());
         match k {
             "name" => f.name = v.trim_matches('"').to_string(),
@@ -2368,13 +2694,17 @@ fn scan() -> Registry {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default()
         };
-        let Ok(rd) = std::fs::read_dir(&bucket) else { continue };
+        let Ok(rd) = std::fs::read_dir(&bucket) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() || p.extension().and_then(|x| x.to_str()) != Some("skin") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
             let mut f = parse(&text);
             if f.name.is_empty() {
                 f.name = p
@@ -2504,8 +2834,7 @@ fn system_skin_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|u| PathBuf::from(u).join("AppData").join("Local"))
+            std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("AppData").join("Local"))
         });
     match base {
         Some(b) => b.join("xsee").join("skins"),
@@ -2524,7 +2853,10 @@ fn dir_has_skins(dir: &Path) -> bool {
         let p = e.path();
         if p.is_dir() {
             subdirs.push(p);
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("skin")) {
+        } else if p
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("skin"))
+        {
             return true;
         }
     }
@@ -2542,7 +2874,10 @@ fn has_skin_two_levels(dir: &Path) -> bool {
             if has_skin_two_levels(&p) {
                 return true;
             }
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("skin")) {
+        } else if p
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("skin"))
+        {
             return true;
         }
     }
@@ -2584,7 +2919,15 @@ pub fn ui_num(name: &str, def: u32) -> u32 {
     unsafe {
         let key = wide_z(UI_KEY);
         let mut hk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hk).0 != 0 {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hk,
+        )
+        .0 != 0
+        {
             return def;
         }
         let wn = wide_z(name);
@@ -2600,11 +2943,14 @@ pub fn ui_num(name: &str, def: u32) -> u32 {
             Some(&mut sz),
         );
         let _ = RegCloseKey(hk);
-        if r.0 != 0 || ty != REG_DWORD || sz != 4 {
-            def
-        } else {
-            v
+        if r.0 == 0 && ty == REG_DWORD && sz == 4 {
+            return v;
         }
+        // 老值兼容：早先有一处开关是拿 `ui_put`（REG_SZ）写的，读回来永远是缺省。
+        // 这里对字符串形式再认一次，只认纯数字；解析不出就是没记过。
+        pref_str(name)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(def)
     }
 }
 
@@ -2617,6 +2963,13 @@ pub fn ui_put(name: &str, val: Option<&str>) {
     pref_put(name, val)
 }
 
+/// 写一条开关（REG_DWORD），和 `ui_flag` / `ui_num` 配对。
+/// **开关别拿 `ui_put` 写**：那条走 REG_SZ，`ui_flag` 只认 REG_DWORD，
+/// 存进去的值下次开机读回来是缺省，看着像"没记住"。
+pub fn ui_put_num(name: &str, v: u32) {
+    pref_put_num(name, v)
+}
+
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -2626,7 +2979,15 @@ fn pref_str(name: &str) -> Option<String> {
     unsafe {
         let key = wide_z(UI_KEY);
         let mut hk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_READ, &mut hk).0 != 0 {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hk,
+        )
+        .0 != 0
+        {
             return None;
         }
         let wn = wide_z(name);
@@ -2693,6 +3054,33 @@ fn pref_put(name: &str, val: Option<&str>) {
     }
 }
 
+/// 写一条 REG_DWORD。开关类设置走这条，读口是 `ui_num` / `ui_flag`。
+fn pref_put_num(name: &str, v: u32) {
+    unsafe {
+        let key = wide_z(UI_KEY);
+        let mut hk = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hk,
+            None,
+        )
+        .0 != 0
+        {
+            return;
+        }
+        let wn = wide_z(name);
+        let bytes = v.to_le_bytes();
+        let _ = RegSetValueExW(hk, PCWSTR(wn.as_ptr()), None, REG_DWORD, Some(&bytes));
+        let _ = RegCloseKey(hk);
+    }
+}
+
 /// 注册表里目录值的存进口径（他 2026-11-09 定：软件自己的目录只有 data 和 skins，
 /// 除系统目录外都在软件所在目录之下，所以注册表里不落绝对路径）。
 /// exe 目录之下的存剩余的相对段；选中的就是 exe 那层本身存 "."（空串会被当成"没记过"）；
@@ -2701,7 +3089,10 @@ pub fn store_dir_pref(p: &std::path::Path) -> String {
     if let Some(exe) = std::env::current_exe().ok() {
         if let Some(base) = exe.parent() {
             if let Ok(rel) = p.strip_prefix(base) {
-                let s = rel.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+                let s = rel
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_string();
                 return if s.is_empty() { ".".to_string() } else { s };
             }
         }
@@ -2815,7 +3206,10 @@ pub fn skin_text(
         out.push_str(&format!("{k}=0x{:06x}\n", skin.slot(k)));
     }
     // surface / border 只对派生有意义，这里全显式给了，写它们只是让人看懂底子来自哪。
-    out.push_str(&format!("surface=0x{:06x}\nborder=0x{:06x}\n", skin.chrome, skin.line));
+    out.push_str(&format!(
+        "surface=0x{:06x}\nborder=0x{:06x}\n",
+        skin.chrome, skin.line
+    ));
     let words = look_lines(look);
     if !words.is_empty() {
         out.push_str("# ── 这套皮肤自己的字：字体、每块字号、加粗、版块字色、格式牌 ──\n");
@@ -2873,7 +3267,10 @@ fn merge_skin_text(path: &Path, fresh: &str) -> String {
             }
         }
     }
-    let missing: Vec<&String> = order.iter().filter(|k| !seen.contains(k.as_str())).collect();
+    let missing: Vec<&String> = order
+        .iter()
+        .filter(|k| !seen.contains(k.as_str()))
+        .collect();
     if !missing.is_empty() {
         out.push_str("\n# ── 本次新写出的键（原文件里没有）──\n");
         for k in missing {
@@ -2902,7 +3299,13 @@ pub fn write_skin(
     }
     let mut stem: String = name
         .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     while stem.ends_with('.') || stem.ends_with(' ') {
         stem.pop();
@@ -3119,7 +3522,11 @@ pub fn mock(s: &Skin) -> image::DynamicImage {
     let (w, h) = (560u32, 320u32);
     let mut img = RgbImage::from_pixel(w, h, Rgb([0, 0, 0]));
     let put = |img: &mut RgbImage, x: u32, y: u32, ww: u32, hh: u32, c: u32| {
-        let (r, g, b) = (((c >> 16) & 255) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8);
+        let (r, g, b) = (
+            ((c >> 16) & 255) as u8,
+            ((c >> 8) & 255) as u8,
+            (c & 255) as u8,
+        );
         for yy in y.min(h)..(y + hh).min(h) {
             for xx in x.min(w)..(x + ww).min(w) {
                 img.put_pixel(xx, yy, Rgb([r, g, b]));
@@ -3134,7 +3541,14 @@ pub fn mock(s: &Skin) -> image::DynamicImage {
     put(&mut img, 12, 68, 120, h - 108, s.pane); // 文件夹格
     for i in 0..6 {
         let y = 74 + i * 22;
-        put(&mut img, 16, y, 112, 20, if i == 1 { s.sel } else { s.pane });
+        put(
+            &mut img,
+            16,
+            y,
+            112,
+            20,
+            if i == 1 { s.sel } else { s.pane },
+        );
         put(
             &mut img,
             20,
@@ -3160,7 +3574,14 @@ pub fn mock(s: &Skin) -> image::DynamicImage {
                 [s.acc, s.mark, s.line_soft, s.hov][(r * 4 + c) as usize % 4],
             );
             put(&mut img, x + 14, y + 50, 62, 6, s.ink_dim);
-            put(&mut img, x + 22, y + 60, 46, 5, if on { s.sel_ink } else { s.ink });
+            put(
+                &mut img,
+                x + 22,
+                y + 60,
+                46,
+                5,
+                if on { s.sel_ink } else { s.ink },
+            );
         }
     }
     put(&mut img, w - 124, 68, 116, h - 108, s.pane); // 预览/信息格
@@ -3241,12 +3662,12 @@ mod tests {
         assert_eq!(v.space_xxl(), 24.0);
         assert_eq!(v.space_xxxl(), 32.0);
         assert_eq!(v.opacity(), 0.0);
-        assert_eq!(v.blur_sigma(), 11.0);
+        assert_eq!(v.blur_sigma(), 8.0);
         assert_eq!(v.blur_radius(), 44.0);
         assert_eq!(v.tint(), 0x000000);
         assert_eq!(v.shadow_alpha(), 0.45);
         assert_eq!(v.shadow_blur(), 22.0);
-        assert_eq!(v.shadow_dy(), 7.0);
+        assert_eq!(v.shadow_dy(), 6.0);
         assert_eq!(v.hi(), 0.45);
         assert_eq!(v.stroke_w(), 1);
         assert_eq!(v.hover_mix(), 0.22);
@@ -3265,7 +3686,10 @@ mod tests {
         assert_eq!(crate::ui::tokens::PATH_H_LOOSE, 30);
         assert_eq!(crate::ui::tokens::TAB_PAD, 5);
         assert_eq!(crate::ui::tokens::TAB_GAP, 3);
-        assert_eq!(crate::ui::tokens::SPACE_LOGIC, [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0]);
+        assert_eq!(
+            crate::ui::tokens::SPACE_LOGIC,
+            [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0]
+        );
         assert_eq!(crate::ui::tokens::ITEM_SIDE, 38.0);
         assert_eq!(crate::ui::tokens::ICON_LOGIC, 18.0);
     }
@@ -3290,11 +3714,18 @@ mod tests {
         assert_eq!(base.split(", ").count(), visual_keys().len());
         let field_of = |s: &str, field: &str| -> String {
             let key = format!("{field}: ");
-            let i = s.find(&key).unwrap_or_else(|| panic!("字段表里找不到 {field}")) + key.len();
+            let i = s
+                .find(&key)
+                .unwrap_or_else(|| panic!("字段表里找不到 {field}"))
+                + key.len();
             s[i..].split(", ").next().unwrap_or_default().to_string()
         };
         for k in visual_keys() {
-            let field = if k.key == "ui_ink_off" { "ink_off" } else { k.key.rsplit('.').next().expect("键名") };
+            let field = if k.key == "ui_ink_off" {
+                "ink_off"
+            } else {
+                k.key.rsplit('.').next().expect("键名")
+            };
             let before = field_of(&base, field);
             let sample = match k.kind {
                 VKind::Int => VVal::I(2),
@@ -3346,8 +3777,10 @@ mod tests {
 
     #[test]
     fn out_of_range_is_clamped() {
-        let v = look_from_text("g.radius=9999\ng.field_h=-1\nst.hover_mix=5\ng.slider_thumb=0\ng.sb_w=1\n")
-            .visual;
+        let v = look_from_text(
+            "g.radius=9999\ng.field_h=-1\nst.hover_mix=5\ng.slider_thumb=0\ng.sb_w=1\n",
+        )
+        .visual;
         assert_eq!(v.radius(), 40);
         assert_eq!(v.field_h(), 8);
         assert_eq!(v.hover_mix(), 1.0);
@@ -3365,9 +3798,7 @@ mod tests {
     fn old_skin_files_load_with_default_visual() {
         // 出厂的 builtin.skin 现在自带整套视觉参数（和当前皮肤同款），不再拿它当
         // "老文件"样本；这里用一份老格式文本（只有颜色、没有视觉键）兜住这条底线。
-        let old_files = [
-            "name=老皮肤\nstyle=plain\norder=1\nbase=0xe1dcd2\nchrome=0xefebe5\n",
-        ];
+        let old_files = ["name=老皮肤\nstyle=plain\norder=1\nbase=0xe1dcd2\nchrome=0xefebe5\n"];
         for (i, text) in old_files.iter().enumerate() {
             let l = look_from_text(text);
             for k in visual_keys() {
@@ -3398,7 +3829,11 @@ mod tests {
         assert!(!keys.is_empty());
         // 每一条 key 都被解析器认；没有重复
         for (i, k) in keys.iter().enumerate() {
-            assert!(parse_visual_key(&mut Visual::default(), k.key, "1"), "解析器不认 {}", k.key);
+            assert!(
+                parse_visual_key(&mut Visual::default(), k.key, "1"),
+                "解析器不认 {}",
+                k.key
+            );
             assert!(
                 keys.iter().skip(i + 1).all(|o| o.key != k.key),
                 "重复键 {}",
@@ -3423,7 +3858,9 @@ mod tests {
                 k.key
             );
         }
-        assert_eq!(keys.len(), 51);
+        // 键表条数与 `static VISUAL_KEYS: [VKey; N]` 的 N 同步改；样板皮肤（案纸）
+        // 必须写全键，缺键会在 `three_new_skins_visual_values_are_in_range` 挡下。
+        assert_eq!(keys.len(), 46);
     }
 
     /// 五色口径：整张脸只有地面、文字、主题色、主题色加深、主题色上的字这五支。
@@ -3489,9 +3926,20 @@ mod tests {
                 continue;
             }
             assert!(
-                [[0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [1, 3], [1, 4], [2, 3], [2, 4], [3, 4]]
-                    .iter()
-                    .any(|p| on_segment(c, b[p[0]], b[p[1]])),
+                [
+                    [0, 1],
+                    [0, 2],
+                    [0, 3],
+                    [0, 4],
+                    [1, 2],
+                    [1, 3],
+                    [1, 4],
+                    [2, 3],
+                    [2, 4],
+                    [3, 4]
+                ]
+                .iter()
+                .any(|p| on_segment(c, b[p[0]], b[p[1]])),
                 "{k} 不在五色线段上：#{c:06x}"
             );
             n += 1;
@@ -3523,7 +3971,17 @@ mod tests {
             let (r, g, b) = q(c);
             (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 32.0
         };
-        let surfaces = [s.chrome, s.chrome_hi, s.menu, s.popup, s.pane, s.pane_head, s.grid, s.line, s.line_soft];
+        let surfaces = [
+            s.chrome,
+            s.chrome_hi,
+            s.menu,
+            s.popup,
+            s.pane,
+            s.pane_head,
+            s.grid,
+            s.line,
+            s.line_soft,
+        ];
         let lo = surfaces.iter().map(|c| lv(*c)).fold(f64::MAX, f64::min);
         let hi = surfaces.iter().map(|c| lv(*c)).fold(f64::MIN, f64::max);
         assert!(hi - lo <= 7.0, "表面色跨了 {} 级，没并到一族", hi - lo);
@@ -3626,7 +4084,16 @@ mod tests {
             // 每一个颜色槽位都落在五色线段上——与出厂那套同一条判据。
             // 皮肤文件里那些逐槽颜色已经不参与派生（五色模式只认五支基色），所以没有豁免名单。
             let pairs = [
-                [0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [1, 3], [1, 4], [2, 3], [2, 4], [3, 4],
+                [0, 1],
+                [0, 2],
+                [0, 3],
+                [0, 4],
+                [1, 2],
+                [1, 3],
+                [1, 4],
+                [2, 3],
+                [2, 4],
+                [3, 4],
             ];
             for k in SLOTS {
                 if k.starts_with("ink_") {
@@ -3655,7 +4122,9 @@ mod tests {
             let mut v = Visual::default();
             let mut seen = 0;
             for line in text.lines() {
-                let Some((k, raw)) = line.split_once('=') else { continue };
+                let Some((k, raw)) = line.split_once('=') else {
+                    continue;
+                };
                 if !VISUAL_KEYS.iter().any(|e| e.key == k) {
                     continue;
                 }
@@ -3693,7 +4162,11 @@ mod tests {
             let back = parse(&out);
             let s2 = Skin::derive(&back.kv);
             assert!(back.style == f.style, "{name}: 存一次 style 变了");
-            assert_eq!(bases_with(&back.kv, None), Some(want), "{name}: 五色存回来漂了");
+            assert_eq!(
+                bases_with(&back.kv, None),
+                Some(want),
+                "{name}: 五色存回来漂了"
+            );
             for k in SLOTS {
                 assert_eq!(s2.slot(k), s.slot(k), "{name}: {k} 存一次读回来漂了");
             }
@@ -3702,7 +4175,10 @@ mod tests {
             assert_eq!(l2.px_std(0), look.px_std(0), "{name}: font_std 漂了");
             assert_eq!(l2.px_title(0), look.px_title(0), "{name}: font_title 漂了");
             assert_eq!(l2.std_bold, look.std_bold, "{name}: font_std_bold 漂了");
-            assert_eq!(l2.title_bold, look.title_bold, "{name}: font_title_bold 漂了");
+            assert_eq!(
+                l2.title_bold, look.title_bold,
+                "{name}: font_title_bold 漂了"
+            );
             for e in VISUAL_KEYS.iter() {
                 assert_eq!(
                     visual_value(&l2.visual, e.key),
@@ -3732,13 +4208,19 @@ mod tests {
         assert_eq!(s.hov_bg, 0, "五色皮肤不该再吃 hov_bg");
         assert_eq!(s.menu_hov_bg, 0, "五色皮肤不该再吃 menu_hov_bg");
         let tk = Tokens::new(1.0);
-        let st = State { hover: true, ..Default::default() };
+        let st = State {
+            hover: true,
+            ..Default::default()
+        };
         let hover_bg = s.state_bg(StateRole::Hover, s.pane);
         for role in [Role::MenuRow, Role::ListRow, Role::Button, Role::Tab] {
             let p = paint_gdi::resolve(role, Variant::Secondary, &st, &s, &tk, 28, s.pane);
             // 按钮悬停只在它自己那块主题色底上提亮一档；其余三族悬停保持透明；谁都不许铺悬停雾。
             if role == Role::Button {
-                assert_eq!(p.bg, Some(s.tint_on(s.accent(crate::ui::palette::AccentRole::Base), 0.08)));
+                assert_eq!(
+                    p.bg,
+                    Some(s.tint_on(s.accent(crate::ui::palette::AccentRole::Base), 0.08))
+                );
             } else {
                 assert_eq!(p.bg, None, "{role:?} 悬停不许铺底");
             }
@@ -3759,7 +4241,10 @@ mod tests {
         let s = Skin::derive(&kv);
         assert_eq!(s.sel_bg, 0, "五色皮肤不该再吃 sel_bg");
         let tk = Tokens::new(1.0);
-        let sel = State { selected: true, ..Default::default() };
+        let sel = State {
+            selected: true,
+            ..Default::default()
+        };
         for role in [Role::ListRow, Role::Button, Role::Tab] {
             let p = paint_gdi::resolve(role, Variant::Secondary, &sel, &s, &tk, 28, s.pane);
             assert_eq!(p.bg, Some(s.acc), "{role:?} 的选中底不是主题色本体");
@@ -3783,12 +4268,18 @@ mod tests {
             kv.insert(k.to_string(), v);
         }
         let s = Skin::derive(&kv);
-        assert_eq!(s.field, s.canvas, "控件面直接跟地面基色（0 掺，不再读缩略图区那一档灰）");
+        assert_eq!(
+            s.field, s.canvas,
+            "控件面直接跟地面基色（0 掺，不再读缩略图区那一档灰）"
+        );
         assert_eq!(s.check_bg, s.grid, "勾选面就是那一档灰");
         assert_eq!(s.line_ctl, s.line, "控件描边就是那一条线");
         assert_eq!(s.check_edge, s.line, "勾选描边就是那一条线");
         assert_eq!(s.chrome, s.pane, "工具栏底就是抬面那一档");
-        assert_ne!(s.flash, 0xe9d5bf, "复制闪光那一档由主题色压地面算，不读皮肤那行");
+        assert_ne!(
+            s.flash, 0xe9d5bf,
+            "复制闪光那一档由主题色压地面算，不读皮肤那行"
+        );
     }
 
     /// 没设分块字色的皮肤（默认、影棚暖白都不带 `zc.`）拿到的 Theme 必须和原文一模一样，

@@ -12,28 +12,30 @@
 //!   自绘玻璃浮层（2026-11-09），行字跟全软件同一支笔，不再用系统原生的 TrackPopupMenu。
 //! - 右上角一颗 ✕：关掉这一张。
 //!
-//! 刚摘下来那一刻先用绳上那一档缩略图顶住（手一松就看见，不等解码），后台再取 1400 那一档
-//! 换上去 —— 不然放大到满屏就是 181 像素糊开的那张。
+//! 刚摘下来那一刻先用绳上那一档缩略图顶住（手一松就看见，不等解码），后台直接把
+//! **原图那一档**解出来换上 —— 2026-11-14 他拍板：摘下来就是要原图，不要中间档。
+//! 走 `job::open_long` 只读原图解码，**不往缩略图库写任何数据**（缩略图只有
+//! (226,156) 一档）；唯一让步是超 16MP 的巨档压到画布 `refwin::MAX_PIX` 那条
+//! 预算为止，不然几扇悬浮图就能把内存吃穿。
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::ui::tokens::Tokens;
-use crate::{appicon, clip, dec, job, line, refwin, scan, Rgba};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use crate::{Rgba, appicon, clip, dec, job, line, refwin, scan};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
 
 const CLASS: &str = "XseeRefFloat";
-/// 高清那一份回来了（lparam 是 `Box<Rgba>` 的指针，收到就收回所有权）
+/// 原图那一档回来了（lparam 是 `Box<Rgba>` 的指针，收到就收回所有权）
 const WM_BIG: u32 = WM_APP + 35;
-
-/// 摘下来之后升级到的那一档长边
-const BIG_TIER: u32 = 1400;
 // 下面这四个数不是我自己挑的，是旧画布 `refwin.rs` 里那一套
 /// 滚轮一格 1.1 倍
 const STEP: f64 = 1.1;
@@ -83,7 +85,7 @@ struct Float {
     angle: f64,
     /// 绳上那一档，先顶着
     thumb: Option<Rgba>,
-    /// 高清那一份，回来了就换它
+    /// 原图那一份，回来了就换它
     big: Option<Rgba>,
     /// 上一次烘出来的整张（连旋转一起）：命中测试按它
     spr: Option<line::Sprite>,
@@ -105,7 +107,12 @@ fn map() -> &'static Mutex<HashMap<isize, Float>> {
 }
 
 fn pw(s: &str) -> &'static [u16] {
-    Box::leak(s.encode_utf16().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
+    Box::leak(
+        s.encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+            .into_boxed_slice(),
+    )
 }
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -142,7 +149,15 @@ pub fn spawn(path: &str, thumb: Rgba, k: f64, tl: POINT, bx: (i32, i32)) {
 }
 
 /// 起一扇。`fetch` = 要不要后台再取 1400 那一档（剪贴板里那张位图没有文件，取不了）。
-fn spawn_at(path: String, thumb: Option<Rgba>, nat: (i32, i32), k: f64, tl: POINT, bx: (i32, i32), fetch: bool) {
+fn spawn_at(
+    path: String,
+    thumb: Option<Rgba>,
+    nat: (i32, i32),
+    k: f64,
+    tl: POINT,
+    bx: (i32, i32),
+    fetch: bool,
+) {
     let (nw, nh) = (nat.0.max(1), nat.1.max(1));
     // 刚摘下来那一刻的倍率：卡片那一格宽 ÷ 原图宽（画布落一张图进去也是这个算法）
     let scale = (bx.0.max(8) as f64 / nw as f64).clamp(SCALE_MIN, cap_scale(nw, nh));
@@ -195,18 +210,30 @@ fn spawn_at(path: String, thumb: Option<Rgba>, nat: (i32, i32), k: f64, tl: POIN
         let key = hwnd.0 as isize;
         std::thread::spawn(move || {
             job::init_com();
-            let Ok(t) = job::make(&path, BIG_TIER, BIG_TIER) else { return };
+            // 摘下来就是要原图（2026-11-14 他拍板）：长边照原图给，超 16MP 预算的
+            // 巨档压到画布同一条为止。open_long 只读不写，thumbs.idx 里不会多出档。
+            let long = tier_cap(nw, nh).round().max(1.0) as u32;
+            let Ok(t) = job::open_long(&path, long) else {
+                return;
+            };
             let raw = Box::into_raw(Box::new(t.img));
             let h = HWND(key as *mut core::ffi::c_void);
-            unsafe {
-                if IsWindow(Some(h)).as_bool() {
-                    let _ = PostMessageW(Some(h), WM_BIG, WPARAM(0), LPARAM(raw as isize));
-                } else {
-                    drop(Box::from_raw(raw));
-                }
+            if IsWindow(Some(h)).as_bool() {
+                let _ = PostMessageW(Some(h), WM_BIG, WPARAM(0), LPARAM(raw as isize));
+            } else {
+                drop(Box::from_raw(raw));
             }
         });
     }
+}
+
+/// 原图档的天花板：画布 `refwin::MAX_PIX` 的 16MP 预算折成这张图的长边。
+/// 不超预算的图给足 1:1 原图；超了的等比压到预算为止 —— 巨档整张 1:1
+/// 一位图就是几百 MB，几扇悬浮图就能把内存吃穿，画布那边也是同一条。
+fn tier_cap(nw: i32, nh: i32) -> f64 {
+    let (nw, nh) = (nw.max(1) as f64, nh.max(1) as f64);
+    let s = (refwin::MAX_PIX as f64 / (nw * nh)).sqrt().min(1.0);
+    nw.max(nh) * s
 }
 
 /// 倍率上限：画布那档 40 倍是按原图算的，可一张大图的 40 倍是几十万像素宽，那一面 DIB
@@ -229,10 +256,16 @@ fn fit(nw: i32, nh: i32, scale: f64) -> (i32, i32) {
 /// 重烘一扇：按现在的 scale/angle 烘一张，连同摆位一起推上去
 unsafe fn present(hwnd: HWND) {
     let Ok(mut g) = map().lock() else { return };
-    let Some(f) = g.get_mut(&(hwnd.0 as isize)) else { return };
-    let Some(src) = f.big.as_ref().or(f.thumb.as_ref()) else { return };
+    let Some(f) = g.get_mut(&(hwnd.0 as isize)) else {
+        return;
+    };
+    let Some(src) = f.big.as_ref().or(f.thumb.as_ref()) else {
+        return;
+    };
     let (dw, dh) = fit(f.nat.0, f.nat.1, f.scale);
-    let Some(mut flat) = line::card_flat(src, dw, dh, f.k) else { return };
+    let Some(mut flat) = line::card_flat(src, dw, dh, f.k) else {
+        return;
+    };
     // 右上角那颗关闭钮：圆心离两条边都是 inset + r
     let inset = (X_PAD * f.k).round() as i32;
     let r = f.xr;
@@ -250,7 +283,10 @@ unsafe fn present(hwnd: HWND) {
         f.angle,
     );
     f.card = (dw, dh);
-    let (x, y) = (f.center.0 - sp.ax.round() as i32, f.center.1 - sp.ay.round() as i32);
+    let (x, y) = (
+        f.center.0 - sp.ax.round() as i32,
+        f.center.1 - sp.ay.round() as i32,
+    );
     f.spr = Some(sp);
     upload(hwnd, f.spr.as_ref().unwrap(), x, y);
 }
@@ -263,7 +299,12 @@ unsafe fn draw_close(px: *mut u32, w: i32, h: i32, cx: f64, cy: f64, r: f64, k: 
     // 统一像素版：圆角取 `Tokens`（10 的 DPI 等比），盘 + 亮边 + 两笔 ✕ 都由 `ui::paint_px` 落。
     // 压在照片上，常态也要一块深盘才看得清，所以走 `close_plate` 那一支。
     let tk = Tokens::new(k);
-    let rect = RECT { left, top, right: left + d, bottom: top + d };
+    let rect = RECT {
+        left,
+        top,
+        right: left + d,
+        bottom: top + d,
+    };
     crate::ui::paint_px::close_plate(
         px,
         w,
@@ -289,7 +330,11 @@ unsafe fn upload(hwnd: HWND, sp: &line::Sprite, x: i32, y: i32) {
         let _ = ReleaseDC(None, screen);
         return;
     };
-    std::ptr::copy_nonoverlapping(sp.px.as_ptr(), bits as *mut u32, (sp.w as usize) * (sp.h as usize));
+    std::ptr::copy_nonoverlapping(
+        sp.px.as_ptr(),
+        bits as *mut u32,
+        (sp.w as usize) * (sp.h as usize),
+    );
     let mem = CreateCompatibleDC(Some(screen));
     let _ = SelectObject(mem, HGDIOBJ(bmp.0));
     let size = SIZE { cx: sp.w, cy: sp.h };
@@ -341,7 +386,12 @@ fn hit_x(f: &Float, x: i32, y: i32) -> bool {
 /// 而且那个方向还得够宽，不然小图上四条边一起亮）。
 fn card_grip(f: &Float, x: i32, y: i32) -> Option<Grip> {
     let (ux, uy) = card_pt(f, x, y)?;
-    let r = RECT { left: 0, top: 0, right: f.card.0, bottom: f.card.1 };
+    let r = RECT {
+        left: 0,
+        top: 0,
+        right: f.card.0,
+        bottom: f.card.1,
+    };
     crate::ui::resize::edge_hit(
         &r,
         (ux.round() as i32, uy.round() as i32),
@@ -410,12 +460,17 @@ fn clip_ready() -> bool {
 unsafe fn paste_clip(hwnd: HWND) {
     let (k, tl, bx, nat) = {
         let g = map().lock().unwrap();
-        let Some(f) = g.get(&(hwnd.0 as isize)) else { return };
+        let Some(f) = g.get(&(hwnd.0 as isize)) else {
+            return;
+        };
         let mut rc = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rc);
         (
             f.k,
-            POINT { x: rc.right + (24.0 * f.k).round() as i32, y: rc.top },
+            POINT {
+                x: rc.right + (24.0 * f.k).round() as i32,
+                y: rc.top,
+            },
             f.card,
             f.nat,
         )
@@ -424,11 +479,21 @@ unsafe fn paste_clip(hwnd: HWND) {
         // View 里那一份是 GDI 直接能用的 BGRA，换成这套光栅要的 RGBA
         let px = dec::bgra_to_rgba(&v.px, v.w * 4, v.w, v.h);
         let img = Rgba { w: v.w, h: v.h, px };
-        spawn_at(String::new(), Some(img), (v.w as i32, v.h as i32), k, tl, bx, false);
+        spawn_at(
+            String::new(),
+            Some(img),
+            (v.w as i32, v.h as i32),
+            k,
+            tl,
+            bx,
+            false,
+        );
         return;
     }
     if let Some(p) = clip::clipboard_paths().0.iter().find(|p| scan::is_image(p)) {
-        let n = job::open_size(p).map(|(w, h)| (w as i32, h as i32)).unwrap_or(nat);
+        let n = job::open_size(p)
+            .map(|(w, h)| (w as i32, h as i32))
+            .unwrap_or(nat);
         // 这一条手边没有现成的缩略图，先空着开一扇，后台那一档回来就亮
         spawn_at(p.clone(), None, n, k, tl, bx, true);
     }
@@ -450,8 +515,8 @@ unsafe fn paste_clip(hwnd: HWND) {
 //    都从它搬底图，选出去就只剩 1×1 默认黑位图，整块底全黑。
 // 3. 收尾时内存缓冲的位图要先选出来再 DeleteDC，否则每次开菜单漏一个 DC + 位图。
 
-/// 宿主（主窗口）递过来的当下主题：菜单的脸跟主窗同一支笔。
-/// 还没喂过（独立探针直起画布那类）才按系统 DPI 现算出厂默认。
+// 宿主（主窗口）递过来的当下主题：菜单的脸跟主窗同一支笔。
+// 还没喂过（独立探针直起画布那类）才按系统 DPI 现算出厂默认。
 thread_local! {
     static TH: RefCell<Option<crate::theme::Theme>> = const { RefCell::new(None) };
 }
@@ -524,7 +589,12 @@ unsafe fn menu_close() {
 
 unsafe fn menu_show(owner: HWND, cx: i32, cy: i32) {
     menu_close();
-    let Some(path) = map().lock().unwrap().get(&(owner.0 as isize)).map(|f| f.path.clone()) else {
+    let Some(path) = map()
+        .lock()
+        .unwrap()
+        .get(&(owner.0 as isize))
+        .map(|f| f.path.clone())
+    else {
         return;
     };
     let th = menu_theme();
@@ -574,30 +644,76 @@ unsafe fn menu_show(owner: HWND, cx: i32, cy: i32) {
     let mut cur = POINT { x: cx, y: cy };
     let _ = ClientToScreen(owner, &mut cur);
     let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
     let _ = GetMonitorInfoW(mon, &mut mi);
     let lo = |v: i32, a: i32, b: i32| v.clamp(a, b.max(a));
-    let pl = lo(cur.x, mi.rcWork.left + margin, mi.rcWork.right - margin - pw);
-    let pt_ = lo(cur.y, mi.rcWork.top + margin, mi.rcWork.bottom - margin - ph);
-    let win = RECT { left: pl - margin, top: pt_ - margin, right: pl + pw + margin, bottom: pt_ + ph + margin };
-    let panel = RECT { left: margin, top: margin, right: margin + pw, bottom: margin + ph };
+    let pl = lo(
+        cur.x,
+        mi.rcWork.left + margin,
+        mi.rcWork.right - margin - pw,
+    );
+    let pt_ = lo(
+        cur.y,
+        mi.rcWork.top + margin,
+        mi.rcWork.bottom - margin - ph,
+    );
+    let win = RECT {
+        left: pl - margin,
+        top: pt_ - margin,
+        right: pl + pw + margin,
+        bottom: pt_ + ph + margin,
+    };
+    let panel = RECT {
+        left: margin,
+        top: margin,
+        right: margin + pw,
+        bottom: margin + ph,
+    };
     let mut rows: Vec<(usize, RECT)> = Vec::with_capacity(mrows.len());
     let mx = crate::ui::menu::menu_pad(&tk, &th.skin);
     let rh = crate::ui::menu::menu_row_h(&tk, &th.skin);
     let mut cy = panel.top + crate::ui::menu::menu_top_pad(&tk, &th.skin);
     for (i, r) in mrows.iter().enumerate() {
-        let h = if r.sep { tk.px(crate::theme::MENU_SEP_H) } else { rh };
-        rows.push((i, RECT { left: panel.left + mx, top: cy, right: panel.right - mx, bottom: cy + h }));
+        let h = if r.sep {
+            tk.px(crate::theme::MENU_SEP_H)
+        } else {
+            rh
+        };
+        rows.push((
+            i,
+            RECT {
+                left: panel.left + mx,
+                top: cy,
+                right: panel.right - mx,
+                bottom: cy + h,
+            },
+        ));
         cy += h;
     }
     // 快照 + 内存缓冲：**所有用屏幕 DC 的 GDI 资源先建完，最后才 ReleaseDC**（坑 1）。
-    let (mw_, mh_) = (mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+    let (mw_, mh_) = (
+        mi.rcMonitor.right - mi.rcMonitor.left,
+        mi.rcMonitor.bottom - mi.rcMonitor.top,
+    );
     let screen = GetDC(None);
     let snap_bmp = CreateCompatibleBitmap(screen, mw_, mh_);
     let snap = CreateCompatibleDC(Some(screen));
     // 快照位图选中后留在 DC 里（坑 2：选出去以后每帧搬的是 1×1 黑位图）
     let _ = SelectObject(snap, HGDIOBJ(snap_bmp.0));
-    let _ = BitBlt(snap, 0, 0, mw_, mh_, Some(screen), mi.rcMonitor.left, mi.rcMonitor.top, SRCCOPY);
+    let _ = BitBlt(
+        snap,
+        0,
+        0,
+        mw_,
+        mh_,
+        Some(screen),
+        mi.rcMonitor.left,
+        mi.rcMonitor.top,
+        SRCCOPY,
+    );
     let mem = CreateCompatibleDC(Some(screen));
     let mem_bmp = CreateCompatibleBitmap(screen, win.right - win.left, win.bottom - win.top);
     let mem_old = SelectObject(mem, HGDIOBJ(mem_bmp.0));
@@ -631,7 +747,10 @@ unsafe fn menu_show(owner: HWND, cx: i32, cy: i32) {
             font_sm,
             snap,
             snap_bmp,
-            snap_org: POINT { x: mi.rcMonitor.left, y: mi.rcMonitor.top },
+            snap_org: POINT {
+                x: mi.rcMonitor.left,
+                y: mi.rcMonitor.top,
+            },
             mem,
             mem_old,
             cur,
@@ -654,7 +773,17 @@ unsafe fn menu_show(owner: HWND, cx: i32, cy: i32) {
                 if p.hwnd == mwnd {
                     let hdc = GetDC(Some(mwnd));
                     menu_frame(p);
-                    let _ = BitBlt(hdc, 0, 0, win.right - win.left, win.bottom - win.top, Some(p.mem), 0, 0, SRCCOPY);
+                    let _ = BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        win.right - win.left,
+                        win.bottom - win.top,
+                        Some(p.mem),
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
                     let _ = ReleaseDC(Some(mwnd), hdc);
                     let _ = ValidateRect(Some(mwnd), None);
                 }
@@ -667,7 +796,17 @@ unsafe fn menu_show(owner: HWND, cx: i32, cy: i32) {
 /// 一整帧先在内存位图里合成完（快照 → 影 → 磨砂面 → 逐行），调用方一次 BitBlt 上屏。
 unsafe fn menu_frame(p: &mut FloatMenu) {
     let (w, h) = (p.win.right - p.win.left, p.win.bottom - p.win.top);
-    let _ = BitBlt(p.mem, 0, 0, w, h, Some(p.snap), p.win.left - p.snap_org.x, p.win.top - p.snap_org.y, SRCCOPY);
+    let _ = BitBlt(
+        p.mem,
+        0,
+        0,
+        w,
+        h,
+        Some(p.snap),
+        p.win.left - p.snap_org.x,
+        p.win.top - p.snap_org.y,
+        SRCCOPY,
+    );
     let mut ui = crate::ui::control::Ui::new();
     let tk = Tokens::new(p.th.scale);
     let pt = (p.cur.x - p.win.left, p.cur.y - p.win.top);
@@ -685,7 +824,10 @@ unsafe fn menu_frame(p: &mut FloatMenu) {
         None,
         p.font,
         p.font_sm,
-        crate::ui::menu::Style::new(p.th.style.is_fine(), p.th.style != crate::theme::Style::Plain),
+        crate::ui::menu::Style::new(
+            p.th.style.is_fine(),
+            p.th.style != crate::theme::Style::Plain,
+        ),
     );
 }
 
@@ -733,7 +875,8 @@ unsafe fn menu_click(hwnd: HWND, cx: i32, cy: i32) {
             if let Some(p) = b.as_ref() {
                 owner = p.owner;
                 let (x, y) = (cur.x - p.win.left, cur.y - p.win.top);
-                if x < p.panel.left || x >= p.panel.right || y < p.panel.top || y >= p.panel.bottom {
+                if x < p.panel.left || x >= p.panel.right || y < p.panel.top || y >= p.panel.bottom
+                {
                     outside = true;
                 } else if let Some(&(i, _)) = p
                     .rows
@@ -752,7 +895,11 @@ unsafe fn menu_click(hwnd: HWND, cx: i32, cy: i32) {
     if let Some(id) = pick {
         menu_close();
         // 命令跟原生版一字不差：复制图像 / 贴成新的一扇 / 关掉这一张
-        let path = map().lock().unwrap().get(&(owner.0 as isize)).map(|f| f.path.clone());
+        let path = map()
+            .lock()
+            .unwrap()
+            .get(&(owner.0 as isize))
+            .map(|f| f.path.clone());
         match id {
             MI_COPY => {
                 if let Some(p) = path {
@@ -778,7 +925,10 @@ unsafe fn menu_click(hwnd: HWND, cx: i32, cy: i32) {
 }
 
 unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (x, y) = ((lp.0 & 0xffff) as u16 as i16 as i32, ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32);
+    let (x, y) = (
+        (lp.0 & 0xffff) as u16 as i16 as i32,
+        ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32,
+    );
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {

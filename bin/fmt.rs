@@ -31,7 +31,9 @@ fn main() {
     let cap: f64 = opt(&args, "--cap")
         .and_then(|s| s.parse().ok())
         .unwrap_or(300.0);
-    let rounds: usize = opt(&args, "--rounds").and_then(|s| s.parse().ok()).unwrap_or(2);
+    let rounds: usize = opt(&args, "--rounds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
 
     job::init_com();
     // 这张表量的是纯解码成本，命中缓存会变成 1ms，所以这里必须把缓存关掉。
@@ -60,9 +62,10 @@ fn main() {
     println!("格式   原图像素      文件大小   打开    缩略图  适配屏幕  原尺寸   峰值内存");
     for path in &files {
         let name = path.rsplit('\\').next().unwrap_or(path);
-        let fmt = name.split_once("__").map(|(a, _)| a.to_string()).unwrap_or_else(|| {
-            name.rsplit('.').next().unwrap_or("?").to_ascii_lowercase()
-        });
+        let fmt = name
+            .split_once("__")
+            .map(|(a, _)| a.to_string())
+            .unwrap_or_else(|| name.rsplit('.').next().unwrap_or("?").to_ascii_lowercase());
         let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
 
         let (mut nw, mut nh) = (0u32, 0u32);
@@ -160,11 +163,7 @@ fn main() {
             f(u1, ui),
             peak_mb(),
             mp,
-            if fi.is_nan() {
-                0.0
-            } else {
-                mp * 10.0 / fi
-            }
+            if fi.is_nan() { 0.0 } else { mp * 10.0 / fi }
         );
         if !err.is_empty() {
             println!("       └ 失败原因：{}", err);

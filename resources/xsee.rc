@@ -1,5 +1,5 @@
-// Xsee application icon: 7 sizes, 16..256, all of them the focus-bracket
-// artwork. Regenerate with work/ui/make_ico.py.
+// Xsee 程序图标：原始橙红双笔 X，7 档 16..256，四角透明。
+// 试版都不进资源；换图标直接换 xsee.ico 再 build release。
 IDI_XSEE ICON "xsee.ico"
 
 // 文件格式牌：资源号 101 起，顺序必须和 fmticon::FMTS 一致，

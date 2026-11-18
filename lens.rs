@@ -1,0 +1,190 @@
+//! 镜头畸变校正：LensFun ptlens 模型，静态内置固定镜头相机的系数表。
+//! 只做几何重采样，不依赖 lensfun/libraw DLL，保持单文件 exe。
+//!
+//! 链路（对拍 ART 1.26.11 + lensfun 走通）：
+//!   1. 从 RAW 的 TIFF EXIF 读 FocalLength（0x920A）
+//!   2. 按机型 + 焦距从 lensfun 的 ptlens 表插值出 a/b/c
+//!   3. ptlens 反向映射：r_d = r_u·(a·r_u³+b·r_u²+c·r_u+(1-a-b-c))
+//!      对每个输出像素迭代求 r_u，双线性重采样
+//!   4. autofill 放大裁掉四角黑边（ART 的 getTransformAutoFill 同效）
+
+/// ptlens 系数：(焦距mm, a, b, c)，来自 lensfun compact-sony.xml
+/// "DSC-RX100 & compatibles (Standard)"，cropfactor 2.73。
+const RX100_PTLENS: &[(f64, f64, f64, f64)] = &[
+    (10.4, 0.01545, -0.08481, 0.01241),
+    (10.5, 0.01626, -0.08787, 0.01927),
+    (11.0, 0.01399, -0.08007, 0.01782),
+    (11.9, 0.00893, -0.06134, 0.01024),
+    (12.3, 0.00845, -0.06008, 0.01686),
+    (12.6, 0.00961, -0.06359, 0.02584),
+    (13.6, 0.00609, -0.05032, 0.01908),
+    (14.2, 0.00302, -0.03672, 0.01188),
+    (14.6, 0.00352, -0.03932, 0.01669),
+    (15.3, 0.00209, -0.03384, 0.01502),
+    (16.4, 0.00077, -0.02669, 0.01369),
+    (17.2, 0.00265, -0.03145, 0.02022),
+    (17.4, -0.00228, -0.01227, 0.00127),
+    (18.7, -0.00131, -0.01567, 0.0091),
+    (20.0, -0.00192, -0.00977, 0.00312),
+    (20.4, -0.00107, -0.01519, 0.01405),
+    (21.3, -0.00504, -0.00065, 0.00061),
+    (22.5, -0.00238, -0.00734, 0.00716),
+    (22.7, -0.00235, -0.00695, 0.00775),
+    (24.1, -0.00183, -0.00986, 0.01416),
+    (25.3, -0.0031, -0.00379, 0.00842),
+    (27.2, -0.00188, -0.00871, 0.0151),
+    (28.5, -0.00256, -0.00394, 0.00904),
+    (28.8, -0.00092, -0.01079, 0.01804),
+];
+
+/// 读取 TIFF/ARW 的 EXIF FocalLength（0x920A），返回 mm。
+/// 写一个最小 TIFF 解析器，不依赖 image crate 的 EXIF 支持。
+pub fn read_focal(path: &str) -> Option<f64> {
+    let d = std::fs::read(path).ok()?;
+    if d.len() < 8 {
+        return None;
+    }
+    let le = d[0] == b'I' && d[1] == b'I';
+    let r16 = |o: usize| -> Option<u16> {
+        let b = d.get(o..o + 2)?;
+        Some(if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+    };
+    let r32 = |o: usize| -> Option<u32> {
+        let b = d.get(o..o + 4)?;
+        Some(if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) })
+    };
+    if r16(2)? != 42 {
+        return None;
+    }
+    let ifd0 = r32(4)? as usize;
+    // 遍历 IFD0 找 ExifIFD 指针 0x8769
+    let mut exif_ifd = None;
+    let n = r16(ifd0)? as usize;
+    for i in 0..n {
+        let e = ifd0 + 2 + i * 12;
+        let tag = r16(e)?;
+        if tag == 0x8769 {
+            exif_ifd = Some(r32(e + 8)? as usize);
+        }
+    }
+    let exif_ifd = exif_ifd?;
+    let n = r16(exif_ifd)? as usize;
+    for i in 0..n {
+        let e = exif_ifd + 2 + i * 12;
+        let tag = r16(e)?;
+        let typ = r16(e + 2)?;
+        if tag == 0x920A && typ == 5 {
+            // RATIONAL，值可能内联（8 字节正好放下）
+            let vo = if r32(e + 4)? <= 4 { e + 8 } else { r32(e + 8)? as usize };
+            let num = r32(vo)? as f64;
+            let den = r32(vo + 4)? as f64;
+            if den > 0.0 {
+                return Some(num / den);
+            }
+        }
+    }
+    None
+}
+
+/// 按焦距线性插值 ptlens 系数，返回 (a,b,c)。
+fn coeffs_for(table: &[(f64, f64, f64, f64)], focal: f64) -> Option<(f64, f64, f64)> {
+    if table.is_empty() {
+        return None;
+    }
+    if focal <= table[0].0 {
+        return Some((table[0].1, table[0].2, table[0].3));
+    }
+    if focal >= table[table.len() - 1].0 {
+        let t = table.last().unwrap();
+        return Some((t.1, t.2, t.3));
+    }
+    for w in table.windows(2) {
+        if focal >= w[0].0 && focal <= w[1].0 {
+            let f = (focal - w[0].0) / (w[1].0 - w[0].0);
+            return Some((
+                w[0].1 + (w[1].1 - w[0].1) * f,
+                w[0].2 + (w[1].2 - w[0].2) * f,
+                w[0].3 + (w[1].3 - w[0].3) * f,
+            ));
+        }
+    }
+    None
+}
+
+/// 机型是否是已知固定镜头机（需要畸变校正）。
+pub fn model_needs_distortion(clean_make: &str, clean_model: &str) -> Option<&'static [(f64, f64, f64, f64)]> {
+    let m = format!("{} {}", clean_make, clean_model).to_ascii_lowercase();
+    if m.contains("rx100") && !m.contains("m2") && !m.contains("m3") && !m.contains("m4")
+        && !m.contains("m5") && !m.contains("m6") && !m.contains("m7") {
+        return Some(RX100_PTLENS);
+    }
+    None
+}
+
+/// 返回机型的 (ptlens 表, sensor 宽度 mm)。只列已走通对拍的固定镜头机。
+pub fn distortion_params(clean_make: &str, clean_model: &str) -> Option<(&'static [(f64, f64, f64, f64)], f64)> {
+    let tbl = model_needs_distortion(clean_make, clean_model)?;
+    let m = format!("{} {}", clean_make, clean_model).to_ascii_lowercase();
+    if m.contains("rx100") {
+        return Some((tbl, 13.19)); // crop 2.73 → 36/2.73
+    }
+    None
+}
+
+/// 对 BGRA 图做 ptlens 反向畸变校正（双线性，autofill 放大裁黑边）。
+pub fn undistort_bgra(
+    w: usize,
+    h: usize,
+    bgra: &[u8],
+    table: &[(f64, f64, f64, f64)],
+    focal_mm: f64,
+    sensor_w_mm: f64,
+    autofill: f64,
+) -> Vec<u8> {
+    let Some((a, b, c)) = coeffs_for(table, focal_mm) else {
+        return bgra.to_vec();
+    };
+    let focal_px = focal_mm * w as f64 / sensor_w_mm;
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    let k0 = 1.0 - a - b - c;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f64 - cx) / autofill;
+            let dy = (y as f64 - cy) / autofill;
+            let rd = (dx * dx + dy * dy).sqrt() / focal_px;
+            let mut ru = rd;
+            for _ in 0..12 {
+                let f = ru * (a * ru * ru * ru + b * ru * ru + c * ru + k0);
+                if f <= 1e-12 {
+                    break;
+                }
+                ru = ru * rd / f;
+            }
+            let scale = if rd > 1e-12 { ru / rd } else { 1.0 };
+            let sx = cx + dx * scale;
+            let sy = cy + dy * scale;
+            let x0 = sx.floor() as i64;
+            let y0 = sy.floor() as i64;
+            let fx = sx - x0 as f64;
+            let fy = sy - y0 as f64;
+            let cl = |v: i64, m: i64| v.max(0).min(m - 1);
+            let (x0, y0) = (cl(x0, w as i64), cl(y0, h as i64));
+            let (x1, y1) = (cl(x0 + 1, w as i64), cl(y0 + 1, h as i64));
+            let p = |xx: usize, yy: usize, ch: usize| -> f32 {
+                bgra[(yy * w + xx) * 4 + ch] as f32
+            };
+            let o = (y * w + x) * 4;
+            for ch in 0..3 {
+                let v = p(x0 as usize, y0 as usize, ch) * (1.0 - fx as f32) * (1.0 - fy as f32)
+                      + p(x1 as usize, y0 as usize, ch) * fx as f32 * (1.0 - fy as f32)
+                      + p(x0 as usize, y1 as usize, ch) * (1.0 - fx as f32) * fy as f32
+                      + p(x1 as usize, y1 as usize, ch) * fx as f32 * fy as f32;
+                out[o + ch] = v.max(0.0).min(255.0) as u8;
+            }
+            out[o + 3] = 255;
+        }
+    }
+    out
+}

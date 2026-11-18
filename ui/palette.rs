@@ -227,13 +227,21 @@ impl SkinRoles for Skin {
         // 主题色块上的字按对比度在黑白里挑。四支一律由 `ink_four` 从皮肤键现算，
         // 不再各自读 `ink_faint` / `ink_off` / `acc_ink` 这些第二来源。
         let four = crate::theme::ink_four(self);
-        let main = if lum(self.ink) <= lum(self.ink_inv) { four[0] } else { four[1] };
+        let main = if lum(self.ink) <= lum(self.ink_inv) {
+            four[0]
+        } else {
+            four[1]
+        };
         match r {
             TextRole::Primary => main,
             TextRole::Secondary | TextRole::Faint | TextRole::Disabled => four[2],
             TextRole::OnAccent => {
                 let la = lum(four[3]);
-                if (lum(four[0]) - la).abs() >= (lum(four[1]) - la).abs() { four[0] } else { four[1] }
+                if (lum(four[0]) - la).abs() >= (lum(four[1]) - la).abs() {
+                    four[0]
+                } else {
+                    four[1]
+                }
             }
         }
     }
@@ -421,9 +429,16 @@ mod tests {
         assert_eq!(dark.mix_with(), 0xffffff, "深底皮肤掺白");
         let mut light = glass_skin();
         light.win = 0xf2f3f5;
-        assert_eq!(light.mix_with(), 0x0a0a0a, "浅底皮肤掺黑——只能有一支，由底决定");
+        assert_eq!(
+            light.mix_with(),
+            0x0a0a0a,
+            "浅底皮肤掺黑——只能有一支，由底决定"
+        );
         // 阶梯必须朝同一边单调，不许有的档掺白有的档掺黑
-        let steps: Vec<u32> = [0.06, 0.12, 0.2, 0.35, 0.55].iter().map(|s| dark.tint(*s)).collect();
+        let steps: Vec<u32> = [0.06, 0.12, 0.2, 0.35, 0.55]
+            .iter()
+            .map(|s| dark.tint(*s))
+            .collect();
         for w in steps.windows(2) {
             assert!(lum(w[1]) > lum(w[0]), "两档算出同一个色或方向反了");
         }
@@ -434,7 +449,10 @@ mod tests {
         let sk = glass_skin();
         let base = sk.accent(AccentRole::Base);
         assert_ne!(sk.accent(AccentRole::Deep), base);
-        assert!(lum(sk.accent(AccentRole::Deep)) < lum(base), "只许更深：没有比主题色更亮那一档");
+        assert!(
+            lum(sk.accent(AccentRole::Deep)) < lum(base),
+            "只许更深：没有比主题色更亮那一档"
+        );
         assert!(lum(sk.accent(AccentRole::OnAccent)) < lum(base));
     }
 
@@ -442,7 +460,12 @@ mod tests {
     fn state_roles_are_opaque_colors() {
         let sk = glass_skin();
         // 按下是换底不是叠层：PaintSpec 里没有 alpha，这一档必须是实色
-        for r in [StateRole::Hover, StateRole::Pressed, StateRole::Selected, StateRole::Focus] {
+        for r in [
+            StateRole::Hover,
+            StateRole::Pressed,
+            StateRole::Selected,
+            StateRole::Focus,
+        ] {
             assert_ne!(sk.state(r), 0);
         }
     }

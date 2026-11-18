@@ -15,15 +15,19 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Orderin
 use std::sync::{Mutex, OnceLock};
 
 use crate::ui::tokens::Tokens;
-use crate::{appicon, glass, job, scan, theme, Rgba, THUMB_TIER};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use crate::{Rgba, THUMB_TIER, appicon, glass, job, scan};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
 
 const CLASS: &str = "XseeRefLine";
 /// 某张的缩略图回来了（wparam = 编号）
@@ -120,8 +124,6 @@ struct Hang {
 
 #[derive(Clone, Copy)]
 struct Pal {
-    /// 卡片那一圈灰边：和主界面缩略图的静止边同一支
-    edge: u32,
     rope: u32,
     rope_lo: u32,
 }
@@ -263,16 +265,19 @@ pub fn dock_off() {
 }
 
 fn pw(s: &str) -> &'static [u16] {
-    Box::leak(s.encode_utf16().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
+    Box::leak(
+        s.encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+            .into_boxed_slice(),
+    )
 }
 
-fn pal_of(dpi: i32) -> Pal {
-    let th = theme::Theme::new(&theme::default_name(), "", dpi as f64 / 96.0);
-    let gp = glass::pal(&th.skin);
+fn pal_of(_dpi: i32) -> Pal {
     // 绳子那两道照它原值：主体白 0.55，下面一道黑 22% 投影。这两笔按覆盖率合成着画，
     // 所以 alpha 那一字节就是这道自己的不透明度，颜色不再预先乘过。
+    // 不跟皮肤走，也就不必先造一份 `Theme` 出来。
     Pal {
-        edge: gp.edge,
         rope: gray8(0.55),
         rope_lo: 56 << 24,
     }
@@ -312,7 +317,12 @@ fn open(mon: HMONITOR) {
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     unsafe {
         if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            mi.rcMonitor = RECT { left: 0, top: 0, right: 1280, bottom: 1024 };
+            mi.rcMonitor = RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 1024,
+            };
         }
         register();
         let m = mi.rcMonitor;
@@ -339,11 +349,24 @@ fn open(mon: HMONITOR) {
         WIN.store(hwnd.0 as isize, Ordering::SeqCst);
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
         let h = panel_h(dpi);
-        let _ = SetWindowPos(hwnd, None, m.left, m.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            m.left,
+            m.top,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         *st().lock().unwrap() = Some(Line {
             items: Vec::new(),
             mon: m,
-            rc: RECT { left: 0, top: 0, right: w, bottom: h },
+            rc: RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
             dpi,
             reveal: 0.0,
             shown: false,
@@ -414,7 +437,9 @@ fn add(path: &str) -> bool {
 /// 后台把这张的缩略图拿回来：先读主界面那一档缓存，命中就一次原图都不开
 fn fetch(id: usize, path: &str) {
     job::init_com();
-    let Ok(t) = job::make(path, THUMB_TIER.0, THUMB_TIER.1) else { return };
+    let Ok(t) = job::make(path, THUMB_TIER.0, THUMB_TIER.1) else {
+        return;
+    };
     {
         let mut g = st().lock().unwrap();
         let Some(l) = g.as_mut() else { return };
@@ -445,7 +470,11 @@ fn anchor_at(k: f64, ww: f64, rank: usize) -> f64 {
 /// 绳在横坐标 x 那一点垂到多高
 fn rope_at(k: f64, ww: f64, x: f64) -> f64 {
     let sag = (30.0 * k).min(ww * 0.018);
-    let t = if ww <= 0.0 { 0.0 } else { (x / ww).clamp(0.0, 1.0) };
+    let t = if ww <= 0.0 {
+        0.0
+    } else {
+        (x / ww).clamp(0.0, 1.0)
+    };
     ROPE_TOP * k + 4.0 * sag * t * (1.0 - t)
 }
 
@@ -490,7 +519,10 @@ fn hide(hwnd: HWND) {
 fn busy(l: &Line) -> bool {
     // 拖着那张在小窗里，这一条不用为它再来帧
     l.shown
-        && (l.reveal < 1.0 || l.items.iter().any(|i| i.moving() || (i.hov > 0.0 && i.hov < 1.0)))
+        && (l.reveal < 1.0
+            || l.items
+                .iter()
+                .any(|i| i.moving() || (i.hov > 0.0 && i.hov < 1.0)))
 }
 
 impl Hang {
@@ -521,8 +553,11 @@ unsafe fn tick(hwnd: HWND) {
         };
         let mut pt = POINT::default();
         let got = GetCursorPos(&mut pt).is_ok();
-        let in_mon =
-            got && pt.x >= l.mon.left && pt.x < l.mon.right && pt.y >= l.mon.top && pt.y < l.mon.bottom;
+        let in_mon = got
+            && pt.x >= l.mon.left
+            && pt.x < l.mon.right
+            && pt.y >= l.mon.top
+            && pt.y < l.mon.bottom;
         let bottom = l.mon.top + (l.rc.bottom - l.rc.top);
         let mut act = Act::Stay;
         let mut redraw = false;
@@ -685,7 +720,13 @@ unsafe fn bake(k: f64, _pal: &Pal, rgba: &Rgba, tilt: f64) -> Option<Sprite> {
         let t = (x - pin.left) as f64 / ((pin.right - pin.left).max(1)) as f64;
         let col = gray8(ramp_at(&ramp, t));
         for y in pin.top..pin.bottom {
-            let cov = rr_cov((x - pin.left) as f64, (y - pin.top) as f64, pinw as f64, pinh as f64, (PIN_R * k).max(1.0));
+            let cov = rr_cov(
+                (x - pin.left) as f64,
+                (y - pin.top) as f64,
+                pinw as f64,
+                pinh as f64,
+                (PIN_R * k).max(1.0),
+            );
             put_cov(p, sw, sh, x, y, col, cov);
         }
     }
@@ -744,7 +785,8 @@ pub(crate) unsafe fn card_flat(rgba: &Rgba, pw: i32, ph: i32, k: f64) -> Option<
     let _ = GdiFlush();
     // 先把像素读走再删位图：节 DIB 的那块内存是跟着位图对象一起还的，
     // 删完再读就是踩已释放的地盘（这里原先直接段错误）。
-    let mut out = std::slice::from_raw_parts(dbits as *const u32, (pw as usize) * (ph as usize)).to_vec();
+    let mut out =
+        std::slice::from_raw_parts(dbits as *const u32, (pw as usize) * (ph as usize)).to_vec();
     let _ = SelectObject(sm, keep_s);
     let _ = SelectObject(dm, keep_d);
     let _ = DeleteDC(sm);
@@ -754,7 +796,12 @@ pub(crate) unsafe fn card_flat(rgba: &Rgba, pw: i32, ph: i32, k: f64) -> Option<
     let _ = ReleaseDC(None, screen);
     // GDI 那一路写出来的 alpha 是 0，先钉回不透，再按圆角把边上的衰减乘下去
     let p = out.as_mut_ptr();
-    let card = RECT { left: 0, top: 0, right: pw, bottom: ph };
+    let card = RECT {
+        left: 0,
+        top: 0,
+        right: pw,
+        bottom: ph,
+    };
     opaque(p, pw, ph, &card);
     let rad = Tokens::new(k).radius(ph);
     cut(p, pw, ph, &card, rad);
@@ -871,7 +918,10 @@ unsafe fn blit(
     let (minx, miny, maxx, maxy) = bounds(sp, px, py, deg, sc);
     let (s, c) = deg.to_radians().sin_cos();
     let (x0, y0) = (minx.floor().max(0.0) as i32, miny.floor().max(0.0) as i32);
-    let (x1, y1) = (maxx.ceil().min(dw as f64) as i32, maxy.ceil().min(dh as f64) as i32);
+    let (x1, y1) = (
+        maxx.ceil().min(dw as f64) as i32,
+        maxy.ceil().min(dh as f64) as i32,
+    );
     let fa = (fade * 255.0).round() as u32;
     for y in y0..y1 {
         for x in x0..x1 {
@@ -887,7 +937,10 @@ unsafe fn blit(
             let fy = (uy - 0.5).max(0.0).floor() as i32;
             let x2 = (fx + 1).min(sp.w - 1);
             let y2 = (fy + 1).min(sp.h - 1);
-            let (tx, ty) = ((ux - 0.5 - fx as f64).clamp(0.0, 1.0), (uy - 0.5 - fy as f64).clamp(0.0, 1.0));
+            let (tx, ty) = (
+                (ux - 0.5 - fx as f64).clamp(0.0, 1.0),
+                (uy - 0.5 - fy as f64).clamp(0.0, 1.0),
+            );
             let at = |cx: i32, cy: i32| sp.px[(cy as usize * sp.w as usize + cx as usize) as usize];
             let (a, b, d, e) = (at(fx, fy), at(x2, fy), at(fx, y2), at(x2, y2));
             let mut src = 0u32;
@@ -986,7 +1039,12 @@ unsafe fn drag_present(sp: &Sprite, fade: f64, x: i32, y: i32) {
         return;
     };
     let d = bits as *mut u32;
-    for (i, &s) in sp.px.iter().enumerate().take((sp.w as usize) * (sp.h as usize)) {
+    for (i, &s) in sp
+        .px
+        .iter()
+        .enumerate()
+        .take((sp.w as usize) * (sp.h as usize))
+    {
         *d.add(i) = scale_px(s, fade);
     }
     let mem = CreateCompatibleDC(Some(screen));
@@ -1000,7 +1058,17 @@ unsafe fn drag_present(sp: &Sprite, fade: f64, x: i32, y: i32) {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    let ok = UpdateLayeredWindow(hwnd, Some(screen), Some(&pos), Some(&size), Some(mem), Some(&src), COLORREF(0), Some(&bf), ULW_ALPHA);
+    let ok = UpdateLayeredWindow(
+        hwnd,
+        Some(screen),
+        Some(&pos),
+        Some(&size),
+        Some(mem),
+        Some(&src),
+        COLORREF(0),
+        Some(&bf),
+        ULW_ALPHA,
+    );
     let _ = DeleteDC(mem);
     let _ = DeleteObject(HGDIOBJ(bmp.0));
     let _ = ReleaseDC(None, screen);
@@ -1018,12 +1086,23 @@ fn scale_px(p: u32, fade: f64) -> u32 {
         return p;
     }
     let m = |v: u32| ((v as f64 * fade).round() as u32).min(255);
-    (m((p >> 24) & 0xff) << 24) | (m((p >> 16) & 0xff) << 16) | (m((p >> 8) & 0xff) << 8) | m(p & 0xff)
+    (m((p >> 24) & 0xff) << 24)
+        | (m((p >> 16) & 0xff) << 16)
+        | (m((p >> 8) & 0xff) << 8)
+        | m(p & 0xff)
 }
 
 unsafe fn drag_move(x: i32, y: i32) {
     if let Some(h) = dwin() {
-        let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(
+            h,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -1059,7 +1138,12 @@ unsafe fn push(hwnd: HWND) {
     if w <= 0 || h <= 0 {
         return;
     }
-    l.rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    l.rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
     if !ensure_surf(l, w, h) {
         return;
     }
@@ -1104,7 +1188,13 @@ unsafe fn push(hwnd: HWND) {
     {
         let blur = 1.2 * k;
         // 那道 blur 用五个采样近似：把窄条分别挪 -2σ…2σ 各盖一次，按高斯权重合起来
-        const TAPS: [(f64, f64); 5] = [(0.06, -2.0), (0.24, -1.0), (0.4, 0.0), (0.24, 1.0), (0.06, 2.0)];
+        const TAPS: [(f64, f64); 5] = [
+            (0.06, -2.0),
+            (0.24, -1.0),
+            (0.4, 0.0),
+            (0.24, 1.0),
+            (0.06, 2.0),
+        ];
         for x in 0..w {
             let yc = rope_at(k, ww, x as f64) + off;
             let y0 = (yc - 4.0 * k).floor() as i32;
@@ -1238,7 +1328,12 @@ unsafe fn cut(px: *mut u32, w: i32, h: i32, r: &RECT, rad: i32) {
             if cov >= 0.999 {
                 continue;
             }
-            for (dx, dy) in [(x, y), (rw - 1 - x, y), (x, rh - 1 - y), (rw - 1 - x, rh - 1 - y)] {
+            for (dx, dy) in [
+                (x, y),
+                (rw - 1 - x, y),
+                (x, rh - 1 - y),
+                (rw - 1 - x, rh - 1 - y),
+            ] {
                 fade(px, w, h, r.left + dx, r.top + dy, cov);
             }
         }
@@ -1269,7 +1364,15 @@ unsafe fn ring(px: *mut u32, w: i32, h: i32, r: &RECT, rad: i32, top: u32, bot: 
                     let b = (bot >> sh) & 0xff;
                     (a as f64 * (1.0 - t) + b as f64 * t).round() as u32
                 };
-                put_cov(px, w, h, r.left + x, r.top + y, (ch(16) << 16) | (ch(8) << 8) | ch(0), cov);
+                put_cov(
+                    px,
+                    w,
+                    h,
+                    r.left + x,
+                    r.top + y,
+                    (ch(16) << 16) | (ch(8) << 8) | ch(0),
+                    cov,
+                );
             }
         }
     }
@@ -1346,7 +1449,11 @@ fn card_at(l: &Line, x: i32, y: i32) -> Option<usize> {
         let ax = anchor_at(k, ww, n - 1 - i);
         let ay = rope_at(k, ww, ax) + off + it.drop;
         let (l0, t0) = (ax - sp.ax, ay - sp.ay);
-        if (x as f64) >= l0 && (x as f64) < l0 + sp.w as f64 && (y as f64) >= t0 && (y as f64) < t0 + sp.h as f64 {
+        if (x as f64) >= l0
+            && (x as f64) < l0 + sp.w as f64
+            && (y as f64) >= t0
+            && (y as f64) < t0 + sp.h as f64
+        {
             return Some(it.id);
         }
     }
@@ -1380,7 +1487,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     let mut mi = MONITORINFO::default();
                     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                    if GetMonitorInfoW(m, &mut mi).as_bool() { mi.rcMonitor } else { l.mon }
+                    if GetMonitorInfoW(m, &mut mi).as_bool() {
+                        mi.rcMonitor
+                    } else {
+                        l.mon
+                    }
                 };
                 for it in l.items.iter_mut() {
                     it.spr = None;
@@ -1420,10 +1531,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             let id = st().lock().unwrap().as_ref().and_then(|l| card_at(l, x, y));
             let sp = id.and_then(|id| {
-                st().lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|l| l.items.iter().find(|i| i.id == id).and_then(|i| i.spr.clone()))
+                st().lock().unwrap().as_ref().and_then(|l| {
+                    l.items
+                        .iter()
+                        .find(|i| i.id == id)
+                        .and_then(|i| i.spr.clone())
+                })
             });
             if let (Some(id), Some(sp)) = (id, sp) {
                 // 按住的那一张交给一扇只装它自己的小窗：以前这里是把整条撑满整屏，

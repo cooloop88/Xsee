@@ -7,7 +7,6 @@
 //!
 //! 问不到就返回 None，调用方保持原样：没开资源管理器时本来就无从跟随。
 
-use windows::core::{GUID, Interface};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     IServiceProvider,
@@ -17,6 +16,7 @@ use windows::Win32::UI::Shell::{
     IFolderView2, IShellBrowser, IShellWindows, IWebBrowser2, SID_STopLevelBrowser, SORTCOLUMN,
     ShellWindows,
 };
+use windows::core::{GUID, Interface};
 
 /// 资源管理器排序列用到的属性集（PKEY_* 都在这一族里）。
 const PKEY_SET: GUID = GUID::from_u128(0xb725_f130_47ef_101a_a5f1_02608c9eebac);

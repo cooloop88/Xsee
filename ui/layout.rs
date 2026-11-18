@@ -57,7 +57,9 @@ impl Geom {
     }
 
     pub fn w_px(&self, k: f64, fallback: f64) -> i32 {
-        self.w.map(|v| (v * k).round() as i32).unwrap_or((fallback * k).round() as i32)
+        self.w
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or((fallback * k).round() as i32)
     }
 
     pub fn h_px(&self, k: f64, fallback: i32) -> i32 {
@@ -67,7 +69,10 @@ impl Geom {
     /// 逐板圆角。`fallback` 是现状那一档（`Tokens::radius_of()`）；
     /// `0` 返回直角，其余按半高封顶（999 这种 CSS 胶囊值自然落到半高）。
     pub fn radius_px(&self, k: f64, h: i32, fallback: i32) -> i32 {
-        let r = self.radius.map(|v| (v * k).round() as i32).unwrap_or(fallback);
+        let r = self
+            .radius
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(fallback);
         if r <= 0 {
             0
         } else {
@@ -77,7 +82,9 @@ impl Geom {
 
     /// 不按高度封顶的圆角值。卡片这类内容元素由调用方自己管封顶。
     pub fn radius_raw(&self, k: f64, fallback: i32) -> i32 {
-        self.radius.map(|v| (v * k).round() as i32).unwrap_or(fallback)
+        self.radius
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(fallback)
     }
 
     pub fn stroke(&self) -> i32 {
@@ -291,7 +298,9 @@ impl SlotCfg {
     /// 设计像素。`align`：`right` 贴 `pad_r`、`center` 居中、`stretch` 拉到父右缘（扣 `pad_r`）、
     /// `fill` 拉到父右缘（不扣，板底自身用）。
     pub fn rect(&self, id: &str, parent: RECT, fallback: RECT, k: f64) -> RECT {
-        let Some(it) = self.item(id) else { return fallback };
+        let Some(it) = self.item(id) else {
+            return fallback;
+        };
         let px = |v: f64| (v * k).round() as i32;
         let mut w = it.w.map(px).unwrap_or(fallback.right - fallback.left);
         let mut h = it.h.map(px).unwrap_or(fallback.bottom - fallback.top);
@@ -321,7 +330,12 @@ impl SlotCfg {
         }
         w = w.max(1);
         h = h.max(1);
-        RECT { left, top, right: left + w, bottom: top + h }
+        RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        }
     }
 }
 
@@ -653,7 +667,10 @@ impl Layout {
                 }
             }
             "float" => {
-                g.float = Some(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+                g.float = Some(matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                ));
                 if idx < 4 {
                     self.own[idx] |= 4;
                 }
@@ -667,9 +684,14 @@ impl Layout {
     /// 没单独写过的那几格，让「改一处、四栏同一条形式」成立。宽高之类不走这里。
     pub fn settle(&mut self) {
         let (fr, fs, ff) = (self.form_radius, self.form_stroke, self.form_float);
-        for (i, g) in [&mut self.top, &mut self.bottom, &mut self.left, &mut self.right]
-            .into_iter()
-            .enumerate()
+        for (i, g) in [
+            &mut self.top,
+            &mut self.bottom,
+            &mut self.left,
+            &mut self.right,
+        ]
+        .into_iter()
+        .enumerate()
         {
             if self.own[i] & 1 == 0 {
                 if let Some(r) = fr {
@@ -716,16 +738,36 @@ impl Layout {
             g
         };
         geom_lines("top", &strip(&self.top, 0, &d.top), &d.top, &mut out);
-        geom_lines("bottom", &strip(&self.bottom, 1, &d.bottom), &d.bottom, &mut out);
+        geom_lines(
+            "bottom",
+            &strip(&self.bottom, 1, &d.bottom),
+            &d.bottom,
+            &mut out,
+        );
         geom_lines("left", &strip(&self.left, 2, &d.left), &d.left, &mut out);
-        geom_lines("right", &strip(&self.right, 3, &d.right), &d.right, &mut out);
+        geom_lines(
+            "right",
+            &strip(&self.right, 3, &d.right),
+            &d.right,
+            &mut out,
+        );
         geom_lines("center", &self.center, &d.center, &mut out);
         num_line("L.left.tree_w", self.tree_w, d.tree_w, &mut out);
-        num_line("L.left.tree_radius", self.tree_radius, d.tree_radius, &mut out);
+        num_line(
+            "L.left.tree_radius",
+            self.tree_radius,
+            d.tree_radius,
+            &mut out,
+        );
         num_line("L.left.open_min", self.open_min, d.open_min, &mut out);
         num_line("L.right.tabs_h", self.tabs_h, d.tabs_h, &mut out);
         num_line("L.right.min_w", self.right_min, d.right_min, &mut out);
-        num_line("L.right.collapse_at", self.collapse_at, d.collapse_at, &mut out);
+        num_line(
+            "L.right.collapse_at",
+            self.collapse_at,
+            d.collapse_at,
+            &mut out,
+        );
         num_line("L.right.page_gap", self.page_gap, d.page_gap, &mut out);
         num_line("L.right.grip", self.grip, d.grip, &mut out);
         num_line("L.bottom.min_w", self.dock_min, d.dock_min, &mut out);
@@ -794,10 +836,15 @@ impl Layout {
         let bar_h = self.top.h_px(k, i.bar_h);
         let dock_h = self.bottom.h_px(k, i.bar_h);
         let wall_t = rc.top + e_t + bar_h + g_t;
-        let wall_b = (rc.bottom - e_b - dock_h - g_b)
-            .max(wall_t + px(self.grid_min_h.unwrap_or(60.0)));
+        let wall_b =
+            (rc.bottom - e_b - dock_h - g_b).max(wall_t + px(self.grid_min_h.unwrap_or(60.0)));
         // 顶条胶囊也成槽：稿子 A 把它钉在网格左缘（x=92），B 是通栏（x=0 + stretch）。
-        let pill = self.slots.top.rect("pill", rc, self.pill_rect(rc, k, e_t, bar_h, i.pill_need), k);
+        let pill = self.slots.top.rect(
+            "pill",
+            rc,
+            self.pill_rect(rc, k, e_t, bar_h, i.pill_need),
+            k,
+        );
 
         let left_w = self.left.w_px(k, 56.0);
         let rail_open = i.rail_open.max(px(self.open_min.unwrap_or(118.0)));
@@ -826,7 +873,12 @@ impl Layout {
                 bottom: wall_b,
             }
         } else {
-            RECT { left: insp_r, top: wall_t, right: insp_r, bottom: wall_t }
+            RECT {
+                left: insp_r,
+                top: wall_t,
+                right: insp_r,
+                bottom: wall_t,
+            }
         };
         // 右栏本体也成槽：稿子 A `right:16 top:80 bottom:16 width:346`，
         // B `right:0 top:52 bottom:44 width:360`，一并由皮肤给。
@@ -843,7 +895,12 @@ impl Layout {
                 bottom: insp.bottom - in_r,
             }
         } else {
-            RECT { left: insp.left, top: insp.top, right: insp.left, bottom: insp.top }
+            RECT {
+                left: insp.left,
+                top: insp.top,
+                right: insp.left,
+                bottom: insp.top,
+            }
         };
         // 页内容也成槽：稿子 A `.body{padding:16px 18px}`、B/依据版 `.body{padding:18px 20px}`。
         // 不写这个槽时仍按页签高 + 页缝推，老皮肤一个像素不变；写了 `y/bottom/x` 就按文件摆，
@@ -851,17 +908,28 @@ impl Layout {
         let page = match self.slots.right.item("body") {
             Some(_) => {
                 let p = self.slots.right.rect("body", insp, page, k);
-                RECT { top: p.top + i.page_dy, bottom: p.bottom + i.page_dy, ..p }
+                RECT {
+                    top: p.top + i.page_dy,
+                    bottom: p.bottom + i.page_dy,
+                    ..p
+                }
             }
-            None => RECT { top: page.top + i.page_dy, bottom: page.bottom + i.page_dy, ..page },
+            None => RECT {
+                top: page.top + i.page_dy,
+                bottom: page.bottom + i.page_dy,
+                ..page
+            },
         };
 
         let dock_bottom = rc.bottom - e_b;
-        let room = (rc.right - rc.left - e_b * 2)
-            .max(px(self.dock_min.unwrap_or(240.0)));
+        let room = (rc.right - rc.left - e_b * 2).max(px(self.dock_min.unwrap_or(240.0)));
         // 皮肤显式给了 `bottom.w` 就以它为准（通栏底条用得上）；缺省仍走量宽结果，
         // 老皮肤与默认布局的「按内容量居中」一个像素都不动。
-        let auto_w = if i.dock_w > 0 { i.dock_w } else { self.bottom.w_px(k, 650.0) };
+        let auto_w = if i.dock_w > 0 {
+            i.dock_w
+        } else {
+            self.bottom.w_px(k, 650.0)
+        };
         let dock_w = match self.bottom.w {
             Some(_) => self.bottom.w_px(k, 650.0),
             None => auto_w,
@@ -909,7 +977,12 @@ impl Layout {
                 bottom: (wall_t + want).min(wall_b),
             }
         } else {
-            RECT { left: rc.left, top: wall_t, right: rc.left, bottom: wall_t }
+            RECT {
+                left: rc.left,
+                top: wall_t,
+                right: rc.left,
+                bottom: wall_t,
+            }
         };
 
         let grip = px(self.grip.unwrap_or(6.0));
@@ -921,7 +994,12 @@ impl Layout {
                 bottom: insp.bottom,
             }
         } else {
-            RECT { left: insp.left, top: insp.top, right: insp.left, bottom: insp.top }
+            RECT {
+                left: insp.left,
+                top: insp.top,
+                right: insp.left,
+                bottom: insp.top,
+            }
         };
 
         ZoneOut {
@@ -948,22 +1026,32 @@ impl Layout {
         match self.tree_radius {
             Some(v) => {
                 let r = (v * k).round() as i32;
-                if r <= 0 { 0 } else { r.min((h / 2).max(0)).max(1) }
+                if r <= 0 {
+                    0
+                } else {
+                    r.min((h / 2).max(0)).max(1)
+                }
             }
             None => self.left.radius_px(k, h, fallback),
         }
     }
 
     pub fn card_w_px(&self, k: f64, fallback: i32) -> i32 {
-        self.card_w.map(|v| (v * k).round() as i32).unwrap_or(fallback)
+        self.card_w
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(fallback)
     }
 
     pub fn card_h_px(&self, k: f64, fallback: i32) -> i32 {
-        self.card_h.map(|v| (v * k).round() as i32).unwrap_or(fallback)
+        self.card_h
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(fallback)
     }
 
     pub fn card_gap_px(&self, k: f64, fallback: i32) -> i32 {
-        self.card_gap.map(|v| (v * k).round() as i32).unwrap_or(fallback)
+        self.card_gap
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(fallback)
     }
 }
 
@@ -1186,25 +1274,46 @@ fn fmt_num(v: f64) -> String {
 
 fn geom_lines(name: &str, g: &Geom, d: &Geom, out: &mut String) {
     if g.w != d.w {
-        out.push_str(&format!("L.{name}.w={}\n", g.w.map(fmt_num).unwrap_or_else(|| "auto".into())));
+        out.push_str(&format!(
+            "L.{name}.w={}\n",
+            g.w.map(fmt_num).unwrap_or_else(|| "auto".into())
+        ));
     }
     if g.h != d.h {
-        out.push_str(&format!("L.{name}.h={}\n", g.h.map(fmt_num).unwrap_or_else(|| "auto".into())));
+        out.push_str(&format!(
+            "L.{name}.h={}\n",
+            g.h.map(fmt_num).unwrap_or_else(|| "auto".into())
+        ));
     }
     if g.gap != d.gap {
-        out.push_str(&format!("L.{name}.gap={}\n", g.gap.map(fmt_num).unwrap_or_else(|| "auto".into())));
+        out.push_str(&format!(
+            "L.{name}.gap={}\n",
+            g.gap.map(fmt_num).unwrap_or_else(|| "auto".into())
+        ));
     }
     if g.edge != d.edge {
-        out.push_str(&format!("L.{name}.edge={}\n", g.edge.map(fmt_num).unwrap_or_else(|| "auto".into())));
+        out.push_str(&format!(
+            "L.{name}.edge={}\n",
+            g.edge.map(fmt_num).unwrap_or_else(|| "auto".into())
+        ));
     }
     if g.inner != d.inner {
-        out.push_str(&format!("L.{name}.inner={}\n", g.inner.map(fmt_num).unwrap_or_else(|| "auto".into())));
+        out.push_str(&format!(
+            "L.{name}.inner={}\n",
+            g.inner.map(fmt_num).unwrap_or_else(|| "auto".into())
+        ));
     }
     if g.radius != d.radius {
-        out.push_str(&format!("L.{name}.radius={}\n", g.radius.map(fmt_num).unwrap_or_else(|| "auto".into())));
+        out.push_str(&format!(
+            "L.{name}.radius={}\n",
+            g.radius.map(fmt_num).unwrap_or_else(|| "auto".into())
+        ));
     }
     if g.stroke != d.stroke {
-        out.push_str(&format!("L.{name}.stroke={}\n", g.stroke.unwrap_or(DEFAULT_STROKE)));
+        out.push_str(&format!(
+            "L.{name}.stroke={}\n",
+            g.stroke.unwrap_or(DEFAULT_STROKE)
+        ));
     }
     if g.float != d.float {
         out.push_str(&format!("L.{name}.float={}\n", u8::from(g.float())));
@@ -1254,37 +1363,82 @@ mod tests {
         let zl = rc.left + m;
         let zr = (rc.right - px(160.0)).max(zl + px(240.0));
         let cap_w = px(940.0);
-        let want = if i.pill_need > 0 { i.pill_need.min(cap_w) } else { cap_w };
+        let want = if i.pill_need > 0 {
+            i.pill_need.min(cap_w)
+        } else {
+            cap_w
+        };
         let pill_w = want.max(px(300.0)).min(zr - zl);
-        let pl = (rc.left + ((rc.right - rc.left) - pill_w) / 2).min(zr - pill_w).max(zl);
-        let pill = RECT { left: pl, top: rc.top + m, right: pl + pill_w, bottom: rc.top + m + bar_h };
+        let pl = (rc.left + ((rc.right - rc.left) - pill_w) / 2)
+            .min(zr - pill_w)
+            .max(zl);
+        let pill = RECT {
+            left: pl,
+            top: rc.top + m,
+            right: pl + pill_w,
+            bottom: rc.top + m + bar_h,
+        };
 
         let left_w = px(56.0);
         let rail_w = left_w + (((i.rail_open - left_w).max(0)) as f64 * ease_rail(i.rail_t)) as i32;
-        let rail = RECT { left: rc.left + m, top: wall_t, right: rc.left + m + rail_w, bottom: wall_b };
+        let rail = RECT {
+            left: rc.left + m,
+            top: wall_t,
+            right: rc.left + m + rail_w,
+            bottom: wall_b,
+        };
 
         let half = (rc.right - rc.left) / 2;
-        let base_w = if i.org_w >= px(170.0) { i.org_w.min(half) } else { px(286.0).min(half) };
+        let base_w = if i.org_w >= px(170.0) {
+            i.org_w.min(half)
+        } else {
+            px(286.0).min(half)
+        };
         let insp_w = (base_w as f64 * ease_rail(i.insp_t)).round() as i32;
         let insp_r = rc.right - m;
         let insp = if i.any_page && insp_w >= px(24.0) {
-            RECT { left: insp_r - insp_w, top: wall_t, right: insp_r, bottom: wall_b }
+            RECT {
+                left: insp_r - insp_w,
+                top: wall_t,
+                right: insp_r,
+                bottom: wall_b,
+            }
         } else {
-            RECT { left: insp_r, top: wall_t, right: insp_r, bottom: wall_t }
+            RECT {
+                left: insp_r,
+                top: wall_t,
+                right: insp_r,
+                bottom: wall_t,
+            }
         };
         let tabs_h = Layout::default().tabs_h_px(k);
         let page_top = insp.top + m + tabs_h + px(6.0);
         let page = if i.any_page {
-            RECT { left: insp.left + m, top: page_top + i.page_dy, right: insp.right - m, bottom: insp.bottom - m }
+            RECT {
+                left: insp.left + m,
+                top: page_top + i.page_dy,
+                right: insp.right - m,
+                bottom: insp.bottom - m,
+            }
         } else {
-            RECT { left: insp.left, top: insp.top, right: insp.left, bottom: insp.top }
+            RECT {
+                left: insp.left,
+                top: insp.top,
+                right: insp.left,
+                bottom: insp.top,
+            }
         };
 
         let dock_bottom = rc.bottom - m;
         let room = (rc.right - rc.left - m * 2).max(px(240.0));
         let dock_w = if i.dock_w > 0 { i.dock_w } else { px(650.0) }.clamp(px(240.0), room);
         let dock_left = rc.left + ((rc.right - rc.left) - dock_w) / 2;
-        let dock = RECT { left: dock_left, top: dock_bottom - bar_h, right: dock_left + dock_w, bottom: dock_bottom };
+        let dock = RECT {
+            left: dock_left,
+            top: dock_bottom - bar_h,
+            right: dock_left + dock_w,
+            bottom: dock_bottom,
+        };
 
         let wall_r = if i.any_page {
             (insp_r - base_w - m).max(rc.left + px(140.0))
@@ -1309,23 +1463,61 @@ mod tests {
         let tree = if i.tree_on {
             let want = px(32.0) + i.tree_rows * i.row + px(9.0);
             let tl = rc.left + m + left_w + m;
-            RECT { left: tl, top: wall_t, right: tl + px(236.0), bottom: (wall_t + want).min(wall_b) }
+            RECT {
+                left: tl,
+                top: wall_t,
+                right: tl + px(236.0),
+                bottom: (wall_t + want).min(wall_b),
+            }
         } else {
-            RECT { left: rc.left, top: wall_t, right: rc.left, bottom: wall_t }
+            RECT {
+                left: rc.left,
+                top: wall_t,
+                right: rc.left,
+                bottom: wall_t,
+            }
         };
         let spo = if i.any_page {
-            RECT { left: insp.left - px(6.0), top: insp.top, right: insp.left + px(6.0), bottom: insp.bottom }
+            RECT {
+                left: insp.left - px(6.0),
+                top: insp.top,
+                right: insp.left + px(6.0),
+                bottom: insp.bottom,
+            }
         } else {
-            RECT { left: insp.left, top: insp.top, right: insp.left, bottom: insp.top }
+            RECT {
+                left: insp.left,
+                top: insp.top,
+                right: insp.left,
+                bottom: insp.top,
+            }
         };
-        ZoneOut { pill, rail, insp, tree, grid, gsb, dock, page, spo, wall_t, wall_b, wall_r }
+        ZoneOut {
+            pill,
+            rail,
+            insp,
+            tree,
+            grid,
+            gsb,
+            dock,
+            page,
+            spo,
+            wall_t,
+            wall_b,
+            wall_r,
+        }
     }
 
     #[test]
     fn default_geometry_matches_legacy() {
         for &(w, h) in &[(1280, 800), (1600, 1000), (900, 600)] {
             for &k in &[1.0, 1.25, 1.5, 2.0] {
-                let rc = RECT { left: 0, top: 0, right: (w as f64 * k) as i32, bottom: (h as f64 * k) as i32 };
+                let rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: (w as f64 * k) as i32,
+                    bottom: (h as f64 * k) as i32,
+                };
                 let mut i = zi(k);
                 i.org_w = (286.0 * k).round() as i32;
                 i.dock_w = (650.0 * k).round() as i32;
@@ -1342,7 +1534,11 @@ mod tests {
         let l = Layout::default();
         assert_eq!(l.left.gap_px(1.0, 12), 12);
         assert_eq!(l.left.radius_px(1.0, 56, 10), 10);
-        let mut g = Geom { gap: Some(0.0), radius: Some(0.0), ..Default::default() };
+        let mut g = Geom {
+            gap: Some(0.0),
+            radius: Some(0.0),
+            ..Default::default()
+        };
         assert_eq!(g.gap_px(1.0, 12), 0);
         assert_eq!(g.radius_px(1.0, 56, 10), 0);
         g.radius = Some(999.0);
@@ -1353,7 +1549,12 @@ mod tests {
 
     #[test]
     fn zero_gap_connects_panels() {
-        let rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
         let mut i = zi(1.0);
         i.org_w = 286;
         i.dock_w = 650;
@@ -1374,7 +1575,12 @@ mod tests {
     /// 通栏底条靠 `bottom.w`：皮肤显式给宽时盖过量宽结果；不写就还是量宽居中。
     #[test]
     fn explicit_bottom_width_wins_over_measured() {
-        let rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
         let i = zi(1.0);
         let mut l = Layout::default();
         assert!(l.set("L.bottom.w", "4096"));
@@ -1460,10 +1666,30 @@ mod tests {
     fn split_places_top_row_like_legacy() {
         let defaults = ["addr", "search", "view", "zoom"];
         let spec = |id: &str| match id {
-            "addr" => SlotSpec { w: 600, in_l: 0, in_r: 0, grow: 0.0 },
-            "search" => SlotSpec { w: 200, in_l: 0, in_r: 0, grow: 0.0 },
-            "view" => SlotSpec { w: 120, in_l: 3, in_r: 3, grow: 0.0 },
-            _ => SlotSpec { w: 100, in_l: 4, in_r: 4, grow: 0.0 },
+            "addr" => SlotSpec {
+                w: 600,
+                in_l: 0,
+                in_r: 0,
+                grow: 0.0,
+            },
+            "search" => SlotSpec {
+                w: 200,
+                in_l: 0,
+                in_r: 0,
+                grow: 0.0,
+            },
+            "view" => SlotSpec {
+                w: 120,
+                in_l: 3,
+                in_r: 3,
+                grow: 0.0,
+            },
+            _ => SlotSpec {
+                w: 100,
+                in_l: 4,
+                in_r: 4,
+                grow: 0.0,
+            },
         };
         let (row, span) = place_row(&[], &defaults, spec, "split", 20, 1200, 36);
         assert_eq!(span, 600 + 200 + 120 + 100 + 36 + 33 + 29);
@@ -1484,15 +1710,26 @@ mod tests {
     fn slot_order_is_a_permutation_only() {
         let defaults = ["addr", "search", "view", "zoom"];
         let order = vec!["zoom".to_string(), "addr".to_string(), "nope".to_string()];
-        assert_eq!(slot_sequence(&order, &defaults), vec!["zoom", "addr", "search", "view"]);
+        assert_eq!(
+            slot_sequence(&order, &defaults),
+            vec!["zoom", "addr", "search", "view"]
+        );
         let order = vec!["zoom".to_string(), "zoom".to_string()];
-        assert_eq!(slot_sequence(&order, &defaults), vec!["zoom", "addr", "search", "view"]);
+        assert_eq!(
+            slot_sequence(&order, &defaults),
+            vec!["zoom", "addr", "search", "view"]
+        );
     }
 
     #[test]
     fn centered_row_puts_total_in_the_middle() {
         let defaults = ["a", "b"];
-        let spec = |id: &str| SlotSpec { w: if id == "a" { 100 } else { 80 }, in_l: 0, in_r: 0, grow: 0.0 };
+        let spec = |id: &str| SlotSpec {
+            w: if id == "a" { 100 } else { 80 },
+            in_l: 0,
+            in_r: 0,
+            grow: 0.0,
+        };
         let (row, total) = place_row(&[], &defaults, spec, "center", 0, 400, 20);
         assert_eq!(total, 200);
         assert_eq!(row[0].1, 100);
@@ -1504,10 +1741,30 @@ mod tests {
     fn grow_lets_search_fill_the_middle() {
         let defaults = ["addr", "search", "view", "zoom"];
         let spec = |id: &str| match id {
-            "addr" => SlotSpec { w: 300, in_l: 0, in_r: 0, grow: 0.0 },
-            "search" => SlotSpec { w: 260, in_l: 0, in_r: 0, grow: 1.0 },
-            "view" => SlotSpec { w: 120, in_l: 0, in_r: 0, grow: 0.0 },
-            _ => SlotSpec { w: 100, in_l: 0, in_r: 0, grow: 0.0 },
+            "addr" => SlotSpec {
+                w: 300,
+                in_l: 0,
+                in_r: 0,
+                grow: 0.0,
+            },
+            "search" => SlotSpec {
+                w: 260,
+                in_l: 0,
+                in_r: 0,
+                grow: 1.0,
+            },
+            "view" => SlotSpec {
+                w: 120,
+                in_l: 0,
+                in_r: 0,
+                grow: 0.0,
+            },
+            _ => SlotSpec {
+                w: 100,
+                in_l: 0,
+                in_r: 0,
+                grow: 0.0,
+            },
         };
         let (row, span) = place_row(&[], &defaults, spec, "split", 18, 1020, 12);
         assert_eq!(span, 300 + 260 + 120 + 100 + 12 * 3);
@@ -1524,7 +1781,12 @@ mod tests {
     /// 胶囊 / 右栏槽：写了 `x/y/w/h/bottom` 就按文件摆，默认皮肤一字不动。
     #[test]
     fn slot_pill_and_insp_follow_skin() {
-        let rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
         let mut i = zi(1.0);
         i.pill_need = 940;
         i.org_w = 346;
@@ -1542,27 +1804,64 @@ mod tests {
         assert!(l.set("L.slots.top.item.pill.h", "48"));
         assert!(l.set("L.slots.right.item.insp.bottom", "16"));
         let z = l.zone_rects(rc, 1.0, &i);
-        assert_eq!(z.pill, RECT { left: 92, top: 16, right: 1032, bottom: 64 });
-        assert_eq!(z.insp, RECT { left: 918, top: 80, right: 1264, bottom: 784 });
+        assert_eq!(
+            z.pill,
+            RECT {
+                left: 92,
+                top: 16,
+                right: 1032,
+                bottom: 64
+            }
+        );
+        assert_eq!(
+            z.insp,
+            RECT {
+                left: 918,
+                top: 80,
+                right: 1264,
+                bottom: 784
+            }
+        );
         assert_eq!(z.grid, base.grid, "胶囊/右栏槽不该动网格");
     }
 
     /// 一个槽只动它自己：底坞通栏后其余版块逐字段不变。
     #[test]
     fn one_slot_moves_only_that_element() {
-        let rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
         let mut i = zi(1.0);
         i.pill_need = 940;
         let mut l = Layout::default();
         assert!(l.set("L.bottom.h", "46"));
         assert!(l.set("L.bottom.edge", "0"));
         let base = l.zone_rects(rc, 1.0, &i);
-        assert_eq!(base.dock, RECT { left: 315, top: 754, right: 965, bottom: 800 });
+        assert_eq!(
+            base.dock,
+            RECT {
+                left: 315,
+                top: 754,
+                right: 965,
+                bottom: 800
+            }
+        );
         assert!(l.set("L.slots.bottom.pad_r", "342"));
         assert!(l.set("L.slots.bottom.item.dock.x", "62"));
         assert!(l.set("L.slots.bottom.item.dock.align", "stretch"));
         let z = l.zone_rects(rc, 1.0, &i);
-        assert_eq!(z.dock, RECT { left: 62, top: 754, right: 938, bottom: 800 });
+        assert_eq!(
+            z.dock,
+            RECT {
+                left: 62,
+                top: 754,
+                right: 938,
+                bottom: 800
+            }
+        );
         assert_eq!(z.pill, base.pill);
         assert_eq!(z.insp, base.insp);
         assert_eq!(z.grid, base.grid);
@@ -1571,7 +1870,12 @@ mod tests {
     /// 页内容槽：只挪页框，右栏/网格一动不动（稿子 A `.body{padding:16 18}`）。
     #[test]
     fn body_slot_moves_only_the_page() {
-        let rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
         let mut i = zi(1.0);
         i.org_w = 346;
         let mut l = Layout::default();
@@ -1608,7 +1912,12 @@ mod tests {
     /// 通栏 `fill`：顶条板底铺满窗口，内衬只作用于栏内内容。
     #[test]
     fn fill_stretches_bar_to_window_edge() {
-        let rc = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 800,
+        };
         let i = zi(1.0);
         let mut l = Layout::default();
         assert!(l.set("L.top.w", "4096"));
@@ -1624,7 +1933,12 @@ mod tests {
     }
 
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
-        RECT { left: l, top: t, right: r, bottom: b }
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
     }
 
     #[test]

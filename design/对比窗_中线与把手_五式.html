@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Xsee 图片对比窗 · 中线与把手 · 五式</title>
+<style>
+/* ============ 口径 ============
+   本页只谈两件事：那道竖向中线（"拉动条"）和中间那颗圆把手，外加 A/B 标记。
+   预览里左半是亮照片、右半是暗照片，任何一式都得在两种底上都立得住。
+   颜色走 --acc（主题色），右上角三个色点可以换着看，对应你不同皮肤。
+   页尾有逐式对照表，标了 GDI 落地成本。
+   ============================== */
+:root{
+  --bg:#101216; --card:#171b21; --card2:#141a20; --edge:#262c35; --edge2:#323a45;
+  --ink:#dbe4ee; --ink2:#9aa7b5; --ink3:#6f7c8a;
+  --acc:#3d8bfd;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);
+  font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+body{max-width:1680px;margin:0 auto;padding:0 34px 60px}
+
+/* ---------- 顶部说明 ---------- */
+.top{padding:34px 0 10px;display:flex;align-items:flex-start;gap:40px;flex-wrap:wrap}
+.top .txt{flex:1 1 640px;min-width:520px}
+h1{font-family:Bahnschrift,"Segoe UI Semibold",sans-serif;font-size:25px;letter-spacing:.4px;
+  color:#fff;margin:0 0 14px;font-weight:700}
+.top p{font-size:13.5px;line-height:2;color:var(--ink2);margin:0 0 10px}
+.top b{color:#eef4fb}
+.top code{font-family:Consolas,monospace;font-size:12.5px;color:#a9c4e6;
+  background:#1b2027;border:1px solid #262d36;border-radius:5px;padding:1px 6px}
+
+/* 锯齿对比 */
+.aa{flex:0 0 330px;background:var(--card);border:1px solid var(--edge);border-radius:14px;
+  padding:16px 18px 14px}
+.aa h4{margin:0 0 12px;font-size:12.5px;color:var(--ink2);font-weight:600;letter-spacing:.4px}
+.aa .row{display:flex;gap:18px;align-items:flex-end}
+.aa .one{flex:1;text-align:center}
+.aa .one svg{display:block;margin:0 auto 8px}
+.aa .one span{font-size:11.5px;color:var(--ink3);font-family:Consolas,monospace}
+.aa .bad{color:#e0785c}
+
+/* ---------- 换主题色 ---------- */
+.pal{display:flex;align-items:center;gap:10px;padding:8px 0 2px}
+.pal em{font-style:normal;font-size:12px;color:var(--ink3);margin-right:2px}
+.sw{width:20px;height:20px;border-radius:50%;border:2px solid transparent;cursor:pointer;
+  padding:0;outline:0;box-shadow:0 0 0 1px rgba(255,255,255,.10) inset}
+.sw.on{border-color:#fff}
+.pal .hint{font-size:11.5px;color:var(--ink3);margin-left:8px}
+
+/* ---------- 卡片 ---------- */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;margin-top:22px}
+.card{background:var(--card);border:1px solid var(--edge);border-radius:16px;overflow:hidden;
+  cursor:pointer;transition:border-color .16s,transform .16s,background .16s}
+.card:hover{border-color:var(--edge2);background:var(--card2)}
+.card.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.card .hd{display:flex;align-items:baseline;gap:12px;padding:15px 18px 11px}
+.card .no{font-family:Bahnschrift,sans-serif;font-size:12px;font-weight:700;color:#0b0e12;
+  background:var(--acc);border-radius:6px;padding:2px 9px;line-height:1.5}
+.card h3{margin:0;font-size:14.5px;color:#fff;font-weight:600;letter-spacing:.2px}
+.card .en{font-size:11.5px;color:var(--ink3);font-family:Consolas,monospace}
+.card .pv{display:block;width:100%;height:auto;background:#0b0e12}
+.card .ft{padding:11px 18px 15px;display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--ink3)}
+.card .ft i{font-style:normal;color:var(--ink2);font-family:Consolas,monospace;font-size:11.5px}
+.card .mark{display:none;margin-left:auto;font-size:11.5px;color:var(--acc);font-family:Consolas,monospace}
+.card.on .mark{display:inline}
+
+/* ---------- 选择结果 ---------- */
+.pick{margin-top:26px;padding:14px 18px;border:1px dashed var(--edge2);border-radius:12px;
+  font-size:13px;color:var(--ink2)}
+.pick b{color:var(--acc)}
+
+/* ---------- 对照表 ---------- */
+table{margin-top:30px;width:100%;border-collapse:collapse;font-size:12.5px}
+caption{text-align:left;font-size:13px;color:var(--ink2);padding:0 0 12px;font-weight:600}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #1e242c;vertical-align:top}
+th{color:var(--ink3);font-weight:600;font-size:11.5px;letter-spacing:.4px;text-transform:uppercase}
+td{color:var(--ink2)}
+td b{color:var(--ink);font-weight:600}
+td code{font-family:Consolas,monospace;font-size:11.5px;color:#a9c4e6}
+
+/* ---------- SVG 公用 ---------- */
+.hair{stroke:rgba(255,255,255,.55);stroke-width:1;fill:none}
+.hairA{stroke:var(--acc);stroke-width:1;fill:none}
+.inksoft{stroke:rgba(255,255,255,.45);stroke-width:1;fill:none}
+.acc{stroke:var(--acc);fill:none}
+.accf{fill:var(--acc);stroke:none}
+.lbl{font-family:"Segoe UI",sans-serif;font-size:11px;fill:rgba(255,255,255,.42);letter-spacing:.5px}
+.lbl2{font-family:"Segoe UI",sans-serif;font-size:10.5px;fill:rgba(255,255,255,.30);letter-spacing:.5px}
+</style>
+</head>
+<body>
+
+<!-- 公用资源：照片底 + 柔光 -->
+<svg id="assets" width="0" height="0" style="position:absolute;left:-9999px" aria-hidden="true">
+  <defs>
+    <linearGradient id="pl" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f4e3cd"/><stop offset=".55" stop-color="#d9e6f2"/>
+      <stop offset="1" stop-color="#bcc9d6"/>
+    </linearGradient>
+    <linearGradient id="pd" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b2432"/><stop offset=".6" stop-color="#141a24"/>
+      <stop offset="1" stop-color="#0d1118"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="16"/>
+    </filter>
+  </defs>
+</svg>
+
+<div class="top">
+  <div class="txt">
+    <h1>对比窗中线与把手 · 五式</h1>
+    <p><b>先说锯齿是怎么回事。</b>把手现在是 GDI 的 <code>Ellipse()</code> + <code>CreatePen()</code> 直接画在屏幕 DC 上 —— GDI 没有抗锯齿，圆和 2px 斜线都是"一个像素要么涂满、要么空着"，所以在 125% 屏上那颗 43px 的圆，弧线就是一级一级的台阶，箭头更明显。</p>
+    <p><b>修法不动结构：</b>把手整块画在 <b>4 倍尺寸</b>的内存位图上，再用 <code>StretchBlt + HALFTONE</code> 缩回原尺寸（你项目里缩略图那条路已经在用同一套），相当于 16 次采样一次平均，弧线和箭头就顺了。半透明的式样（B）另外要走 32bpp DIB + <code>AlphaBlend</code>。</p>
+    <p><b>A/B 这次都压下去了</b>：不再做成色块胶囊，统一 11px、白 42%，只贴在中线两侧；B、E 两式干脆不要字母，只留底栏标注。</p>
+  </div>
+
+  <div class="aa">
+    <h4>锯齿示意（同一颗 Ø44 圆）</h4>
+    <div class="row">
+      <div class="one">
+        <svg width="86" height="86" viewBox="0 0 86 86">
+          <rect width="86" height="86" rx="10" fill="#1d222a"/>
+          <circle cx="43" cy="43" r="22" shape-rendering="crispEdges" fill="none"
+                  stroke="#3d8bfd" stroke-width="2"/>
+          <path d="M36 37 L30 43 L36 49 M50 37 L56 43 L50 49" shape-rendering="crispEdges"
+                fill="none" stroke="#3d8bfd" stroke-width="2"/>
+        </svg>
+        <span class="bad">现在 · 硬边</span>
+      </div>
+      <div class="one">
+        <svg width="86" height="86" viewBox="0 0 86 86">
+          <rect width="86" height="86" rx="10" fill="#1d222a"/>
+          <circle cx="43" cy="43" r="22" fill="none" stroke="#3d8bfd" stroke-width="2"/>
+          <path d="M36 37 L30 43 L36 49 M50 37 L56 43 L50 49" fill="none"
+                stroke="#3d8bfd" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>4× 超采样后</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="pal">
+  <em>主题色</em>
+  <button class="sw on" data-c="#3d8bfd" style="background:#3d8bfd" title="蓝"></button>
+  <button class="sw" data-c="#e0932f" style="background:#e0932f" title="橙"></button>
+  <button class="sw" data-c="#39a96b" style="background:#39a96b" title="绿"></button>
+  <button class="sw" data-c="#c05c8a" style="background:#c05c8a" title="紫红"></button>
+  <span class="hint">点一下换色，五式一起变 —— 也可以按你皮肤里那支主题色来核</span>
+</div>
+
+<div class="grid">
+
+  <!-- ============ A ============ -->
+  <div class="card" data-code="A" data-name="发丝点 · Hairline Dot">
+    <div class="hd"><span class="no">A</span><h3>发丝点</h3>
+      <span class="en">hairline + dot</span><span class="mark">已选</span></div>
+    <svg class="pv" viewBox="0 0 440 260" xmlns="http://www.w3.org/2000/svg">
+      <rect width="220" height="260" fill="url(#pl)"/>
+      <g filter="url(#soft)" opacity=".9">
+        <ellipse cx="66" cy="62" rx="92" ry="70" fill="#ffd7a4"/>
+        <ellipse cx="152" cy="196" rx="84" ry="62" fill="#a8d6ff"/>
+        <ellipse cx="34" cy="240" rx="70" ry="50" fill="#fff0d6"/>
+      </g>
+      <rect x="220" width="220" height="260" fill="url(#pd)"/>
+      <g filter="url(#soft)" opacity=".85">
+        <ellipse cx="300" cy="66" rx="92" ry="70" fill="#2a3d64"/>
+        <ellipse cx="404" cy="206" rx="80" ry="62" fill="#1c2a42"/>
+        <ellipse cx="252" cy="242" rx="62" ry="48" fill="#392f4c"/>
+      </g>
+      <!-- 线：1px 主题色，下面垫 1px 暗线保证亮底上也看得见 -->
+      <line x1="220.5" y1="0" x2="220.5" y2="260" stroke="rgba(0,0,0,.30)" stroke-width="2"/>
+      <line x1="220.5" y1="0" x2="220.5" y2="260" class="acc" stroke-width="1"/>
+      <!-- 把手：一颗小点 -->
+      <circle cx="220.5" cy="130" r="7" fill="rgba(0,0,0,.32)"/>
+      <circle cx="220.5" cy="130" r="4.5" class="accf"/>
+      <text class="lbl" x="204" y="134" text-anchor="end">A</text>
+      <text class="lbl" x="237" y="134">B</text>
+    </svg>
+    <div class="ft"><span>线 <i>1px 主题色（垫 1px 暗线）</i></span>
+      <span>把手 <i>Ø9 实心点</i></span><span>A/B <i>11px / 白 42%</i></span></div>
+  </div>
+
+  <!-- ============ B ============ -->
+  <div class="card" data-code="B" data-name="玻璃环 · Frosted Ring">
+    <div class="hd"><span class="no">B</span><h3>玻璃环</h3>
+      <span class="en">frosted disc</span><span class="mark">已选</span></div>
+    <svg class="pv" viewBox="0 0 440 260" xmlns="http://www.w3.org/2000/svg">
+      <rect width="220" height="260" fill="url(#pl)"/>
+      <g filter="url(#soft)" opacity=".9">
+        <ellipse cx="66" cy="62" rx="92" ry="70" fill="#ffd7a4"/>
+        <ellipse cx="152" cy="196" rx="84" ry="62" fill="#a8d6ff"/>
+        <ellipse cx="34" cy="240" rx="70" ry="50" fill="#fff0d6"/>
+      </g>
+      <rect x="220" width="220" height="260" fill="url(#pd)"/>
+      <g filter="url(#soft)" opacity=".85">
+        <ellipse cx="300" cy="66" rx="92" ry="70" fill="#2a3d64"/>
+        <ellipse cx="404" cy="206" rx="80" ry="62" fill="#1c2a42"/>
+        <ellipse cx="252" cy="242" rx="62" ry="48" fill="#392f4c"/>
+      </g>
+      <line x1="220.5" y1="0" x2="220.5" y2="260" class="inksoft"/>
+      <!-- 玻璃盘：半透明白 + 一圈主题色细环 + 中央分隔竖线 -->
+      <circle cx="220.5" cy="130" r="21" fill="rgba(255,255,255,.13)"/>
+      <circle cx="220.5" cy="130" r="21" fill="none" stroke="rgba(255,255,255,.38)" stroke-width="1"/>
+      <circle cx="220.5" cy="130" r="19.5" class="acc" stroke-width="1.25"/>
+      <line x1="220.5" y1="118" x2="220.5" y2="142" stroke="rgba(255,255,255,.55)" stroke-width="1"/>
+    </svg>
+    <div class="ft"><span>线 <i>1px 白 45%</i></span>
+      <span>把手 <i>Ø42 玻璃盘 + 1.25px 环</i></span><span>A/B <i>不做字母</i></span></div>
+  </div>
+
+  <!-- ============ C ============ -->
+  <div class="card" data-code="C" data-name="竖药丸 · Pill Grip（已选）">
+    <div class="hd"><span class="no">C</span><h3>竖药丸</h3>
+      <span class="en">pill grip · 主题色加强版</span><span class="mark">已选</span></div>
+    <svg class="pv" viewBox="0 0 440 260" xmlns="http://www.w3.org/2000/svg">
+      <rect width="220" height="260" fill="url(#pl)"/>
+      <g filter="url(#soft)" opacity=".9">
+        <ellipse cx="66" cy="62" rx="92" ry="70" fill="#ffd7a4"/>
+        <ellipse cx="152" cy="196" rx="84" ry="62" fill="#a8d6ff"/>
+        <ellipse cx="34" cy="240" rx="70" ry="50" fill="#fff0d6"/>
+      </g>
+      <rect x="220" width="220" height="260" fill="url(#pd)"/>
+      <g filter="url(#soft)" opacity=".85">
+        <ellipse cx="300" cy="66" rx="92" ry="70" fill="#2a3d64"/>
+        <ellipse cx="404" cy="206" rx="80" ry="62" fill="#1c2a42"/>
+        <ellipse cx="252" cy="242" rx="62" ry="48" fill="#392f4c"/>
+      </g>
+      <!-- 线：3px 暗槽 + 1px 主题色 -->
+      <line x1="220.5" y1="0" x2="220.5" y2="260" stroke="rgba(4,5,7,.78)" stroke-width="3"/>
+      <line x1="220.5" y1="0" x2="220.5" y2="260" class="acc" stroke-width="1"/>
+      <!-- 药丸：实心主题色 + 加深描边 + 两道压色握纹 -->
+      <rect x="216" y="111" width="9" height="38" rx="4.5"
+            fill="var(--acc)" stroke="color-mix(in srgb, var(--acc) 68%, #000)" stroke-width="1"/>
+      <line x1="218.4" y1="124" x2="222.6" y2="124" stroke="rgba(255,255,255,.94)" stroke-width="1"/>
+      <line x1="218.4" y1="136" x2="222.6" y2="136" stroke="rgba(255,255,255,.94)" stroke-width="1"/>
+      <!-- 悬停态：整体拉高一档 -->
+      <rect x="425" y="104" width="9" height="52" rx="4.5"
+            fill="var(--acc)" stroke="color-mix(in srgb, var(--acc) 68%, #000)" stroke-width="1" opacity=".92"/>
+      <text class="lbl2" x="418" y="226" text-anchor="end">hover</text>
+      <text class="lbl" x="205" y="134" text-anchor="end">A</text>
+      <text class="lbl" x="236" y="134">B</text>
+    </svg>
+    <div class="ft"><span>线 <i>1px 主题色 + 3px 暗槽</i></span>
+      <span>把手 <i>9×38 实心主题色药丸</i></span><span>A/B <i>11px / 白 76%</i></span></div>
+  </div>
+
+  <!-- ============ D ============ -->
+  <div class="card" data-code="D" data-name="细环双箭头 · Refined Ring">
+    <div class="hd"><span class="no">D</span><h3>细环双箭头</h3>
+      <span class="en">refined ring</span><span class="mark">已选</span></div>
+    <svg class="pv" viewBox="0 0 440 260" xmlns="http://www.w3.org/2000/svg">
+      <rect width="220" height="260" fill="url(#pl)"/>
+      <g filter="url(#soft)" opacity=".9">
+        <ellipse cx="66" cy="62" rx="92" ry="70" fill="#ffd7a4"/>
+        <ellipse cx="152" cy="196" rx="84" ry="62" fill="#a8d6ff"/>
+        <ellipse cx="34" cy="240" rx="70" ry="50" fill="#fff0d6"/>
+      </g>
+      <rect x="220" width="220" height="260" fill="url(#pd)"/>
+      <g filter="url(#soft)" opacity=".85">
+        <ellipse cx="300" cy="66" rx="92" ry="70" fill="#2a3d64"/>
+        <ellipse cx="404" cy="206" rx="80" ry="62" fill="#1c2a42"/>
+        <ellipse cx="252" cy="242" rx="62" ry="48" fill="#392f4c"/>
+      </g>
+      <line x1="220.5" y1="0" x2="220.5" y2="260" class="acc" stroke-width="1"/>
+      <circle cx="220.5" cy="130" r="18" fill="rgba(10,13,18,.60)"/>
+      <circle cx="220.5" cy="130" r="18" class="acc" stroke-width="1.25"/>
+      <path d="M216 124 L210.5 130 L216 136 M225 124 L230.5 130 L225 136"
+            fill="none" stroke="var(--acc)" stroke-width="1.4"
+            stroke-linecap="round" stroke-linejoin="round"/>
+      <text class="lbl" x="198" y="134" text-anchor="end">A</text>
+      <text class="lbl" x="243" y="134">B</text>
+    </svg>
+    <div class="ft"><span>线 <i>1px 主题色</i></span>
+      <span>把手 <i>Ø36 暗盘 + 1.25px 环 + 双箭头</i></span><span>A/B <i>11px / 白 40%</i></span></div>
+  </div>
+
+  <!-- ============ E ============ -->
+  <div class="card" data-code="E" data-name="圆头短段 · Zipper">
+    <div class="hd"><span class="no">E</span><h3>圆头短段</h3>
+      <span class="en">zipper</span><span class="mark">已选</span></div>
+    <svg class="pv" viewBox="0 0 440 260" xmlns="http://www.w3.org/2000/svg">
+      <rect width="220" height="260" fill="url(#pl)"/>
+      <g filter="url(#soft)" opacity=".9">
+        <ellipse cx="66" cy="62" rx="92" ry="70" fill="#ffd7a4"/>
+        <ellipse cx="152" cy="196" rx="84" ry="62" fill="#a8d6ff"/>
+        <ellipse cx="34" cy="240" rx="70" ry="50" fill="#fff0d6"/>
+      </g>
+      <rect x="220" width="220" height="260" fill="url(#pd)"/>
+      <g filter="url(#soft)" opacity=".85">
+        <ellipse cx="300" cy="66" rx="92" ry="70" fill="#2a3d64"/>
+        <ellipse cx="404" cy="206" rx="80" ry="62" fill="#1c2a42"/>
+        <ellipse cx="252" cy="242" rx="62" ry="48" fill="#392f4c"/>
+      </g>
+      <line x1="220.5" y1="0" x2="220.5" y2="260" class="inksoft"/>
+      <!-- 中段加粗成圆头主题色短段，就是唯一能抓的地方 -->
+      <line x1="220.5" y1="104" x2="220.5" y2="156" stroke="var(--acc)"
+            stroke-width="3" stroke-linecap="round"/>
+    </svg>
+    <div class="ft"><span>线 <i>1px 白 45%</i></span>
+      <span>把手 <i>52px 圆头主题色段，无盘</i></span><span>A/B <i>不做字母</i></span></div>
+  </div>
+
+</div>
+
+<div class="pick" id="pick">点一张卡选中它 —— 也可以直接跟我说编号，我按那式改（含 4× 超采样去锯齿）。</div>
+
+<table>
+  <caption>逐式对照（含 GDI 落地成本）</caption>
+  <thead><tr>
+    <th style="width:60px">编号</th><th style="width:150px">中线</th><th style="width:230px">把手</th>
+    <th style="width:150px">A/B 标记</th><th>落地要点</th>
+  </tr></thead>
+  <tbody>
+    <tr><td><b>A</b></td><td>1px 主题色 + 1px 暗垫线</td>
+      <td>Ø9 实心圆点，无箭头</td><td>11px / 白 42%</td>
+      <td>最省：<code>Ellipse</code> 只画一颗小圆，超采样后毫无锯齿；抓取判定仍按 <code>|x-split| ≤ px</code>。</td></tr>
+    <tr><td><b>B</b></td><td>1px 白 45%</td>
+      <td>Ø42 半透明盘 + 1.25px 主题色环 + 中央分隔竖线</td><td>不要字母</td>
+      <td>玻璃盘要真半透明 → 32bpp DIB + <code>AlphaBlend</code>；比纯 GDI 多一步，视觉最"现代"。</td></tr>
+    <tr><td><b>C</b></td><td>1px 主题色 + 3px 暗槽</td>
+      <td>9×38 实心主题色药丸 + 1px 加深描边 + 两道压色握纹</td><td>11px / 浅灰 + 1px 暗影</td>
+      <td><b style="color:var(--acc)">已选</b>：胶囊按 4× 覆盖率光栅化成 premultiplied BGRA，再 <code>AlphaBlend</code> 贴回 —— 圆角与握纹不再是硬边。</td></tr>
+    <tr><td><b>D</b></td><td>1px 主题色</td>
+      <td>Ø36 暗盘 + 1.25px 环 + 双箭头</td><td>11px / 白 40%</td>
+      <td>就是现在这式的精修版，只多一步超采样；改动最小。</td></tr>
+    <tr><td><b>E</b></td><td>1px 白 45% + 中段 3px 主题色</td>
+      <td>52px 圆头短段（无线盘）</td><td>不要字母</td>
+      <td>最简洁：圆头 = 两端各一颗半圆，或直接 3px 线 + <code>RoundRect</code> 端帽。</td></tr>
+  </tbody>
+</table>
+
+<script>
+document.querySelectorAll('.sw').forEach(function (b) {
+  b.addEventListener('click', function () {
+    document.documentElement.style.setProperty('--acc', b.dataset.c);
+    document.querySelectorAll('.sw').forEach(function (x) { x.classList.remove('on'); });
+    b.classList.add('on');
+  });
+});
+document.querySelectorAll('.card').forEach(function (c) {
+  c.addEventListener('click', function () {
+    document.querySelectorAll('.card').forEach(function (x) { x.classList.remove('on'); });
+    c.classList.add('on');
+    document.getElementById('pick').innerHTML =
+      '你选的是 <b>' + c.dataset.code + ' · ' + c.dataset.name + '</b> ' +
+      '（回一句编号，我就照这式改，并把把手改成 4× 超采样去锯齿）';
+  });
+});
+</script>
+</body>
+</html>

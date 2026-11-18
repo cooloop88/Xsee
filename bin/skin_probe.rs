@@ -15,8 +15,8 @@ use std::ffi::c_void;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HGDIOBJ, HFONT, SelectObject, DT_CENTER, DT_LEFT, DT_RIGHT, DT_VCENTER,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DT_CENTER, DT_LEFT, DT_RIGHT, DT_VCENTER, DeleteDC, DeleteObject, HFONT, HGDIOBJ, SelectObject,
 };
 use xsee_host::glass;
 use xsee_host::theme::{self, Skin, mix};
@@ -43,8 +43,14 @@ const CROP: i32 = 200;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let out_cmp = args.first().cloned().unwrap_or_else(|| "skin_compare.png".into());
-    let out_joint = args.get(1).cloned().unwrap_or_else(|| "skin_joints.png".into());
+    let out_cmp = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "skin_compare.png".into());
+    let out_joint = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "skin_joints.png".into());
 
     let names = [
         theme::default_name(),
@@ -56,11 +62,17 @@ fn main() {
     unsafe {
         // 每一套先离屏画成一张 1280×800 的直通 RGBA，并单独落一张整窗图。
         let mut wins: Vec<Vec<u8>> = Vec::with_capacity(names.len());
-        let dir = std::path::Path::new(&out_cmp).parent().unwrap_or(std::path::Path::new("."));
+        let dir = std::path::Path::new(&out_cmp)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
         for n in &names {
             let buf = render(n);
-            let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(W as u32, H as u32, buf.clone())
-                .expect("buffer");
+            let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+                W as u32,
+                H as u32,
+                buf.clone(),
+            )
+            .expect("buffer");
             let p = dir.join(format!("win_{n}.png"));
             img.save(&p).expect("save window png");
             println!("wrote {}", p.display());
@@ -78,7 +90,12 @@ fn main() {
             blit(&mut big, &wins[i], x, HEAD);
             paint_gdi::text(
                 big.mem,
-                &RECT { left: x, top: 6, right: x + W, bottom: HEAD - 10 },
+                &RECT {
+                    left: x,
+                    top: 6,
+                    right: x + W,
+                    bottom: HEAD - 10,
+                },
                 &format!("{}. {}", i + 1, n),
                 0xf2f4f8,
                 f.b22,
@@ -86,7 +103,12 @@ fn main() {
             );
             paint_gdi::text(
                 big.mem,
-                &RECT { left: x, top: 6, right: x + W, bottom: HEAD - 10 },
+                &RECT {
+                    left: x,
+                    top: 6,
+                    right: x + W,
+                    bottom: HEAD - 10,
+                },
                 &subtitle(&look.layout),
                 0x8b93a0,
                 f.f13,
@@ -102,7 +124,11 @@ fn main() {
         let jw = GUT + 3 * (cell + GUT);
         let jh = HEAD + cell + FOOT;
         let mut jbig = Canvas::new(jw, jh, 0x101215);
-        let picks = [(1usize, "分离 + 圆角"), (2, "相接 + 直角"), (3, "相接 + 直角（深色）")];
+        let picks = [
+            (1usize, "分离 + 圆角"),
+            (2, "相接 + 直角"),
+            (3, "相接 + 直角（深色）"),
+        ];
         for (k, (idx, tag)) in picks.iter().enumerate() {
             let x = GUT + k as i32 * (cell + GUT);
             let n = &names[*idx];
@@ -111,7 +137,12 @@ fn main() {
             let f = Fonts::new(look.face());
             paint_gdi::text(
                 jbig.mem,
-                &RECT { left: x, top: 6, right: x + cell, bottom: HEAD - 10 },
+                &RECT {
+                    left: x,
+                    top: 6,
+                    right: x + cell,
+                    bottom: HEAD - 10,
+                },
                 &format!("{tag}（{n}）"),
                 0xf2f4f8,
                 f.b22,
@@ -166,7 +197,11 @@ unsafe fn sample(c: &Canvas, x: i32, y: i32) -> u32 {
 fn run(buf: &[u8], axis: char, fixed: i32, from: i32, to: i32) -> String {
     let mut out = String::new();
     for v in from..=to {
-        let c = if axis == 'x' { px(buf, v, fixed) } else { px(buf, fixed, v) };
+        let c = if axis == 'x' {
+            px(buf, v, fixed)
+        } else {
+            px(buf, fixed, v)
+        };
         out.push_str(&format!("{:06x} ", c));
     }
     out
@@ -174,10 +209,22 @@ fn run(buf: &[u8], axis: char, fixed: i32, from: i32, to: i32) -> String {
 
 fn seam(buf: &[u8], name: &str) -> String {
     let mut o = format!("[{name}] 接缝取样（RGB 十六进制）\n");
-    o.push_str(&format!("  顶条↔左栏 x=30  y=49..55 : {}\n", run(buf, 'y', 30, 49, 55)));
-    o.push_str(&format!("  左栏↔网格 y=300 x=55..61 : {}\n", run(buf, 'x', 300, 55, 61)));
-    o.push_str(&format!("  左栏↔底坞 x=30  y=753..759: {}\n", run(buf, 'y', 30, 753, 759)));
-    o.push_str(&format!("  右栏↔底坞 x=1000 y=753..759: {}\n", run(buf, 'y', 1000, 753, 759)));
+    o.push_str(&format!(
+        "  顶条↔左栏 x=30  y=49..55 : {}\n",
+        run(buf, 'y', 30, 49, 55)
+    ));
+    o.push_str(&format!(
+        "  左栏↔网格 y=300 x=55..61 : {}\n",
+        run(buf, 'x', 300, 55, 61)
+    ));
+    o.push_str(&format!(
+        "  左栏↔底坞 x=30  y=753..759: {}\n",
+        run(buf, 'y', 30, 753, 759)
+    ));
+    o.push_str(&format!(
+        "  右栏↔底坞 x=1000 y=753..759: {}\n",
+        run(buf, 'y', 1000, 753, 759)
+    ));
     o
 }
 
@@ -190,16 +237,40 @@ unsafe fn audit(name: &str) -> String {
     let v = theme::visual();
     let h = |c: u32| format!("#{:06x}", c);
     let mut o = format!("[audit] {name}\n");
-    o.push_str(&format!("  五色：地 {}  文 {}  主 {}  主上字 {}  板 {}\n", h(s.win), h(s.ink), h(s.acc), h(s.acc_ink), h(s.pane)));
-    o.push_str(&format!("  对比度：文/地 {:.2}:1   次文/地 {:.2}:1   灰文/地 {:.2}:1   主上字/主 {:.2}:1\n",
-        theme::contrast(s.ink, s.win), theme::contrast(s.ink_dim, s.win),
-        theme::contrast(s.ink_off, s.win), theme::contrast(s.acc_ink, s.acc)));
-    o.push_str(&format!("  表面：opacity {:.3}  tint {}  frame {}  边框 {}  g.radius {}  sb_w {}  check {}\n",
-        v.opacity(), h(v.tint()), v.frame(), h(s.line),
-        Tokens::new(1.0).radius_of(), v.sb_w(), v.check()));
+    o.push_str(&format!(
+        "  五色：地 {}  文 {}  主 {}  主上字 {}  板 {}\n",
+        h(s.win),
+        h(s.ink),
+        h(s.acc),
+        h(s.acc_ink),
+        h(s.pane)
+    ));
+    o.push_str(&format!(
+        "  对比度：文/地 {:.2}:1   次文/地 {:.2}:1   灰文/地 {:.2}:1   主上字/主 {:.2}:1\n",
+        theme::contrast(s.ink, s.win),
+        theme::contrast(s.ink_dim, s.win),
+        theme::contrast(s.ink_off, s.win),
+        theme::contrast(s.acc_ink, s.acc)
+    ));
+    o.push_str(&format!(
+        "  表面：opacity {:.3}  tint {}  frame {}  边框 {}  g.radius {}  sb_w {}  check {}\n",
+        v.opacity(),
+        h(v.tint()),
+        v.frame(),
+        h(s.line),
+        Tokens::new(1.0).radius_of(),
+        v.sb_w(),
+        v.check()
+    ));
     o.push_str(&format!(
         "  文字：dim {}  off {}  主色上字 {}   主题：acc {}  acc_soft {}  acc_deep {}\n",
-        h(s.ink_dim), h(s.ink_off), h(s.acc_ink), h(s.acc), h(s.acc_soft), h(s.mark)));
+        h(s.ink_dim),
+        h(s.ink_off),
+        h(s.acc_ink),
+        h(s.acc),
+        h(s.acc_soft),
+        h(s.mark)
+    ));
     o.push_str(&format!(
         "  结构：chrome {}  chrome_hi {}  menu {}  popup {}  pane {}  pane_head {}  canvas {}  grid {}\n",
         h(s.chrome), h(s.chrome_hi), h(s.menu), h(s.popup), h(s.pane), h(s.pane_head), h(s.canvas), h(s.grid)));
@@ -208,7 +279,10 @@ unsafe fn audit(name: &str) -> String {
         h(s.line), h(s.line_soft), h(s.line_ctl), h(s.line_ctl_hi), h(s.hov_bg), h(s.prs_bg), h(s.sel_bg), h(s.menu_hov_bg)));
     o.push_str(&format!(
         "  控件：field {}  check_bg {}  check_edge {}\n",
-        h(s.field), h(s.check_bg), h(s.check_edge)));
+        h(s.field),
+        h(s.check_bg),
+        h(s.check_edge)
+    ));
     let g = |o: &mut String, n: &str, x: &xsee_host::ui::layout::Geom| {
         o.push_str(&format!("  L.{n}: w={:?} h={:?} gap={:?} edge={:?} inner={:?} radius={:?} stroke={:?} float={:?}\n",
             x.w, x.h, x.gap, x.edge, x.inner, x.radius, x.stroke, x.float));
@@ -217,16 +291,46 @@ unsafe fn audit(name: &str) -> String {
     g(&mut o, "left", &l.left);
     g(&mut o, "right", &l.right);
     g(&mut o, "bottom", &l.bottom);
-    o.push_str(&format!("  L.top.reserve={:?}  L.right.tabs_h={:?} page_gap={:?}\n", l.pill_reserve, l.tabs_h, l.page_gap));
+    o.push_str(&format!(
+        "  L.top.reserve={:?}  L.right.tabs_h={:?} page_gap={:?}\n",
+        l.pill_reserve, l.tabs_h, l.page_gap
+    ));
 
-    let rc = RECT { left: 0, top: 0, right: W, bottom: H };
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: W,
+        bottom: H,
+    };
     let zi = ZoneIn {
-        m: 12, bar_h: Tokens::new(1.0).bar_h(), rail_open: 118, rail_t: 0.0,
-        insp_t: 1.0, org_w: 0, dock_w: 0, pill_need: 940, any_page: true, detail: false,
-        pane_head_h: 26, page_dy: 0, tree_rows: 6, tree_on: true, row: 26,
+        m: 12,
+        bar_h: Tokens::new(1.0).bar_h(),
+        rail_open: 118,
+        rail_t: 0.0,
+        insp_t: 1.0,
+        org_w: 0,
+        dock_w: 0,
+        pill_need: 940,
+        any_page: true,
+        detail: false,
+        pane_head_h: 26,
+        page_dy: 0,
+        tree_rows: 6,
+        tree_on: true,
+        row: 26,
     };
     let z = l.zone_rects(rc, 1.0, &zi);
-    let r = |o: &mut String, n: &str, q: &RECT| o.push_str(&format!("  {n}: ({},{})-({},{})  {}×{}\n", q.left, q.top, q.right, q.bottom, q.right - q.left, q.bottom - q.top));
+    let r = |o: &mut String, n: &str, q: &RECT| {
+        o.push_str(&format!(
+            "  {n}: ({},{})-({},{})  {}×{}\n",
+            q.left,
+            q.top,
+            q.right,
+            q.bottom,
+            q.right - q.left,
+            q.bottom - q.top
+        ))
+    };
     r(&mut o, "顶条", &z.pill);
     r(&mut o, "左栏", &z.rail);
     r(&mut o, "网格", &z.grid);
@@ -235,7 +339,11 @@ unsafe fn audit(name: &str) -> String {
     o.push_str(&format!("  接缝：顶底->左上 dy={}   左栏右->网格左 dx={}   左栏底->坞顶 dy={}   右栏底->坞顶 dy={}\n",
         z.rail.top - z.pill.bottom, z.grid.left - z.rail.right,
         z.dock.top - z.rail.bottom, z.dock.top - z.insp.bottom));
-    o.push_str(&format!("  底坞通栏：{}（宽 {} / 窗 1280）\n", z.dock.left == 0 && z.dock.right == W, z.dock.right - z.dock.left));
+    o.push_str(&format!(
+        "  底坞通栏：{}（宽 {} / 窗 1280）\n",
+        z.dock.left == 0 && z.dock.right == W,
+        z.dock.right - z.dock.left
+    ));
     o
 }
 
@@ -253,7 +361,11 @@ fn subtitle(l: &Layout) -> String {
         rad(&l.left),
         rad(&l.right),
         rad(&l.bottom),
-        if l.top.float() { "浮起(投影+发丝边)" } else { "贴窗(单边结构线)" },
+        if l.top.float() {
+            "浮起(投影+发丝边)"
+        } else {
+            "贴窗(单边结构线)"
+        },
     )
     .to_string()
 }
@@ -284,17 +396,65 @@ unsafe fn state_board(name: &str, path: &str) -> String {
     ];
     let states: [(&str, CtlState); 5] = [
         ("常态", CtlState::default()),
-        ("悬停", CtlState { hover: true, ..Default::default() }),
-        ("按下", CtlState { pressed: true, ..Default::default() }),
-        ("选中", CtlState { selected: true, ..Default::default() }),
-        ("禁用", CtlState { disabled: true, ..Default::default() }),
+        (
+            "悬停",
+            CtlState {
+                hover: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "按下",
+            CtlState {
+                pressed: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "选中",
+            CtlState {
+                selected: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "禁用",
+            CtlState {
+                disabled: true,
+                ..Default::default()
+            },
+        ),
     ];
 
     let hh = |c: &Canvas, x: i32, y: i32, s: &str, col: u32| {
-        txt(c.mem, &RECT { left: x, top: y, right: x + CW, bottom: y + 22 }, s, col, f.f11, DT_LEFT);
+        txt(
+            c.mem,
+            &RECT {
+                left: x,
+                top: y,
+                right: x + CW,
+                bottom: y + 22,
+            },
+            s,
+            col,
+            f.f11,
+            DT_LEFT,
+        );
     };
     let h0 = 18;
-    txt(c.mem, &RECT { left: 12, top: 4, right: w - 12, bottom: h0 + 16 }, &format!("{name} · 五态 × 五宿主（每格取格内左上角底色像素）"), s.ink, f.f13, DT_LEFT);
+    txt(
+        c.mem,
+        &RECT {
+            left: 12,
+            top: 4,
+            right: w - 12,
+            bottom: h0 + 16,
+        },
+        &format!("{name} · 五态 × 五宿主（每格取格内左上角底色像素）"),
+        s.ink,
+        f.f13,
+        DT_LEFT,
+    );
     for (j, (label, _)) in states.iter().enumerate() {
         let x = LX + j as i32 * (CW + 8);
         hh(&c, x, h0, label, s.ink_dim);
@@ -302,11 +462,28 @@ unsafe fn state_board(name: &str, path: &str) -> String {
     let mut o = format!("[states] {name}（实测像素）\n");
     for (i, (role, rname)) in roles.iter().enumerate() {
         let y = TOP + i as i32 * (CH + 10);
-        txt(c.mem, &RECT { left: 12, top: y, right: LX - 8, bottom: y + CH }, rname, s.ink, f.f11, DT_LEFT);
+        txt(
+            c.mem,
+            &RECT {
+                left: 12,
+                top: y,
+                right: LX - 8,
+                bottom: y + CH,
+            },
+            rname,
+            s.ink,
+            f.f11,
+            DT_LEFT,
+        );
         let mut line = format!("  {rname}:");
         for (j, (label, st)) in states.iter().enumerate() {
             let x = LX + j as i32 * (CW + 8);
-            let r = RECT { left: x, top: y, right: x + CW, bottom: y + CH };
+            let r = RECT {
+                left: x,
+                top: y,
+                right: x + CW,
+                bottom: y + CH,
+            };
             let spec = paint_gdi::resolve(*role, Variant::Secondary, st, &s, &tk, CH, s.pane);
             paint_gdi::paint(c.mem, &r, &spec, Some("Aa"), f.f13);
             // 采样点避开中间的字，取左上内边 6px 处——纯底色。
@@ -331,43 +508,146 @@ unsafe fn menu_shot(name: &str, path: &str) -> String {
     let w = 440;
     let h = 380;
     let c = Canvas::new(w, h, s.win);
-    let rect = RECT { left: 30, top: 26, right: 410, bottom: 354 };
+    let rect = RECT {
+        left: 30,
+        top: 26,
+        right: 410,
+        bottom: 354,
+    };
     let rad = menu::panel_radius(&tk);
     glass::fill_round(c.mem, &rect, rad, rad, s.popup, 255);
     glass::stroke_round(c.mem, &rect, rad, s.line, 1, 255);
 
     let rows = vec![
-        Row { id: 1, label: "打开", key: "Enter", icon: None, sep: false, submenu: false, checked: true, check_end: false, disabled: false },
-        Row { id: 2, label: "打开所在文件夹", key: "Ctrl+O", icon: None, sep: false, submenu: false, checked: false, check_end: false, disabled: false },
+        Row {
+            id: 1,
+            label: "打开",
+            key: "Enter",
+            icon: None,
+            sep: false,
+            submenu: false,
+            checked: true,
+            check_end: false,
+            disabled: false,
+        },
+        Row {
+            id: 2,
+            label: "打开所在文件夹",
+            key: "Ctrl+O",
+            icon: None,
+            sep: false,
+            submenu: false,
+            checked: false,
+            check_end: false,
+            disabled: false,
+        },
         Row::separator(),
-        Row { id: 4, label: "复制到…", key: "", icon: None, sep: false, submenu: true, checked: false, check_end: false, disabled: false },
-        Row { id: 5, label: "移动到…", key: "", icon: None, sep: false, submenu: true, checked: false, check_end: false, disabled: false },
+        Row {
+            id: 4,
+            label: "复制到…",
+            key: "",
+            icon: None,
+            sep: false,
+            submenu: true,
+            checked: false,
+            check_end: false,
+            disabled: false,
+        },
+        Row {
+            id: 5,
+            label: "移动到…",
+            key: "",
+            icon: None,
+            sep: false,
+            submenu: true,
+            checked: false,
+            check_end: false,
+            disabled: false,
+        },
         Row::separator(),
-        Row { id: 7, label: "重命名", key: "F2", icon: None, sep: false, submenu: false, checked: false, check_end: false, disabled: false },
-        Row { id: 8, label: "删除", key: "Del", icon: None, sep: false, submenu: false, checked: false, check_end: false, disabled: false },
+        Row {
+            id: 7,
+            label: "重命名",
+            key: "F2",
+            icon: None,
+            sep: false,
+            submenu: false,
+            checked: false,
+            check_end: false,
+            disabled: false,
+        },
+        Row {
+            id: 8,
+            label: "删除",
+            key: "Del",
+            icon: None,
+            sep: false,
+            submenu: false,
+            checked: false,
+            check_end: false,
+            disabled: false,
+        },
         Row::separator(),
-        Row { id: 10, label: "属性", key: "Alt+Enter", icon: None, sep: false, submenu: false, checked: false, check_end: false, disabled: false },
+        Row {
+            id: 10,
+            label: "属性",
+            key: "Alt+Enter",
+            icon: None,
+            sep: false,
+            submenu: false,
+            checked: false,
+            check_end: false,
+            disabled: false,
+        },
     ];
     let mut layout = Vec::new();
     let mut y = rect.top + tk.px(theme::MENU_INSET);
     for (i, row) in rows.iter().enumerate() {
-        let h = if row.sep { tk.px(theme::MENU_SEP_H) } else { tk.item_side() };
-        layout.push((i, RECT { left: rect.left + 1, top: y, right: rect.right - 1, bottom: y + h }));
+        let h = if row.sep {
+            tk.px(theme::MENU_SEP_H)
+        } else {
+            tk.item_side()
+        };
+        layout.push((
+            i,
+            RECT {
+                left: rect.left + 1,
+                top: y,
+                right: rect.right - 1,
+                bottom: y + h,
+            },
+        ));
         y += h;
     }
     let mut ui = Ui::new();
     // 指针停在第二行：悬停底那一档要在图里看得见。
     let pt = (rect.left + 60, layout[1].1.top + 8);
     menu::draw_panel(
-        c.mem, &mut ui, &tk, &s, Chrome::None, &rect, &rows, &layout,
-        pt, None, None, f.f13, f.f11, Style::new(false, false),
+        c.mem,
+        &mut ui,
+        &tk,
+        &s,
+        Chrome::None,
+        &rect,
+        &rows,
+        &layout,
+        pt,
+        None,
+        None,
+        f.f13,
+        f.f11,
+        Style::new(false, false),
     );
 
     // 采样点避开文字与勾，取"纯底色"的位置：面板取最后一行之下、行悬停取第二行左侧、
     // 分隔线取分隔行正中、勾选行取第一行左侧（这里只剩面板底，勾是字形不是底色）。
     let panel = sample(&c, rect.left + 14, rect.bottom - 10);
     let hover = sample(&c, rect.left + 30, layout[1].1.top + 10);
-    let sep = sample(&c, rect.left + 30, (layout[2].1.top + layout[2].1.bottom) / 2);
+    let sep = sample(
+        &c,
+        rect.left + 30,
+        (layout[2].1.top + layout[2].1.bottom) / 2,
+    );
     let checked = sample(&c, rect.left + 30, layout[0].1.top + 10);
     c.save(path);
     f.free();
@@ -408,7 +688,12 @@ fn edge(s: &Skin) -> u32 {
 unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
     let hdc = c.mem;
     let tk = Tokens::new(1.0);
-    let rc = RECT { left: 0, top: 0, right: W, bottom: H };
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: W,
+        bottom: H,
+    };
     let zi = ZoneIn {
         m: 12,
         bar_h: tk.bar_h(),
@@ -447,33 +732,77 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
         }
     } else if l.top.stroke() != 0 {
         // 相接版：只画朝内那条底边。
-        fill(hdc, &RECT { left: z.pill.left, top: z.pill.bottom - 1, right: z.pill.right, bottom: z.pill.bottom }, line);
+        fill(
+            hdc,
+            &RECT {
+                left: z.pill.left,
+                top: z.pill.bottom - 1,
+                right: z.pill.right,
+                bottom: z.pill.bottom,
+            },
+            line,
+        );
     }
     let pad = 14;
     let fh = 30;
     let fy = z.pill.top + (z.pill.bottom - z.pill.top - fh) / 2;
-    let addr = RECT { left: z.pill.left + pad, top: fy, right: z.pill.left + pad + 330, bottom: fy + fh };
-    field(hdc, &addr, s, f, "D:\\照片\\2026-11   ·   1,284 张", line, tk.radius(fh));
-    let srch = RECT { left: addr.right + 10, top: fy, right: addr.right + 10 + 210, bottom: fy + fh };
+    let addr = RECT {
+        left: z.pill.left + pad,
+        top: fy,
+        right: z.pill.left + pad + 330,
+        bottom: fy + fh,
+    };
+    field(
+        hdc,
+        &addr,
+        s,
+        f,
+        "D:\\照片\\2026-11   ·   1,284 张",
+        line,
+        tk.radius(fh),
+    );
+    let srch = RECT {
+        left: addr.right + 10,
+        top: fy,
+        right: addr.right + 10 + 210,
+        bottom: fy + fh,
+    };
     field(hdc, &srch, s, f, "⌕  搜索", line, tk.radius(fh));
     // 视图分段（三格，第二格活动）
     let sw = 34;
     let sx = srch.right + 14;
     for i in 0..3 {
-        let r = RECT { left: sx + i * (sw + 2), top: fy, right: sx + i * (sw + 2) + sw, bottom: fy + fh };
+        let r = RECT {
+            left: sx + i * (sw + 2),
+            top: fy,
+            right: sx + i * (sw + 2) + sw,
+            bottom: fy + fh,
+        };
         if i == 1 {
             glass::fill_round(hdc, &r, tk.radius(fh), tk.radius(fh), s.acc, 255);
             txt(hdc, &r, "▦", s.acc_ink, f.f13, DT_CENTER);
         } else {
             glass::fill_round(hdc, &r, tk.radius(fh), tk.radius(fh), s.chrome_hi, 255);
-            txt(hdc, &r, if i == 0 { "☰" } else { "▤" }, s.ink_dim, f.f13, DT_CENTER);
+            txt(
+                hdc,
+                &r,
+                if i == 0 { "☰" } else { "▤" },
+                s.ink_dim,
+                f.f13,
+                DT_CENTER,
+            );
         }
     }
     // 窗钮（右端）
     let wb = 38;
     let wx = z.pill.right - 12 - wb * 3;
     for (i, g) in ["—", "□", "✕"].iter().enumerate() {
-        let r = RECT { left: wx + i as i32 * wb, top: z.pill.top, right: wx + (i + 1) as i32 * wb, bottom: z.pill.bottom };
+        let r = RECT {
+            left: wx + i as i32 * wb,
+            top: z.pill.top,
+            right: wx + (i + 1) as i32 * wb,
+            bottom: z.pill.bottom,
+        };
         txt(hdc, &r, g, s.ink_dim, f.f13, DT_CENTER);
     }
 
@@ -487,13 +816,27 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
         if l.left.float() {
             glass::stroke_round(hdc, &z.rail, rail_rad, line, l.left.stroke(), 255);
         } else {
-            fill(hdc, &RECT { left: z.rail.right - 1, top: z.rail.top, right: z.rail.right, bottom: z.rail.bottom }, line);
+            fill(
+                hdc,
+                &RECT {
+                    left: z.rail.right - 1,
+                    top: z.rail.top,
+                    right: z.rail.right,
+                    bottom: z.rail.bottom,
+                },
+                line,
+            );
         }
     }
     let icons = ["▤", "▦", "▥", "◫", "⌕", "⚙"];
     for (i, g) in icons.iter().enumerate() {
         let cy = z.rail.top + 26 + i as i32 * 46;
-        let r = RECT { left: z.rail.left + 9, top: cy - 15, right: z.rail.right - 9, bottom: cy + 15 };
+        let r = RECT {
+            left: z.rail.left + 9,
+            top: cy - 15,
+            right: z.rail.right - 9,
+            bottom: cy + 15,
+        };
         if i == 1 {
             glass::fill_round(hdc, &r, tk.radius(30), tk.radius(30), s.acc, 255);
             txt(hdc, &r, g, s.acc_ink, f.f13, DT_CENTER);
@@ -516,7 +859,12 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
             if x + cw > z.grid.right || y + chh > z.grid.bottom {
                 continue;
             }
-            let r = RECT { left: x, top: y, right: x + cw, bottom: y + chh };
+            let r = RECT {
+                left: x,
+                top: y,
+                right: x + cw,
+                bottom: y + chh,
+            };
             let cr = card_rad(rad_of);
             glass::fill_round(hdc, &r, cr, cr, s.pane, 255);
             if cr > 0 {
@@ -524,7 +872,12 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
             } else {
                 glass::stroke_round(hdc, &r, 0, line, 1, 255);
             }
-            let ir = RECT { left: r.left + 4, top: r.top + 4, right: r.right - 4, bottom: r.bottom - 24 };
+            let ir = RECT {
+                left: r.left + 4,
+                top: r.top + 4,
+                right: r.right - 4,
+                bottom: r.bottom - 24,
+            };
             glass::fill_round(hdc, &ir, cr.max(2) - 2, cr.max(2) - 2, s.grid, 255);
             // 一张图的示意：远山 + 落日，颜色都从这套皮肤的色调里取。
             let m1 = mix(s.grid, s.ink, 0.16);
@@ -539,18 +892,43 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
                     right: ir.right - 8 - k * 10,
                     bottom: base,
                 };
-                fill(hdc, &rr, if k == 2 { m1 } else if k == 1 { m2 } else { m3 });
+                fill(
+                    hdc,
+                    &rr,
+                    if k == 2 {
+                        m1
+                    } else if k == 1 {
+                        m2
+                    } else {
+                        m3
+                    },
+                );
                 let _ = rr;
             }
             let sun = (ir.left + ir.right) / 2;
-            let sr = RECT { left: sun - 13, top: ir.top + 20, right: sun + 13, bottom: ir.top + 46 };
+            let sr = RECT {
+                left: sun - 13,
+                top: ir.top + 20,
+                right: sun + 13,
+                bottom: ir.top + 46,
+            };
             glass::fill_round(hdc, &sr, 13, 13, mix(s.grid, s.acc, 0.55), 255);
-            let tag = RECT { left: r.right - 40, top: ir.bottom - 18, right: r.right - 8, bottom: ir.bottom - 4 };
+            let tag = RECT {
+                left: r.right - 40,
+                top: ir.bottom - 18,
+                right: r.right - 8,
+                bottom: ir.bottom - 4,
+            };
             glass::fill_round(hdc, &tag, 3, 3, s.acc, 255);
             txt(hdc, &tag, "JPG", s.acc_ink, f.f11, DT_CENTER);
             txt(
                 hdc,
-                &RECT { left: r.left + 7, top: r.bottom - 22, right: r.right - 7, bottom: r.bottom - 2 },
+                &RECT {
+                    left: r.left + 7,
+                    top: r.bottom - 22,
+                    right: r.right - 7,
+                    bottom: r.bottom - 2,
+                },
                 &format!("IMG_{:04}.JPG", row * cols + col + 421),
                 s.ink_dim,
                 f.f11,
@@ -581,23 +959,47 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
         }
         txt(
             hdc,
-            &RECT { left: z.tree.left + 10, top: z.tree.top + 4, right: z.tree.right - 8, bottom: z.tree.top + 28 },
+            &RECT {
+                left: z.tree.left + 10,
+                top: z.tree.top + 4,
+                right: z.tree.right - 8,
+                bottom: z.tree.top + 28,
+            },
             "文件夹",
             s.ink,
             f.f11,
             DT_LEFT,
         );
-        let rows = ["D:\\", "  照片", "    2026-11", "    导出", "  收藏", "  桌面"];
+        let rows = [
+            "D:\\",
+            "  照片",
+            "    2026-11",
+            "    导出",
+            "  收藏",
+            "  桌面",
+        ];
         for (i, r) in rows.iter().enumerate() {
             let y = z.tree.top + 30 + i as i32 * 26;
             if y + 26 > z.tree.bottom {
                 break;
             }
-            let rr = RECT { left: z.tree.left + 4, top: y, right: z.tree.right - 4, bottom: y + 26 };
+            let rr = RECT {
+                left: z.tree.left + 4,
+                top: y,
+                right: z.tree.right - 4,
+                bottom: y + 26,
+            };
             if i == 2 {
                 fill(hdc, &rr, mix(surf, s.acc, 0.12));
             }
-            txt(hdc, &rr, r, if i == 2 { s.ink } else { s.ink_dim }, f.f11, DT_LEFT);
+            txt(
+                hdc,
+                &rr,
+                r,
+                if i == 2 { s.ink } else { s.ink_dim },
+                f.f11,
+                DT_LEFT,
+            );
         }
     }
 
@@ -611,7 +1013,16 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
         if l.right.float() {
             glass::stroke_round(hdc, &z.insp, insp_rad, line, l.right.stroke(), 255);
         } else {
-            fill(hdc, &RECT { left: z.insp.left, top: z.insp.top, right: z.insp.left + 1, bottom: z.insp.bottom }, line);
+            fill(
+                hdc,
+                &RECT {
+                    left: z.insp.left,
+                    top: z.insp.top,
+                    right: z.insp.left + 1,
+                    bottom: z.insp.bottom,
+                },
+                line,
+            );
         }
     }
     let tabs = ["预览", "分类", "转换", "搜图"];
@@ -625,24 +1036,66 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
             bottom: z.insp.top + tabs_h,
         };
         let on = i == 2;
-        txt(hdc, &r, t, if on { s.ink } else { s.ink_off }, f.f11, DT_CENTER);
+        txt(
+            hdc,
+            &r,
+            t,
+            if on { s.ink } else { s.ink_off },
+            f.f11,
+            DT_CENTER,
+        );
         if on {
-            fill(hdc, &RECT { left: r.left + 12, top: r.bottom - 2, right: r.right - 12, bottom: r.bottom }, s.acc);
+            fill(
+                hdc,
+                &RECT {
+                    left: r.left + 12,
+                    top: r.bottom - 2,
+                    right: r.right - 12,
+                    bottom: r.bottom,
+                },
+                s.acc,
+            );
         }
     }
     if tabs_h > 0 && z.insp.right > z.insp.left {
         // 页签下那条分隔：稿子 `.tabs` 用 `--line`，不是往底里掺 8%。
-        fill(hdc, &RECT { left: z.insp.left, top: z.insp.top + tabs_h - 1, right: z.insp.right, bottom: z.insp.top + tabs_h }, line);
+        fill(
+            hdc,
+            &RECT {
+                left: z.insp.left,
+                top: z.insp.top + tabs_h - 1,
+                right: z.insp.right,
+                bottom: z.insp.top + tabs_h,
+            },
+            line,
+        );
     }
     let px = z.page.left + 12;
     let pw = (z.page.right - z.page.left - 24).max(40);
     let mut y = z.page.top + 8;
-    txt(hdc, &RECT { left: px, top: y, right: px + pw, bottom: y + 20 }, "输出格式", s.ink, f.f13, DT_LEFT);
+    txt(
+        hdc,
+        &RECT {
+            left: px,
+            top: y,
+            right: px + pw,
+            bottom: y + 20,
+        },
+        "输出格式",
+        s.ink,
+        f.f13,
+        DT_LEFT,
+    );
     y += 24;
     let fmts = ["JPG", "PNG", "WEBP", "AVIF"];
     let fw = (pw - 6) / 4;
     for (i, t) in fmts.iter().enumerate() {
-        let r = RECT { left: px + i as i32 * (fw + 2), top: y, right: px + i as i32 * (fw + 2) + fw, bottom: y + 30 };
+        let r = RECT {
+            left: px + i as i32 * (fw + 2),
+            top: y,
+            right: px + i as i32 * (fw + 2) + fw,
+            bottom: y + 30,
+        };
         if i == 1 {
             glass::fill_round(hdc, &r, tk.radius(30), tk.radius(30), s.acc, 255);
             txt(hdc, &r, t, s.acc_ink, f.f11, DT_CENTER);
@@ -654,31 +1107,138 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
         }
     }
     y += 44;
-    txt(hdc, &RECT { left: px, top: y, right: px + pw, bottom: y + 20 }, "质量", s.ink, f.f13, DT_LEFT);
-    txt(hdc, &RECT { left: px, top: y, right: px + pw, bottom: y + 20 }, "82", s.ink_dim, f.f11, DT_RIGHT);
+    txt(
+        hdc,
+        &RECT {
+            left: px,
+            top: y,
+            right: px + pw,
+            bottom: y + 20,
+        },
+        "质量",
+        s.ink,
+        f.f13,
+        DT_LEFT,
+    );
+    txt(
+        hdc,
+        &RECT {
+            left: px,
+            top: y,
+            right: px + pw,
+            bottom: y + 20,
+        },
+        "82",
+        s.ink_dim,
+        f.f11,
+        DT_RIGHT,
+    );
     y += 22;
     // 滑条与控件窗共用 `ui::kit::slider`：探针看到的轨道/走过段/滑头就是程序里画的那一套。
-    kit::slider(hdc, &tk, s, RECT { left: px, top: y + 2, right: px + pw, bottom: y + 18 }, 82.0, 0.0, 100.0);
+    kit::slider(
+        hdc,
+        &tk,
+        s,
+        RECT {
+            left: px,
+            top: y + 2,
+            right: px + pw,
+            bottom: y + 18,
+        },
+        82.0,
+        0.0,
+        100.0,
+    );
     y += 34;
-    txt(hdc, &RECT { left: px, top: y, right: px + pw, bottom: y + 20 }, "输出到", s.ink, f.f13, DT_LEFT);
+    txt(
+        hdc,
+        &RECT {
+            left: px,
+            top: y,
+            right: px + pw,
+            bottom: y + 20,
+        },
+        "输出到",
+        s.ink,
+        f.f13,
+        DT_LEFT,
+    );
     y += 24;
-    let fld = RECT { left: px, top: y, right: px + pw - 60, bottom: y + 32 };
+    let fld = RECT {
+        left: px,
+        top: y,
+        right: px + pw - 60,
+        bottom: y + 32,
+    };
     field(hdc, &fld, s, f, "D:\\导出", line, tk.radius(32));
-    let bb = RECT { left: px + pw - 54, top: y, right: px + pw, bottom: y + 32 };
+    let bb = RECT {
+        left: px + pw - 54,
+        top: y,
+        right: px + pw,
+        bottom: y + 32,
+    };
     field(hdc, &bb, s, f, "浏览", line, tk.radius(32));
     y += 46;
     let cb = 18;
-    let boxr = RECT { left: px, top: y, right: px + cb, bottom: y + cb };
+    let boxr = RECT {
+        left: px,
+        top: y,
+        right: px + cb,
+        bottom: y + cb,
+    };
     glass::fill_round(hdc, &boxr, tk.radius(cb), tk.radius(cb), s.acc, 255);
     txt(hdc, &boxr, "✓", s.acc_ink, f.f13, DT_CENTER);
-    txt(hdc, &RECT { left: px + cb + 8, top: y, right: px + pw, bottom: y + cb }, "保持目录结构", s.ink_dim, f.f11, DT_LEFT);
+    txt(
+        hdc,
+        &RECT {
+            left: px + cb + 8,
+            top: y,
+            right: px + pw,
+            bottom: y + cb,
+        },
+        "保持目录结构",
+        s.ink_dim,
+        f.f11,
+        DT_LEFT,
+    );
     y += cb + 16;
-    let prog = RECT { left: px, top: y, right: px + pw, bottom: y + 4 };
+    let prog = RECT {
+        left: px,
+        top: y,
+        right: px + pw,
+        bottom: y + 4,
+    };
     fill(hdc, &prog, line);
-    fill(hdc, &RECT { left: px, top: y, right: px + (pw as f64 * 0.42) as i32, bottom: y + 4 }, s.acc);
-    txt(hdc, &RECT { left: px, top: y + 8, right: px + pw, bottom: y + 26 }, "42%  ·  还剩 2 分 10 秒", s.ink_off, f.f11, DT_LEFT);
+    fill(
+        hdc,
+        &RECT {
+            left: px,
+            top: y,
+            right: px + (pw as f64 * 0.42) as i32,
+            bottom: y + 4,
+        },
+        s.acc,
+    );
+    txt(
+        hdc,
+        &RECT {
+            left: px,
+            top: y + 8,
+            right: px + pw,
+            bottom: y + 26,
+        },
+        "42%  ·  还剩 2 分 10 秒",
+        s.ink_off,
+        f.f11,
+        DT_LEFT,
+    );
     let by = (z.page.bottom - 40).max(y + 36);
-    let btn = RECT { left: px, top: by, right: px + pw, bottom: by + 34 };
+    let btn = RECT {
+        left: px,
+        top: by,
+        right: px + pw,
+        bottom: by + 34,
+    };
     glass::fill_round(hdc, &btn, tk.radius(34), tk.radius(34), s.acc, 255);
     txt(hdc, &btn, "开始转换", s.acc_ink, f.f13, DT_CENTER);
 
@@ -693,7 +1253,16 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
     } else {
         glass::fill_round(hdc, &z.dock, dock_rad, dock_rad, surf, 255);
         if l.bottom.stroke() != 0 {
-            fill(hdc, &RECT { left: z.dock.left, top: z.dock.top, right: z.dock.right, bottom: z.dock.top + 1 }, line);
+            fill(
+                hdc,
+                &RECT {
+                    left: z.dock.left,
+                    top: z.dock.top,
+                    right: z.dock.right,
+                    bottom: z.dock.top + 1,
+                },
+                line,
+            );
         }
     }
     let db = ["◧", "▦", "★", "⚙", "⌕"];
@@ -702,7 +1271,12 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
         let cx = z.dock.left + 34 + i as i32 * 44;
         txt(
             hdc,
-            &RECT { left: cx - 18, top: cy - 14, right: cx + 18, bottom: cy + 14 },
+            &RECT {
+                left: cx - 18,
+                top: cy - 14,
+                right: cx + 18,
+                bottom: cy + 14,
+            },
             g,
             if i == 1 { s.acc } else { s.ink_dim },
             f.f13,
@@ -711,7 +1285,12 @@ unsafe fn draw_window(c: &mut Canvas, s: &Skin, look: &theme::Look, f: &Fonts) {
     }
     txt(
         hdc,
-        &RECT { left: z.dock.left, top: z.dock.top, right: z.dock.right - 20, bottom: z.dock.bottom },
+        &RECT {
+            left: z.dock.left,
+            top: z.dock.top,
+            right: z.dock.right - 20,
+            bottom: z.dock.bottom,
+        },
         "1280×800  ·  1,284 张  ·  选中 3 张  ·  状态：就绪",
         s.ink_off,
         f.f11,
@@ -727,29 +1306,41 @@ fn card_rad(fallback: i32) -> i32 {
 
 /// 控件底：皮肤 `field` 键，没配就回落面板白（老皮肤照旧）。
 fn skin_field(s: &Skin) -> u32 {
-    if s.field != 0 {
-        s.field
-    } else {
-        s.chrome_hi
-    }
+    if s.field != 0 { s.field } else { s.chrome_hi }
 }
 
 /// 控件描边：皮肤 `line_ctl` 键，没配就回落发丝线。
 fn line_ctl(s: &Skin) -> u32 {
-    if s.line_ctl != 0 {
-        s.line_ctl
-    } else {
-        s.line
-    }
+    if s.line_ctl != 0 { s.line_ctl } else { s.line }
 }
 
-unsafe fn field(hdc: windows::Win32::Graphics::Gdi::HDC, r: &RECT, s: &Skin, f: &Fonts, text: &str, line: u32, rad: i32) {
+unsafe fn field(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    r: &RECT,
+    s: &Skin,
+    f: &Fonts,
+    text: &str,
+    line: u32,
+    rad: i32,
+) {
     // 输入框底：稿子 `.srch`/`.in` 用的是 `--ctl`（皮肤 `field` 键），不是面板白。
     glass::fill_round(hdc, r, rad, rad, skin_field(s), 255);
-    glass::stroke_round(hdc, r, rad, if s.line_ctl != 0 { s.line_ctl } else { line }, 1, 255);
+    glass::stroke_round(
+        hdc,
+        r,
+        rad,
+        if s.line_ctl != 0 { s.line_ctl } else { line },
+        1,
+        255,
+    );
     txt(
         hdc,
-        &RECT { left: r.left + 9, top: r.top, right: r.right - 4, bottom: r.bottom },
+        &RECT {
+            left: r.left + 9,
+            top: r.top,
+            right: r.right - 4,
+            bottom: r.bottom,
+        },
         text,
         s.ink,
         f.f11,
@@ -757,7 +1348,14 @@ unsafe fn field(hdc: windows::Win32::Graphics::Gdi::HDC, r: &RECT, s: &Skin, f: 
     );
 }
 
-unsafe fn txt(hdc: windows::Win32::Graphics::Gdi::HDC, r: &RECT, s: &str, c: u32, f: HFONT, flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT) {
+unsafe fn txt(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    r: &RECT,
+    s: &str,
+    c: u32,
+    f: HFONT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
     paint_gdi::text(hdc, r, s, c, f, flags | DT_VCENTER);
 }
 
@@ -795,10 +1393,23 @@ impl Canvas {
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
         let mem = CreateCompatibleDC(None);
-        let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("CreateDIBSection");
+        let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            .expect("CreateDIBSection");
         let old = SelectObject(mem, HGDIOBJ(dib.0));
-        let c = Canvas { mem, dib, old, bits: bits as *mut u8, w, h };
-        let all = RECT { left: 0, top: 0, right: w, bottom: h };
+        let c = Canvas {
+            mem,
+            dib,
+            old,
+            bits: bits as *mut u8,
+            w,
+            h,
+        };
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
         fill(mem, &all, bg);
         c
     }
@@ -828,7 +1439,12 @@ impl Canvas {
 
     unsafe fn save(&self, path: &str) {
         let buf = self.rgba();
-        let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(self.w as u32, self.h as u32, buf).expect("buffer");
+        let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+            self.w as u32,
+            self.h as u32,
+            buf,
+        )
+        .expect("buffer");
         img.save(path).expect("save png");
     }
 }

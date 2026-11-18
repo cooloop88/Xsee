@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH,
-    FindClose, FindExInfoStandard, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
-    WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_SYSTEM, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoStandard,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, WIN32_FIND_DATAW,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+};
+use windows::core::{HSTRING, PCWSTR};
 
 #[derive(Clone)]
 pub struct Entry {
@@ -39,12 +43,180 @@ pub fn is_image(path: &str) -> bool {
     ) || crate::preview::is_raw(path)
 }
 
+/// 资源管理器「查看」页那两个显示开关：「显示隐藏的文件、文件夹和驱动器」
+/// 与「显示受保护的操作系统文件」。主判据是 shell 自己的 `ShellState` 位域，
+/// 读不到才退回 `HKCU\...\Explorer\Advanced` 的 `Hidden`（1 显示 / 2 隐藏）、
+/// `ShowSuperHidden`（1 显示）。和名字要不要藏后缀（`HideFileExt`）同一套设置。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HiddenView {
+    pub show_hidden: bool,
+    pub show_system: bool,
+}
+
+impl HiddenView {
+    /// 带 hidden/system 属性的条目该不该露在列表里。H+S 那一类
+    /// （desktop.ini、$Recycle.Bin、pagefile.sys …）归「受保护的操作系统文件」，
+    /// 两个开关都打开才露面；只带 H 的按「显示隐藏的项目」走；纯 S 照常列。
+    pub fn allows(self, hidden: bool, system: bool) -> bool {
+        if hidden && system {
+            return self.show_hidden && self.show_system;
+        }
+        !hidden || self.show_hidden
+    }
+
+    pub fn allows_attrs(self, attrs: u32) -> bool {
+        self.allows(
+            attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+            attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0,
+        )
+    }
+}
+
+static HIDDEN_VIEW: OnceLock<Mutex<Option<(Instant, HiddenView)>>> = OnceLock::new();
+/// 开一次注册表顶半秒：树展开、滚页、搜索都在问，不必为每层都去开一次键。
+const HIDDEN_TTL: Duration = Duration::from_millis(500);
+
+fn view_cell() -> &'static Mutex<Option<(Instant, HiddenView)>> {
+    HIDDEN_VIEW.get_or_init(|| Mutex::new(None))
+}
+
+fn reg_dword(hk: HKEY, name: &str) -> Option<u32> {
+    let name = HSTRING::from(name);
+    let mut data = [0u8; 4];
+    let mut sz = 4u32;
+    let r = unsafe {
+        RegQueryValueExW(
+            hk,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(data.as_mut_ptr()),
+            Some(&mut sz),
+        )
+    };
+    (r.0 == 0 && sz == 4).then(|| u32::from_ne_bytes(data))
+}
+
+/// Shell 自己那份运行时状态：`HKCU\...\Explorer\ShellState` 是 REG_BINARY，
+/// 头 4 字节就是 SHELLSTATE 的位域 —— bit0 = fShowAllObjects（显示隐藏项），
+/// bit15 = fShowSuperHidden（显示受保护的系统文件）。资源管理器窗口按它走。
+///
+/// 不能只看 `Advanced\Hidden`：那两个 DWORD 是「文件夹选项」对话框的镜像，
+/// 会被外部工具、组策略或 Explorer 退出时的回写改成和实际状态相反。本机就撞上
+/// 过 Advanced 是 `Hidden=1 / ShowSuperHidden=1`、ShellState 却是两个位都为 0
+/// （资源管理器里确实看不到隐藏文件）；只认 Advanced 就会反过来把它们全列出来。
+fn read_shell_state() -> Option<HiddenView> {
+    let key = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Explorer");
+    let mut hk = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hk,
+        )
+        .0 != 0
+        {
+            return None;
+        }
+        let name = HSTRING::from("ShellState");
+        // 各版本这份二进制长短不一（常见 36 字节），只取头 4 字节的位域。
+        let mut buf = [0u8; 64];
+        let mut sz = buf.len() as u32;
+        let r = RegQueryValueExW(
+            hk,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut sz),
+        );
+        let _ = RegCloseKey(hk);
+        if r.0 != 0 || sz < 4 {
+            return None;
+        }
+        let bits = u32::from_le_bytes(buf[..4].try_into().ok()?);
+        Some(HiddenView {
+            show_hidden: bits & 1 != 0,
+            show_system: bits & (1 << 15) != 0,
+        })
+    }
+}
+
+fn read_hidden_view() -> HiddenView {
+    // 先信 shell 自己那份状态；这份不在（老系统、被精简过注册表）才退回
+    // 「文件夹选项」写下的两个 DWORD。
+    if let Some(v) = read_shell_state() {
+        return v;
+    }
+    let key = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+    let mut hk = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hk,
+        )
+        .0 != 0
+        {
+            // 读不到按系统默认：隐藏项、系统项都不显示。
+            return HiddenView {
+                show_hidden: false,
+                show_system: false,
+            };
+        }
+        let hidden = reg_dword(hk, "Hidden");
+        let super_hidden = reg_dword(hk, "ShowSuperHidden");
+        let _ = RegCloseKey(hk);
+        HiddenView {
+            // 值不在、类型不对都按系统默认（Hidden=2 / ShowSuperHidden=0）。
+            show_hidden: hidden == Some(1),
+            show_system: super_hidden == Some(1),
+        }
+    }
+}
+
+/// 现行显示策略。半秒内复用缓存；改过系统设置，下一次列目录就对上。
+pub fn hidden_view() -> HiddenView {
+    let mut g = view_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = *g {
+        if t.elapsed() < HIDDEN_TTL {
+            return v;
+        }
+    }
+    let v = read_hidden_view();
+    *g = Some((Instant::now(), v));
+    v
+}
+
+/// 系统设置改了（WM_SETTINGCHANGE）：立刻重读，返回口径是否真的变了。
+/// 从没读过时只把缓存填上、不算变化——窗口刚亮时系统本来就会广播一轮，
+/// 没必要为此把当前目录重列一遍。
+pub fn refresh_hidden_view() -> bool {
+    let v = read_hidden_view();
+    let mut g = view_cell().lock().unwrap_or_else(|e| e.into_inner());
+    let changed = g.as_ref().is_some_and(|(_, old)| *old != v);
+    *g = Some((Instant::now(), v));
+    changed
+}
+
 /// 只列名，不碰内容。文件夹在前，同类按名字排。
 /// all=false 只收图片（缩略图视图）；all=true 连非图片文件一起列（列表/详细资料）。
+/// 隐藏项按资源管理器那两个开关过滤：列表、左栏树、看图窗口的相邻图都走这里。
 pub fn list(dir: &str, all: bool) -> Vec<Entry> {
+    let view = hidden_view();
     let mut out: Vec<(String, bool, bool)> = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
+            // Windows 的目录枚举本来就带回了属性（DirEntry::metadata 取的就是
+            // FindFirstFile 那一份数据），不额外回头问盘。
+            let attrs = e.metadata().map(|m| m.file_attributes()).unwrap_or(0);
+            if !view.allows_attrs(attrs) {
+                continue;
+            }
             let path = e.path();
             // 目录枚举本来就带回了属性，普通文件和目录不用再逐项 stat；
             // 只有链接（桌面上的 junction）要问一次它到底指向哪。
@@ -70,7 +242,11 @@ pub fn list(dir: &str, all: bool) -> Vec<Entry> {
         _ => a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()),
     });
     out.into_iter()
-        .map(|(path, is_dir, is_image)| Entry { path, is_dir, is_image })
+        .map(|(path, is_dir, is_image)| Entry {
+            path,
+            is_dir,
+            is_image,
+        })
         .collect()
 }
 
@@ -82,8 +258,10 @@ pub struct Item {
     pub is_dir: bool,
     /// junction、符号链接那一类：不能跟进。
     pub reparse: bool,
-    /// 隐藏或系统属性：文件选择器默认不列出来，跟资源管理器一个口径。
+    /// FILE_ATTRIBUTE_HIDDEN：跟「显示隐藏的项目」挂钩。
     pub hidden: bool,
+    /// FILE_ATTRIBUTE_SYSTEM：和隐藏一起置位时算「受保护的操作系统文件」。
+    pub system: bool,
     pub size: u64,
     pub mtime: u32,
 }
@@ -159,9 +337,8 @@ pub fn read_level(dir: &str) -> Vec<Item> {
                     path: short_path(&format!(r"{base}\{name}")),
                     is_dir: fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                     reparse: fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
-                    hidden: fd.dwFileAttributes
-                        & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)
-                        != 0,
+                    hidden: fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+                    system: fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM.0 != 0,
                     size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
                     mtime: filetime_secs(&fd.ftLastWriteTime),
                 });
@@ -239,7 +416,9 @@ fn load_dirs() -> HashMap<DirKey, u32> {
     if !crate::cache::on() || std::fs::metadata(&p).map(|x| x.len()).unwrap_or(0) > DIR_MAX_BYTES {
         return m;
     }
-    let Ok(bytes) = std::fs::read(&p) else { return m };
+    let Ok(bytes) = std::fs::read(&p) else {
+        return m;
+    };
     for c in bytes.chunks_exact(DIR_REC) {
         let k = (
             u64::from_le_bytes(c[0..8].try_into().unwrap()),
@@ -311,7 +490,11 @@ pub fn note_dirs(list: &[(String, u32)], bw: u32, bh: u32) {
         }
     };
     if grew {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
             let _ = f.write_all(&buf);
         }
     }
@@ -337,7 +520,10 @@ impl ExclRule {
         ExclRule {
             root: r,
             dirs: dirs.iter().map(|s| s.trim().to_ascii_lowercase()).collect(),
-            exts: exts.iter().map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase()).collect(),
+            exts: exts
+                .iter()
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .collect(),
         }
     }
 }
@@ -358,7 +544,9 @@ pub fn excluded(path: &str) -> bool {
         return false;
     }
     let low = path.to_ascii_lowercase();
-    let Ok(rules) = EXCLUDE.lock() else { return false };
+    let Ok(rules) = EXCLUDE.lock() else {
+        return false;
+    };
     for r in rules.iter() {
         if !low.starts_with(&r.root) {
             continue;

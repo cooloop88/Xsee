@@ -10,8 +10,8 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, HDC, ReleaseDC, SRCCOPY, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
@@ -59,8 +59,7 @@ unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
     if let Ok(t) = std::env::var("WINSHOT_TITLE") {
         let mut buf = [0u16; 128];
         let n = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf)
-                .max(0) as usize
+            windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf).max(0) as usize
         };
         if !String::from_utf16_lossy(&buf[..n]).starts_with(&t) {
             return true.into();
@@ -78,7 +77,9 @@ fn main() {
     if a.len() < 2 {
         eprintln!("用法: winshot <PID> <out.png> [菜单命令号]");
         eprintln!("  给了第三个参数就先往窗口发一下 WM_COMMAND（等于点了那一项菜单），再截。");
-        eprintln!("  winshot mouse <PID> <x> <y>  只把指针位置告诉窗口（贴一条 WM_MOUSEMOVE），不截图。");
+        eprintln!(
+            "  winshot mouse <PID> <x> <y>  只把指针位置告诉窗口（贴一条 WM_MOUSEMOVE），不截图。"
+        );
         std::process::exit(2);
     }
     // 没法用 SetCursorPos 挪真指针（会抢用户的鼠标），就往窗口贴一条 WM_MOUSEMOVE：
@@ -99,7 +100,10 @@ fn main() {
         let pid: u32 = a[1].parse().expect("PID");
         let (mx, my): (i32, i32) = (a[2].parse().expect("x"), a[3].parse().expect("y"));
         unsafe {
-            let mut f = Found { pid, hwnd: HWND::default() };
+            let mut f = Found {
+                pid,
+                hwnd: HWND::default(),
+            };
             let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut _ as isize));
             if f.hwnd.is_invalid() || f.hwnd.0.is_null() {
                 eprintln!("没找到 pid {pid} 的可见主窗");
@@ -141,7 +145,10 @@ fn main() {
                 windows::Win32::UI::HiDpi::PROCESS_SYSTEM_DPI_AWARE,
             );
         }
-        let mut f = Found { pid, hwnd: HWND::default() };
+        let mut f = Found {
+            pid,
+            hwnd: HWND::default(),
+        };
         let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut _ as isize));
         if f.hwnd.is_invalid() || f.hwnd.0.is_null() {
             eprintln!("没找到 pid {pid} 的可见主窗");
@@ -157,7 +164,9 @@ fn main() {
         // 否则从屏幕 DC 抄到的就是压在它上面的别的程序。
         // WINSHOT_PW=1 走 PrintWindow：屏幕上有别的程序压着（前台锁又抢不动）时，
         // 从那块窗口自己的重定向表面抄，抄到的才是它，不是别人的像素。
-        let pw = std::env::var("WINSHOT_PW").map(|v| v == "1").unwrap_or(false);
+        let pw = std::env::var("WINSHOT_PW")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         if !pw {
             let _ = SetWindowPos(
                 f.hwnd,

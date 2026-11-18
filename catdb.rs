@@ -19,8 +19,12 @@ pub enum OverlayLoad {
 }
 
 fn overlay_has_rows(text: &str) -> bool {
-    text.lines()
-        .any(|l| matches!(l.split('\t').next().unwrap_or(""), "N" | "X" | "O" | "A" | "R"))
+    text.lines().any(|l| {
+        matches!(
+            l.split('\t').next().unwrap_or(""),
+            "N" | "X" | "O" | "A" | "R"
+        )
+    })
 }
 
 fn read_overlay(path: &Path) -> Option<String> {
@@ -32,7 +36,9 @@ fn read_overlay(path: &Path) -> Option<String> {
 /// 对不上就说明这一份是半截的（哪怕它仍是一份合法文本）。
 pub fn catalog_ok(text: &str) -> bool {
     let mut lines = text.lines();
-    let Some(head) = lines.next() else { return false };
+    let Some(head) = lines.next() else {
+        return false;
+    };
     let mut f = head.split('\t');
     if f.next() != Some("CAT") {
         return false;
@@ -144,7 +150,10 @@ fn quarantine(path: &Path) {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().unwrap_or_default().to_string_lossy();
     let stamp = unsafe { crate::stamp_now() };
-    let _ = std::fs::rename(path, path.with_file_name(format!("{stem}.corrupt-{stamp}.{ext}")));
+    let _ = std::fs::rename(
+        path,
+        path.with_file_name(format!("{stem}.corrupt-{stamp}.{ext}")),
+    );
 }
 
 /// 可编辑的类别树。类别、顺序、图片归属全都记在自己那份自含库里，
@@ -208,7 +217,10 @@ impl CatEdit {
     }
 
     pub fn name(&self, id: i64) -> String {
-        self.idx.get(&id).map(|i| self.cats[*i].name.clone()).unwrap_or_default()
+        self.idx
+            .get(&id)
+            .map(|i| self.cats[*i].name.clone())
+            .unwrap_or_default()
     }
 
     pub fn child_ids(&self, id: i64) -> &[i64] {
@@ -221,7 +233,10 @@ impl CatEdit {
 
     /// 图片是否直属这个类别（不含子类别）。
     pub fn direct_has(&self, id: i64, path: &str) -> bool {
-        self.direct.get(&id).map(|s| s.contains(path)).unwrap_or(false)
+        self.direct
+            .get(&id)
+            .map(|s| s.contains(path))
+            .unwrap_or(false)
     }
 
     /// 图片挂在任意类别上（用来画缩略图角标）。
@@ -255,7 +270,9 @@ impl CatEdit {
             if id == root {
                 return true;
             }
-            let Some(&ci) = self.idx.get(&id) else { return false };
+            let Some(&ci) = self.idx.get(&id) else {
+                return false;
+            };
             let p = self.cats[ci].parent;
             if p == 0 || guard >= 64 {
                 return false;
@@ -266,7 +283,9 @@ impl CatEdit {
     }
 
     fn path_in(&self, path: &str, id: i64) -> bool {
-        let Some(set) = self.by_path.get(path) else { return false };
+        let Some(set) = self.by_path.get(path) else {
+            return false;
+        };
         set.iter().any(|&c| self.in_subtree(c, id))
     }
 
@@ -392,7 +411,12 @@ impl CatEdit {
                 }
                 self.rems.entry(id).or_default().insert(old.to_string());
                 self.adds.entry(id).or_default().insert(new_s.clone());
-            } else if self.adds.get_mut(&id).map(|s| s.remove(old)).unwrap_or(false) {
+            } else if self
+                .adds
+                .get_mut(&id)
+                .map(|s| s.remove(old))
+                .unwrap_or(false)
+            {
                 self.adds.entry(id).or_default().insert(new_s.clone());
             }
             self.rems.entry(id).or_default().remove(&new_s);
@@ -430,7 +454,9 @@ impl CatEdit {
     }
 
     pub fn rename_cat(&mut self, id: i64, name: &str) -> bool {
-        let Some(&ci) = self.idx.get(&id) else { return false };
+        let Some(&ci) = self.idx.get(&id) else {
+            return false;
+        };
         if self.cats[ci].name == name {
             return true;
         }
@@ -500,7 +526,11 @@ impl CatEdit {
         if id == 0 || !self.idx.contains_key(&id) {
             return None;
         }
-        let mut paths: Vec<String> = self.direct.get(&id).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+        let mut paths: Vec<String> = self
+            .direct
+            .get(&id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
         paths.sort();
         let kids = self.children.get(&id).cloned().unwrap_or_default();
         Some(CatSnap {
@@ -511,7 +541,11 @@ impl CatEdit {
     }
 
     pub fn paste_cat(&mut self, parent: i64, snap: &CatSnap) -> i64 {
-        let parent = if parent != 0 && self.idx.contains_key(&parent) { parent } else { 0 };
+        let parent = if parent != 0 && self.idx.contains_key(&parent) {
+            parent
+        } else {
+            0
+        };
         let name = self.unique_name(parent, &snap.name);
         let id = self.new_cat(parent, &name);
         for p in &snap.paths {
@@ -528,9 +562,16 @@ impl CatEdit {
         let siblings: &[i64] = if parent == 0 {
             &self.roots
         } else {
-            self.children.get(&parent).map(|v| v.as_slice()).unwrap_or(&[])
+            self.children
+                .get(&parent)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
         };
-        let taken = |name: &str| siblings.iter().any(|id| self.name(*id).eq_ignore_ascii_case(name));
+        let taken = |name: &str| {
+            siblings
+                .iter()
+                .any(|id| self.name(*id).eq_ignore_ascii_case(name))
+        };
         if !taken(base) {
             return base.to_string();
         }
@@ -550,8 +591,16 @@ impl CatEdit {
     pub fn new_cat(&mut self, parent: i64, name: &str) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
-        let parent = if parent != 0 && self.idx.contains_key(&parent) { parent } else { 0 };
-        self.cats.push(Cat { id, name: name.to_string(), parent });
+        let parent = if parent != 0 && self.idx.contains_key(&parent) {
+            parent
+        } else {
+            0
+        };
+        self.cats.push(Cat {
+            id,
+            name: name.to_string(),
+            parent,
+        });
         self.idx.insert(id, self.cats.len() - 1);
         if parent == 0 {
             self.roots.push(id);
@@ -565,7 +614,9 @@ impl CatEdit {
 
     /// 在同一级里挪动位置，delta=-1 上移、+1 下移。
     pub fn move_cat(&mut self, id: i64, delta: i32) -> bool {
-        let Some(&ci) = self.idx.get(&id) else { return false };
+        let Some(&ci) = self.idx.get(&id) else {
+            return false;
+        };
         let parent = self.cats[ci].parent;
         let is_root = parent == 0 || !self.idx.contains_key(&parent);
         let list = if is_root {
@@ -573,7 +624,9 @@ impl CatEdit {
         } else {
             self.children.entry(parent).or_default()
         };
-        let Some(pos) = list.iter().position(|x| *x == id) else { return false };
+        let Some(pos) = list.iter().position(|x| *x == id) else {
+            return false;
+        };
         let np = pos as i32 + delta;
         if np < 0 || np as usize >= list.len() {
             return false;
@@ -632,8 +685,7 @@ impl CatEdit {
         } else if let Some(t) = main_text {
             (t, OverlayLoad::Main)
         } else if let Some(t) = read_overlay(&bak) {
-            let _ = write_synced(&tmp, t.as_bytes())
-                .and_then(|()| replace_file(&tmp, path));
+            let _ = write_synced(&tmp, t.as_bytes()).and_then(|()| replace_file(&tmp, path));
             (t, OverlayLoad::Backup)
         } else if path.exists() || tmp.exists() || bak.exists() {
             // 现场每一份都留档，不能让下一次保存把它们盖掉。
@@ -662,13 +714,21 @@ impl CatEdit {
                 self.cats[ci].name = name;
                 self.renamed.insert(id);
                 let cur = self.cats[ci].parent;
-                let want = if parent != 0 && self.idx.contains_key(&parent) { parent } else { 0 };
+                let want = if parent != 0 && self.idx.contains_key(&parent) {
+                    parent
+                } else {
+                    0
+                };
                 if cur != want {
                     self.set_parent(id, want);
                 }
                 continue;
             }
-            let parent = if parent != 0 && self.idx.contains_key(&parent) { parent } else { 0 };
+            let parent = if parent != 0 && self.idx.contains_key(&parent) {
+                parent
+            } else {
+                0
+            };
             self.cats.push(Cat { id, name, parent });
             self.idx.insert(id, self.cats.len() - 1);
             if parent == 0 {
@@ -708,7 +768,11 @@ impl CatEdit {
             let mut ids: Vec<i64> = f[2]
                 .split(',')
                 .filter_map(|x| x.parse::<i64>().ok())
-                .filter(|i| self.idx.get(i).is_some_and(|c| self.cats[*c].parent == parent))
+                .filter(|i| {
+                    self.idx
+                        .get(i)
+                        .is_some_and(|c| self.cats[*c].parent == parent)
+                })
                 .collect();
             let cur: Vec<i64> = if parent == 0 {
                 self.roots.clone()
@@ -806,13 +870,21 @@ impl CatEdit {
             if me.idx.contains_key(id) {
                 continue;
             }
-            me.cats.push(Cat { id: *id, name: name.clone(), parent: 0 });
+            me.cats.push(Cat {
+                id: *id,
+                name: name.clone(),
+                parent: 0,
+            });
             me.idx.insert(*id, me.cats.len() - 1);
         }
         // 父级那一行可能排在后面，第二遍才挂树
         for (id, parent, _) in &rows {
             let ci = me.idx[id];
-            let want = if *parent != 0 && me.idx.contains_key(parent) { *parent } else { 0 };
+            let want = if *parent != 0 && me.idx.contains_key(parent) {
+                *parent
+            } else {
+                0
+            };
             me.cats[ci].parent = want;
             if want == 0 {
                 me.roots.push(*id);
@@ -861,7 +933,13 @@ impl CatEdit {
             }
         }
         // 本地新建的类别从十万往上起号，低号段整片留空，以后接别处的库也不会撞号
-        me.next_id = rows.iter().map(|r| r.0).max().unwrap_or(0).saturating_add(1).max(100_001);
+        me.next_id = rows
+            .iter()
+            .map(|r| r.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(100_001);
         me.base = me.direct.clone();
         me.rebuild_counts();
         (me, state)
@@ -875,7 +953,8 @@ impl CatEdit {
         let mut ids: Vec<i64> = self.idx.keys().copied().collect();
         ids.sort_unstable();
         let rows: usize = self.direct.values().map(|s| s.len()).sum();
-        let mut out = String::with_capacity(64 + rows * 90 + self.times.len() * 90 + ids.len() * 40);
+        let mut out =
+            String::with_capacity(64 + rows * 90 + self.times.len() * 90 + ids.len() * 40);
         let _ = write!(out, "CAT\t{}\t{rows}\t{}\n", ids.len(), self.times.len());
         for id in &ids {
             let c = &self.cats[self.idx[id]];
@@ -891,7 +970,11 @@ impl CatEdit {
             let _ = write!(out, "{k}");
         }
         out.push('\n');
-        let mut parents: Vec<(i64, &[i64])> = self.children.iter().map(|(p, v)| (*p, v.as_slice())).collect();
+        let mut parents: Vec<(i64, &[i64])> = self
+            .children
+            .iter()
+            .map(|(p, v)| (*p, v.as_slice()))
+            .collect();
         parents.sort_unstable_by_key(|x| x.0);
         for (p, kids) in parents {
             if kids.is_empty() {
@@ -907,7 +990,9 @@ impl CatEdit {
             out.push('\n');
         }
         for id in &ids {
-            let Some(set) = self.direct.get(id) else { continue };
+            let Some(set) = self.direct.get(id) else {
+                continue;
+            };
             let mut ps: Vec<&String> = set.iter().collect();
             ps.sort_unstable();
             for p in ps {
@@ -1018,12 +1103,26 @@ impl CatEdit {
         let mut seen = HashSet::new();
         let roots = self.roots.clone();
         for id in roots {
-            count_node(id, &self.children, &self.direct, &mut self.counts, &mut seen, 0);
+            count_node(
+                id,
+                &self.children,
+                &self.direct,
+                &mut self.counts,
+                &mut seen,
+                0,
+            );
         }
         let all: Vec<i64> = self.idx.keys().copied().collect();
         for id in all {
             if !self.counts.contains_key(&id) {
-                count_node(id, &self.children, &self.direct, &mut self.counts, &mut seen, 0);
+                count_node(
+                    id,
+                    &self.children,
+                    &self.direct,
+                    &mut self.counts,
+                    &mut seen,
+                    0,
+                );
             }
         }
     }

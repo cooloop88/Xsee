@@ -32,9 +32,5 @@ fn main() {
     let p2 = theme::skin_dir();
     println!("3. 皮肤挪走后重探   -> {}", p2.display());
 
-    println!(
-        "结论：缓存命中={}, 挪窝重探生效={}",
-        p1 == p1b,
-        p2 != p1
-    );
+    println!("结论：缓存命中={}, 挪窝重探生效={}", p1 == p1b, p2 != p1);
 }

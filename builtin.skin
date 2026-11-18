@@ -48,16 +48,17 @@ g.space_xxxl=32
 
 # 表面：这一版的核心就是玻璃——保留半透明与磨砂，不压平。
 #   sf.opacity 0.055 = CSS 的 rgba(255,255,255,.055)；sf.tint 取文字色作白纱（不是新色相）；
-#   sf.blur_radius 26 = CSS 的 backdrop-filter blur(26px)；sf.blur_sigma 取半径一半（既有口径）；
+#   sf.blur_radius 26 = CSS 的 backdrop-filter blur(26px)；sf.blur_sigma 上限 8（2026-11-11 定，
+#   全场收口，不再取半径一半）；
 #   sf.hi 0.11 = CSS 的 --edge rgba(255,255,255,.11)，即面板那 1px 发丝亮边；
 #   投影 CSS 是 0 22px 44px -22px rgba(0,0,0,.95)，负扩散没有对应的键，取 .72 当量（见清单）。
 sf.opacity=0.055
-sf.blur_sigma=13.0
+sf.blur_sigma=8.0
 sf.blur_radius=26.0
 sf.tint=0xe9edf2
 sf.shadow_alpha=0.72
 sf.shadow_blur=44.0
-sf.shadow_dy=22.0
+sf.shadow_dy=6.0
 sf.hi=0.11
 sf.stroke_w=1
 sf.frame=0
@@ -225,3 +226,4 @@ L.slots.bottom.pad_l=16
 L.slots.bottom.item.icon.cell=36
 L.slots.bottom.item.icon.h=36
 L.slots.bottom.item.icon.radius=18
+

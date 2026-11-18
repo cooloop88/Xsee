@@ -19,6 +19,9 @@ const MAX_PREVIEW: usize = 64 << 20;
 /// 先按 8MB 扫一遍，找不到完整的才放开窗口重扫。
 const RAW_WIN: usize = 8 << 20;
 const RAW_MAX: usize = 256 << 20;
+/// "这张预览够大、不用再往档尾找"的线：长边 1024。低于它的只可能是图标级
+/// 缩略图或小预览（Pentax 640×424 那档），档尾往往还躺着一张全幅的。
+const PREVIEW_MIN: u32 = 1024;
 
 fn ext(path: &str) -> Option<String> {
     Some(Path::new(path).extension()?.to_str()?.to_ascii_lowercase())
@@ -56,6 +59,9 @@ pub fn is_raw(path: &str) -> bool {
             | Some("srf")
             | Some("sr2")
             | Some("raw")
+            // GoPro 的 GPR 其实是 DNG 外壳，档里有厂商内嵌 JPEG；rawler 认得容器
+            // 但解不动它的压缩，预览这条路是唯一能看的。
+            | Some("gpr")
     )
 }
 
@@ -109,6 +115,28 @@ fn read_at(path: &str, off: usize, len: usize) -> Option<Vec<u8>> {
     Some(v)
 }
 
+/// 按偏移读**最多** len 字节，不要求读满：补读文件头之外的 IFD 时，那个 IFD
+/// 可能就贴着文件末尾，`read_exact` 会因为差几个字节把整段丢掉。
+fn read_upto(path: &str, off: usize, len: usize) -> Option<Vec<u8>> {
+    if len == 0 || len > MAX_PREVIEW {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    f.seek(SeekFrom::Start(off as u64)).ok()?;
+    let mut v = vec![0u8; len];
+    let mut got = 0usize;
+    while got < len {
+        match f.read(&mut v[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    v.truncate(got);
+    if v.len() >= 2 { Some(v) } else { None }
+}
+
 fn be16(b: &[u8], i: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize)
 }
@@ -127,20 +155,20 @@ fn le32(b: &[u8], i: usize) -> Option<usize> {
 
 /// TIFF 块的端序，true = 'II' 小端。
 #[derive(Clone, Copy)]
-struct Be(bool);
+pub(crate) struct Be(pub(crate) bool);
 
 impl Be {
-    fn u16(self, b: &[u8], i: usize) -> Option<usize> {
+    pub(crate) fn u16(self, b: &[u8], i: usize) -> Option<usize> {
         if self.0 { le16(b, i) } else { be16(b, i) }
     }
 
-    fn u32(self, b: &[u8], i: usize) -> Option<usize> {
+    pub(crate) fn u32(self, b: &[u8], i: usize) -> Option<usize> {
         if self.0 { le32(b, i) } else { be32(b, i) }
     }
 }
 
 /// 找到 TIFF 块起点：整个文件就是 TIFF/RAW 时在 0，JPEG 时在 APP1 的 Exif 载荷。
-fn tiff_at(buf: &[u8]) -> Option<(Be, usize)> {
+pub(crate) fn tiff_at(buf: &[u8]) -> Option<(Be, usize)> {
     if buf.starts_with(b"II") || buf.starts_with(b"MM") {
         let e = Be(buf[0] == b'I');
         // 版本 43 是 BigTIFF，条目宽度不一样，这里不当它 TIFF 使。
@@ -181,7 +209,7 @@ fn tiff_at(buf: &[u8]) -> Option<(Be, usize)> {
 }
 
 /// IFD0 起点（TIFF 里所有偏移都相对块起点）。
-fn ifd_at(buf: &[u8], e: Be, base: usize) -> Option<usize> {
+pub(crate) fn ifd_at(buf: &[u8], e: Be, base: usize) -> Option<usize> {
     let ifd = base + e.u32(buf, base + 4)?;
     if ifd + 2 > buf.len() {
         return None;
@@ -190,7 +218,7 @@ fn ifd_at(buf: &[u8], e: Be, base: usize) -> Option<usize> {
 }
 
 /// IFD 里查一个 tag 的数值。SHORT 和 LONG 都内联在条目第 9 字节起。
-fn ifd_val(buf: &[u8], e: Be, ifd: usize, tag: u16) -> Option<usize> {
+pub(crate) fn ifd_val(buf: &[u8], e: Be, ifd: usize, tag: u16) -> Option<usize> {
     let n = e.u16(buf, ifd)?;
     for k in 0..n {
         let en = ifd + 2 + k as usize * 12;
@@ -204,6 +232,45 @@ fn ifd_val(buf: &[u8], e: Be, ifd: usize, tag: u16) -> Option<usize> {
         };
     }
     None
+}
+
+/// IFD 里「偏移数组」型的 tag（典型就是 0x014A SubIFDs）。N==1 时值本身就是那个
+/// 偏移，N>1 时值指向一段 u32 数组。返回的都是相对 TIFF 头算的偏移，调用方加 base。
+/// 只认 LONG：SHORT 存不下一个偏移，真出现也说明这不是我们要的 tag。
+fn ifd_offsets(buf: &[u8], e: Be, ifd: usize, tag: u16) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(n) = e.u16(buf, ifd) else {
+        return out;
+    };
+    for k in 0..n {
+        let en = ifd + 2 + k * 12;
+        if e.u16(buf, en) != Some(tag as usize) || e.u16(buf, en + 2) != Some(4) {
+            continue;
+        }
+        let cnt = e.u32(buf, en + 4).unwrap_or(0);
+        // 32 是挡荒谬数的闸：真实 SubIFD 个数个位数。
+        if cnt == 0 || cnt > 32 {
+            break;
+        }
+        if cnt == 1 {
+            if let Some(v) = e.u32(buf, en + 8) {
+                if v > 0 {
+                    out.push(v);
+                }
+            }
+        } else {
+            let at = e.u32(buf, en + 8).unwrap_or(0);
+            for i in 0..cnt {
+                if let Some(v) = e.u32(buf, at + i * 4) {
+                    if v > 0 {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        break;
+    }
+    out
 }
 
 /// 方向档在文件里的落点：(值的字节下标, 是不是小端)。只读文件头那一截，
@@ -227,8 +294,11 @@ pub fn orient_slot(buf: &[u8]) -> Option<(usize, bool)> {
 }
 
 /// EXIF 方向档 1..=8，读不到当 1（不转）。JPEG 的 APP1、TIFF/RAW 的 IFD0 都走这里。
+/// 窗口用 `SNIFF`（64 KB）不是 `SNIFF_IFD`：Kodak DCR 的 IFD0 在 7072 字节处，
+/// 4 KB 的窗口够不着，这里读出 1、而同一张图的出图线（256 KB 头）读出 8，
+/// 于是底色/方向两套口径打架——尺寸说横、缩略图却转成竖。
 pub fn orientation(path: &str) -> u16 {
-    orient_of(&read_head(path, SNIFF_IFD).unwrap_or_default())
+    orient_of(&read_head(path, SNIFF).unwrap_or_default())
 }
 
 /// 方向已经从档头问出来了就别再开一次文件：出图线一趟只开一次档，
@@ -250,17 +320,63 @@ fn orient_of(d: &[u8]) -> u16 {
     }
 }
 
-/// 一次开文件把宽高和方向都拿走。先按 4KB 读：绝大多数格式的尺寸就在最前面几百字节
-/// 里。嗅不到再放开到 64KB 重读一次，只有 EXIF 缩略图很大那批 JPEG 走这一趟。
+/// 一次开文件把宽高和方向都拿走。
+/// 2026-11-13 22:10：原来是「先读 4KB，嗅不到再读 64KB」两趟。省下的 60KB 字节
+/// 在机械盘上连一个柱面都不到，而每趟 open 的定位是实打实的一次寻道 —— 一批
+/// EXIF 缩略图稍大的 JPEG 就要付两遍。现在固定读一趟 64KB，两种格式一起解决。
 pub fn sniff_orient(path: &str) -> (Option<(u32, u32)>, u16) {
-    let small = read_head(path, SNIFF_IFD).unwrap_or_default();
-    if let Some(d) = dims_of(&small) {
-        return (Some(d), orient_of(&small));
-    }
     let Some(d) = read_head(path, SNIFF) else {
-        return (None, orient_of(&small));
+        return (None, 1);
     };
-    (dims_of(&d), orient_of(&d))
+    let o = orient_of(&d);
+    if let Some(v) = dims_of(&d) {
+        return (Some(v), o);
+    }
+    // 相机 RAW 的 IFD0 是缩略图 IFD，尺寸标签根本没有，主图挂在 SubIFDs 上，
+    // 而那个偏移常在 64 KB 头之外（RX100M3 的 ARW 在 135 KB）。补读一次那小段。
+    (tiff_dims_deep(path, &d), o)
+}
+
+/// 头窗口里读不到尺寸时，按 0x014A 指的位置把 SubIFD 补读进来再取尺寸。
+/// IFD0 与 SubIFD 一视同仁取面积最大的那对；多页 TIFF 也顺带选对主图。
+/// 只读 8 KB：0x0100/0x0101 按 tag 排序都靠前，够。
+fn tiff_dims_deep(path: &str, head: &[u8]) -> Option<(u32, u32)> {
+    let (e, base) = tiff_at(head)?;
+    let ifd = ifd_at(head, e, base)?;
+    let mut cands = vec![ifd];
+    for sub in ifd_offsets(head, e, ifd, 0x014A) {
+        cands.push(base + sub);
+    }
+    let mut best = (0usize, 0usize);
+    for at in cands {
+        let mut pair = (
+            ifd_val(head, e, at, 0x0100),
+            ifd_val(head, e, at, 0x0101),
+        );
+        if pair.0.is_none() || pair.1.is_none() {
+            let Some(seg) = read_upto(path, at, SNIFF_IFD * 2) else {
+                continue;
+            };
+            pair = (ifd_val(&seg, e, 0, 0x0100), ifd_val(&seg, e, 0, 0x0101));
+        }
+        let (Some(w), Some(h)) = pair else { continue };
+        if w.saturating_mul(h) > best.0.saturating_mul(best.1) {
+            best = (w, h);
+        }
+    }
+    if best.0 > 0 && best.1 > 0 {
+        Some((best.0 as u32, best.1 as u32))
+    } else {
+        None
+    }
+}
+
+/// 已经整份读进内存时直接嗅宽高（小档单次读那条路用）：方向一并算进去，
+/// 返回口径与 `open_size` 一致（方向 5..=8 时已换成宽高互换）。
+/// 窗口就是整份文件，比 4KB / 64KB 那两趟更不会把 SOF 漏在后面。
+pub fn size_of_bytes(d: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = dims_of(d)?;
+    Some(if orient_of(d) >= 5 { (h, w) } else { (w, h) })
 }
 
 /// 只认文件头拿宽高：jpg 的 SOF、png 的 IHDR、gif 的 LSD、bmp 的 DIB、
@@ -318,10 +434,31 @@ fn dims_of(d: &[u8]) -> Option<(u32, u32)> {
     }
     if let Some((e, base)) = tiff_at(d) {
         let ifd = ifd_at(d, e, base)?;
-        return ok(
-            ifd_val(d, e, ifd, 0x0100)? as u32,
-            ifd_val(d, e, ifd, 0x0101)? as u32,
-        );
+        // 只读 IFD0 会认不出相机 RAW：ARW 实测 IFD0 是 160×120 的缩略图 IFD，
+        // 里面连 0x0100/0x0101 都没有（尺寸藏在缩略图 JPEG 的 SOF 里），主图挂在
+        // SubIFDs(0x014A) 上。认不出就落到 `open_size` 报错，查看器拿 1×1 兜底，
+        // 一拍 1:1 的盒子就成 1×1 像素——这就是「放大就不能看」的来路。
+        // 把所有候选 IFD 都过一遍取面积最大的那对，多页 TIFF 也顺带选对主图。
+        let mut cands = vec![ifd];
+        for sub in ifd_offsets(d, e, ifd, 0x014A) {
+            cands.push(base + sub);
+        }
+        let mut best = (0usize, 0usize);
+        for at in cands {
+            let (Some(w), Some(h)) = (
+                ifd_val(d, e, at, 0x0100),
+                ifd_val(d, e, at, 0x0101),
+            ) else {
+                continue;
+            };
+            if w.saturating_mul(h) > best.0.saturating_mul(best.1) {
+                best = (w, h);
+            }
+        }
+        if best.0 > 0 && best.1 > 0 {
+            return ok(best.0 as u32, best.1 as u32);
+        }
+        return None;
     }
     None
 }
@@ -358,18 +495,33 @@ pub fn embedded_bytes_at(path: &str, head: &[u8]) -> Option<Vec<u8>> {
 
 /// RAW 档里最大的那段连续 JPEG。各家预览存放位置不一样，按 SOI…EOI 扫
 /// 比按各家 IFD 猜结构稳；小段（图标级预览）当噪音跳过。
+///
+/// **头窗口里那张小就不能收手**：Pentax PEF 把 4928×3264 的全幅预览放在
+/// 21 MB 处，而前 8 MB 里还有一张 640×424，先命中就返回的话，整档真正的
+/// 预览永远拿不到（用户看到的是显影出来的脸 + 转错的方向）。所以头窗口里
+/// 的长边不到 `PREVIEW_MIN` 时继续扫整档，两边取大的。
 pub fn raw_preview(path: &str) -> Option<Vec<u8>> {
     let len = std::fs::metadata(path).ok()?.len() as usize;
     if len < 1024 || len > RAW_MAX {
         return None;
     }
-    if let Some(v) = blob_of(&read_head(path, RAW_WIN.min(len))?) {
-        return Some(v);
+    let head_best = blob_of(&read_head(path, RAW_WIN.min(len))?);
+    let head_ok = head_best
+        .as_ref()
+        .and_then(|v| size_of_bytes(v))
+        .map(|(w, h)| w.max(h) >= PREVIEW_MIN)
+        .unwrap_or(false);
+    if head_ok {
+        return head_best;
     }
     if len <= RAW_WIN {
-        return None;
+        return head_best;
     }
-    blob_of(&read_head(path, len.min(MAX_PREVIEW))?)
+    let full_best = blob_of(&read_head(path, len.min(MAX_PREVIEW))?);
+    match (head_best, full_best) {
+        (Some(a), Some(b)) => Some(if b.len() > a.len() { b } else { a }),
+        (a, b) => b.or(a),
+    }
 }
 
 fn blob_of(d: &[u8]) -> Option<Vec<u8>> {
@@ -377,22 +529,26 @@ fn blob_of(d: &[u8]) -> Option<Vec<u8>> {
     Some(d[s..s + l].to_vec())
 }
 
+/// 扫出最长的一段"看起来像 JPEG"的字节。
+///
+/// **必须验标记链**：只认 SOI…EOI 的话，CRW / IIQ / 3FR 这些档里没有 JPEG 的容器
+/// 会把熵编码数据里碰巧出现的 FF D8 FF … FF D9 当成预览（实测扫出过
+/// 21829×63319、13173×42378 这种尺寸），下游建解码器失败、或者拿一张乱码当预览。
+/// 这里顺着 APPn/DQT/SOF 走到 SOS，能走通且拿到过 SOF 尺寸的才算。
 fn largest_jpeg(d: &[u8]) -> Option<(usize, usize)> {
     let n = d.len();
     let (mut best_s, mut best_e) = (0usize, 0usize);
     let mut i = 0usize;
     while i + 4 <= n {
         if d[i] == 0xFF && d[i + 1] == 0xD8 && d[i + 2] == 0xFF {
-            let Some(j) = d[i + 3..].windows(2).position(|w| w == [0xFF, 0xD9]) else {
-                break;
-            };
-            let e = i + 3 + j + 2;
-            if e - i > best_e - best_s {
-                best_s = i;
-                best_e = e;
+            if let Some(e) = jpeg_end(d, i) {
+                if e - i > best_e - best_s {
+                    best_s = i;
+                    best_e = e;
+                }
+                i = e;
+                continue;
             }
-            i = e;
-            continue;
         }
         i += 1;
     }
@@ -401,6 +557,84 @@ fn largest_jpeg(d: &[u8]) -> Option<(usize, usize)> {
     } else {
         None
     }
+}
+
+/// 从 SOI 起顺着标记走到 SOS，拿到 SOF 尺寸再找 EOI。链断了就返回 None。
+/// 返回的是整段（含 EOI）的结束位置。
+fn jpeg_end(d: &[u8], s: usize) -> Option<usize> {
+    let n = d.len();
+    let mut i = s + 2;
+    let mut dims: Option<(u32, u32)> = None;
+    while i + 4 <= n {
+        if d[i] != 0xFF {
+            return None;
+        }
+        let m = d[i + 1];
+        if m == 0xFF {
+            // 标记前的填充字节
+            i += 1;
+            continue;
+        }
+        if m == 0xD9 {
+            return dims.map(|_| i + 2);
+        }
+        if m == 0x01 || (0xD0..=0xD7).contains(&m) {
+            i += 2;
+            continue;
+        }
+        let len = ((d[i + 2] as usize) << 8) | d[i + 3] as usize;
+        if len < 2 || i + 2 + len > n {
+            return None;
+        }
+        // 只认 baseline / extended / progressive 三种 SOF（C0/C1/C2）。
+        // **C3 是无损 JPEG——DNG 的 raw 数据本身就长这样**：按字节长度挑最大的话，
+        // 挑中的往往是 raw 分块（iPhone 的 252×378 lossless 比 852×640 的预览还长），
+        // 尺寸对得上却是一张没去马赛克的 raw。C5..C7、C9..CF 是差分/算术编码，
+        // WIC 与 image 都不认，同样跳过。
+        if (0xC0..=0xCF).contains(&m) && m != 0xC4 && m != 0xC8 && m != 0xCC {
+            if !(0xC0..=0xC2).contains(&m) {
+                return None;
+            }
+            if i + 9 > n {
+                return None;
+            }
+            let h = ((d[i + 5] as u32) << 8) | d[i + 6] as u32;
+            let w = ((d[i + 7] as u32) << 8) | d[i + 8] as u32;
+            if w == 0 || h == 0 || w > 30_000 || h > 30_000 {
+                return None;
+            }
+            dims = Some((w, h));
+        }
+        if m == 0xDA {
+            // 熵编码段：从 SOS 结束处找 EOI（跳过 FF00 填充和 RSTn）
+            if dims.is_none() {
+                return None;
+            }
+            let mut k = i + 2 + len;
+            while k + 1 < n {
+                if d[k] == 0xFF {
+                    let c = d[k + 1];
+                    if c == 0xD9 {
+                        return Some(k + 2);
+                    }
+                    if c == 0x00 || (0xD0..=0xD7).contains(&c) {
+                        k += 2;
+                        continue;
+                    }
+                    if c == 0xFF {
+                        k += 1;
+                        continue;
+                    }
+                    // 熵编码里出现其它标记：说明这段不是完整 JPEG
+                    return None;
+                }
+                k += 1;
+            }
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
 }
 
 fn psd(buf: &[u8]) -> Option<(usize, usize)> {
@@ -578,7 +812,11 @@ fn iloc_of(
         let bsz = (f1 >> 4) as usize;
         let idw = if ver >= 2 { 4 } else { 2 };
         let mut p = s + 6;
-        let count = if ver == 2 { be32(buf, p)? } else { be16(buf, p)? };
+        let count = if ver == 2 {
+            be32(buf, p)?
+        } else {
+            be16(buf, p)?
+        };
         p += if ver == 2 { 4 } else { 2 };
         for _ in 0..count.min(8192) {
             if p + idw + 4 > e {
@@ -664,6 +902,20 @@ fn exif_tiff(p: &[u8]) -> Option<(Be, usize)> {
 
 /// HEIC/HEIF 的档内预览：meta 里按 iinf/iloc 定位 Exif 条目 → 把条目读回来
 /// （位置在 256 KB 头之外也不要紧，报的是文件绝对位置）→ TIFF 块 → IFD1 那张 JPEG。
+/// 要的那一段已经在这份头里就直接切，不在才去读盘。小档单次读那条路把整份
+/// 文件当 head 传进来，这里就完全不用再开文件。
+pub(crate) fn at_or_read(path: &str, head: &[u8], off: usize, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return None;
+    }
+    if let Some(end) = off.checked_add(len) {
+        if end <= head.len() {
+            return Some(head[off..end].to_vec());
+        }
+    }
+    read_at(path, off, len)
+}
+
 fn heic_bytes(path: &str, head: &[u8]) -> Option<Vec<u8>> {
     if head.get(4..8) != Some(&[b'f', b't', b'y', b'p']) {
         return None;
@@ -673,13 +925,13 @@ fn heic_bytes(path: &str, head: &[u8]) -> Option<Vec<u8>> {
     let mdat = root.iter().find(|b| b.0 == *b"mdat").map(|b| b.1);
     let id = exif_id(head, meta.1, meta.2)?;
     let (off, len) = iloc_of(head, meta.1, meta.2, id, mdat)?;
-    let payload = read_at(path, off, len.min(EXIF_MAX))?;
+    let payload = at_or_read(path, head, off, len.min(EXIF_MAX))?;
     let (e, tiff) = exif_tiff(&payload)?;
     let (start, count) = exif(&payload, e, tiff)?;
     if start + count <= payload.len() {
         return Some(payload[start..start + count].to_vec());
     }
-    read_at(path, off + start, count)
+    at_or_read(path, head, off + start, count)
 }
 
 // ---------------------------------------------------------------- 测试

@@ -41,10 +41,25 @@ pub fn floats(path: &str) -> bool {
     matches!(ext_lower(path).as_str(), "hdr" | "pic" | "exr")
 }
 
-/// 这张要不要走屏幕档。相机 RAW 不在此列：它本来就只有一条内嵌预览。
+/// 屏幕档缓存总开关。**暂时关着**：双击查看一律真解码原图（RAW 就是重新显影），
+/// 不读也不写盘上那份已经把影调烘死的成品 JPEG。代码全部保留，改回 true 即恢复。
+///
+/// 关掉的原因：成品 JPEG 的影调/颜色是出图当时的，出图口径一改（比如 RAW 补了
+/// 自动色阶）旧档就和真解码对不上——「适应窗口」与「实际大小」同一张图两个样。
+const TIER_CACHE: bool = false;
+
+/// 这张要不要走屏幕档。相机 RAW 平时不在此列：只有机内预览，翻页本来就快；
+/// 真解码开着时显影要几百毫秒起，和 PSD/TIFF 同样值得存一份。
+/// RAW 以前从没存过屏幕档，开关换挡不存在新旧口径混缓存。
 pub fn wants(path: &str, nw: u32, nh: u32) -> bool {
-    if has_tier(path) || crate::preview::is_raw(path) {
+    if !TIER_CACHE {
         return false;
+    }
+    if has_tier(path) {
+        return false;
+    }
+    if crate::preview::is_raw(path) {
+        return crate::job::raw_dev_on();
     }
     // 浮点环境图不管多大都要整份读进来做色调映射，不设尺寸门槛：
     // 2K 的 hdr 也存，翻第二遍就是 25 毫秒。
@@ -95,6 +110,9 @@ pub fn load(path: &str, nw: u32, nh: u32) -> Option<View> {
 
 /// 把已经按 box_of 解好的这一帧存成屏幕档。解的不是这一档就别存。
 pub fn save(path: &str, v: &View) {
+    if !TIER_CACHE {
+        return;
+    }
     let (bw, bh) = box_of(v.nw, v.nh);
     if (v.w as u64) * (v.h as u64) * 2 < (bw as u64) * (bh as u64) {
         return;
@@ -103,11 +121,7 @@ pub fn save(path: &str, v: &View) {
     for p in v.px.chunks_exact(4) {
         px.extend_from_slice(&[p[2], p[1], p[0], 0xFF]);
     }
-    let img = Rgba {
-        w: v.w,
-        h: v.h,
-        px,
-    };
+    let img = Rgba { w: v.w, h: v.h, px };
     let Some(jpg) = cache::encode_quality(&img, QUALITY) else {
         return;
     };

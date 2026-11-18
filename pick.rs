@@ -16,19 +16,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DEFAULT_CHARSET, DT_CENTER,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, EnumFontFamiliesExW, GetDC,
     HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, SetDIBitsToDevice, TEXTMETRICW,
 };
 use windows::Win32::Storage::FileSystem::GetLogicalDrives;
-use windows::Win32::UI::Shell::StrCmpLogicalW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextLengthW, GetWindowTextW,
-};
+use windows::Win32::UI::Shell::StrCmpLogicalW;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+use windows::core::PCWSTR;
 
 use crate::glyphs;
 use crate::scan;
@@ -41,7 +39,7 @@ use crate::ui::kit;
 use crate::ui::list;
 use crate::ui::paint_gdi;
 use crate::ui::palette::{
-    icon_ink, sel_face, AccentRole, BorderRole, IconRole, SkinRoles, StateRole, Surface, TextRole,
+    AccentRole, BorderRole, IconRole, SkinRoles, StateRole, Surface, TextRole, icon_ink, sel_face,
 };
 use crate::ui::tokens::{Space, Tokens};
 
@@ -114,7 +112,10 @@ pub struct Hooks {
 
 impl Hooks {
     pub fn done<F: FnOnce(HWND, Outcome) + Send + 'static>(f: F) -> Self {
-        Self { done: Some(Box::new(f)), ..Self::default() }
+        Self {
+            done: Some(Box::new(f)),
+            ..Self::default()
+        }
     }
     pub fn live<F: Fn(HWND, Live) + Send + Sync + 'static>(mut self, f: F) -> Self {
         self.live = Some(Arc::new(f));
@@ -194,12 +195,17 @@ impl FileSpec {
 }
 
 fn ext_table(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| (*s).trim_start_matches('.').to_ascii_lowercase()).collect()
+    list.iter()
+        .map(|s| (*s).trim_start_matches('.').to_ascii_lowercase())
+        .collect()
 }
 
 /// 「图片 + 所有文件」这一组过滤器：屏幕贴图、看图那条线共用，扩展名表只写一次。
 pub fn image_filters(exts: &[&str]) -> Vec<(String, Vec<String>)> {
-    vec![("图片".to_string(), ext_table(exts)), ("所有文件".to_string(), Vec::new())]
+    vec![
+        ("图片".to_string(), ext_table(exts)),
+        ("所有文件".to_string(), Vec::new()),
+    ]
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -241,14 +247,38 @@ struct Entry {
     dir: bool,
 }
 
-/// 此电脑那一层：逻辑盘符。
+/// "此电脑"层最上面那一行：用户桌面的虚拟入口（他 2026-11-11 点的：光有三个盘，
+/// 挑张桌面壁纸还得 C 盘→Users→一层层点）。名字在这里只管显示与命中，
+/// 真路径由 [`desktop_dir`] 给——进/退在 [`FilePick::enter`] 和 [`FilePick::up`]
+/// 里特判；这一层不会有人真的建一个叫"桌面"的目录。
+const DESKTOP_ENTRY: &str = "桌面";
+
+/// 用户桌面。与主窗左树第一项（`browse` 的 `desktop_dir`）同一算法，两边必须
+/// 对上：文件框从这里进去、树里亮的就是同一行。
+fn desktop_dir() -> Option<String> {
+    let home = std::env::var("USERPROFILE").ok()?;
+    let home = home.trim_end_matches('\\').to_string();
+    if home.is_empty() {
+        return None;
+    }
+    let d = format!("{home}\\Desktop");
+    Path::new(&d).is_dir().then_some(d)
+}
+
+/// 此电脑那一层：桌面入口 + 逻辑盘符。
 fn drives() -> Vec<Entry> {
+    let mut out = vec![Entry {
+        name: DESKTOP_ENTRY.to_string(),
+        dir: true,
+    }];
     let mask = unsafe { GetLogicalDrives() };
-    let mut out = Vec::new();
     for i in 0..26u32 {
         if mask & (1 << i) != 0 {
             let c = (b'A' + i as u8) as char;
-            out.push(Entry { name: format!("{c}:\\"), dir: true });
+            out.push(Entry {
+                name: format!("{c}:\\"),
+                dir: true,
+            });
         }
     }
     out
@@ -286,7 +316,11 @@ pub struct FilePick {
 impl FilePick {
     pub fn new(spec: FileSpec) -> Self {
         let mut p = Self {
-            dir: if spec.init_dir.is_empty() { String::new() } else { norm_dir(&spec.init_dir) },
+            dir: if spec.init_dir.is_empty() {
+                String::new()
+            } else {
+                norm_dir(&spec.init_dir)
+            },
             spec,
             entries: Vec::new(),
             sel: usize::MAX,
@@ -337,12 +371,15 @@ impl FilePick {
     }
 
     fn reload(&mut self) {
+        // 自绘选择器也照资源管理器的显示开关走：系统关了就别把隐藏项列出来，
+        // 系统开了（连受保护的系统文件一起开）才露面。
+        let view = scan::hidden_view();
         let mut list: Vec<Entry> = if self.dir.is_empty() {
             drives()
         } else {
             scan::read_level(&self.dir)
                 .into_iter()
-                .filter(|it| !it.hidden)
+                .filter(|it| view.allows(it.hidden, it.system))
                 .map(|it| Entry {
                     name: it.path.rsplit('\\').next().unwrap_or(&it.path).to_string(),
                     dir: it.is_dir,
@@ -350,11 +387,16 @@ impl FilePick {
                 .collect()
         };
         list.retain(|e| self.wanted(e));
-        list.sort_by(|a, b| match (a.dir, b.dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => cmp_logical(&a.name, &b.name),
-        });
+        if self.dir.is_empty() {
+            // "此电脑"层：桌面在首、盘符按字母，这一层的序就是设计序，
+            // 不进文件名排序——StrCmpLogicalW 会把"桌面"排到盘符后面去。
+        } else {
+            list.sort_by(|a, b| match (a.dir, b.dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => cmp_logical(&a.name, &b.name),
+            });
+        }
         self.entries = list;
         self.sel = usize::MAX;
         self.anchor = usize::MAX;
@@ -376,6 +418,16 @@ impl FilePick {
     fn up(&mut self) {
         if self.dir.is_empty() {
             return;
+        }
+        // "此电脑→桌面"进去的，回退直接回此电脑：Desktop 的真上级是用户目录，
+        // 按文件系统走一级会把人扔进 C:\Users\…，反而离出发点更远。
+        if let Some(d) = desktop_dir() {
+            if norm_dir(&d) == self.dir {
+                self.dir.clear();
+                self.msg.clear();
+                self.reload();
+                return;
+            }
         }
         let d = self.dir.trim_end_matches('\\');
         let parent = match Path::new(d).parent() {
@@ -413,7 +465,18 @@ impl FilePick {
         if !e.dir {
             return;
         }
-        self.dir = join(&self.dir, &e.name);
+        // "此电脑"层的桌面是虚拟入口：真路径不在这一层的名字里。
+        if self.dir.is_empty() && e.name == DESKTOP_ENTRY {
+            match desktop_dir() {
+                Some(d) => self.dir = norm_dir(&d),
+                None => {
+                    self.msg = "找不到桌面文件夹".to_string();
+                    return;
+                }
+            }
+        } else {
+            self.dir = join(&self.dir, &e.name);
+        }
         self.msg.clear();
         self.name.clear();
         self.reload();
@@ -443,14 +506,24 @@ impl FilePick {
     }
 
     fn commit_rename(&mut self, text: &str) {
-        let Some(i) = self.renaming.take() else { return };
+        let Some(i) = self.renaming.take() else {
+            return;
+        };
         let Some(e) = self.entries.get(i) else { return };
+        // "此电脑"层的桌面入口是虚拟行，没有可改名的真路径（同 new_folder 的口径）。
+        if self.dir.is_empty() {
+            self.msg = "此电脑这一层没有可改名的对象".to_string();
+            return;
+        }
         let new = text.trim();
         let old = e.name.clone();
         if new.is_empty() || new == old {
             return;
         }
-        if new.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        if new
+            .chars()
+            .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
             self.msg = "名字里不能有 \\ / : * ? \" < > |".to_string();
             return;
         }
@@ -580,7 +653,11 @@ fn rgb_to_hsv(c: u32) -> (f64, f64, f64) {
     } else {
         60.0 * (((r - g) / d) + 4.0)
     };
-    (h.rem_euclid(360.0), if mx == 0.0 { 0.0 } else { d / mx }, mx)
+    (
+        h.rem_euclid(360.0),
+        if mx == 0.0 { 0.0 } else { d / mx },
+        mx,
+    )
 }
 
 fn parse_hex(s: &str) -> Option<u32> {
@@ -599,7 +676,9 @@ pub struct ColorPick {
     old: u32,
     hex: String,
     sv_bits: Vec<u32>,
-    sv_key: (i32, i32, i32),
+    sv_key: (i32, i32),
+    /// 上次烘进 sv_bits 的色相：色相变一格就整块重烘。
+    sv_hue: f64,
     hue_bits: Vec<u32>,
     hue_key: (i32, i32),
     grab: Grab,
@@ -615,7 +694,8 @@ impl ColorPick {
             old: c,
             hex: format!("#{c:06X}"),
             sv_bits: Vec::new(),
-            sv_key: (-1, -1, -1),
+            sv_key: (-1, -1),
+            sv_hue: -1.0,
             hue_bits: Vec::new(),
             hue_key: (-1, -1),
             grab: Grab::None,
@@ -646,18 +726,18 @@ impl ColorPick {
     }
 
     fn sv_buf(&mut self, w: usize, h: usize) -> &[u32] {
-        let key = (w as i32, h as i32, (self.h * 6.0).round() as i32);
-        if self.sv_key != key || self.sv_bits.len() != w * h {
+        let key = (w as i32, h as i32);
+        if self.sv_key != key || self.sv_hue != self.h || self.sv_bits.len() != w * h {
             self.sv_bits.resize(w * h, 0);
-            let hue = key.2 as f64 * 60.0;
             for y in 0..h {
                 let v = 1.0 - y as f64 / (h.max(2) - 1) as f64;
                 for x in 0..w {
                     let s = x as f64 / (w.max(2) - 1) as f64;
-                    self.sv_bits[y * w + x] = hsv_to_rgb(hue, s, v);
+                    self.sv_bits[y * w + x] = hsv_to_rgb(self.h, s, v);
                 }
             }
             self.sv_key = key;
+            self.sv_hue = self.h;
         }
         &self.sv_bits
     }
@@ -732,7 +812,13 @@ pub unsafe fn faces() -> Vec<String> {
     let hdc = GetDC(None);
     let mut lf = LOGFONTW::default();
     lf.lfCharSet = DEFAULT_CHARSET;
-    let _ = EnumFontFamiliesExW(hdc, &lf, Some(enum_face), LPARAM(&mut v as *mut _ as isize), 0);
+    let _ = EnumFontFamiliesExW(
+        hdc,
+        &lf,
+        Some(enum_face),
+        LPARAM(&mut v as *mut _ as isize),
+        0,
+    );
     let _ = ReleaseDC(None, hdc);
     v.sort_by_key(|s| s.to_lowercase());
     v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -781,7 +867,11 @@ impl FontPick {
     pub fn new(face: &str, px: i32) -> Self {
         let mut p = Self::default();
         p.faces = unsafe { faces() };
-        p.sel = p.faces.iter().position(|f| f.eq_ignore_ascii_case(face)).unwrap_or(usize::MAX);
+        p.sel = p
+            .faces
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(face))
+            .unwrap_or(usize::MAX);
         p.preview_px = px;
         p
     }
@@ -792,7 +882,9 @@ impl FontPick {
 
     /// 预览字按当前选中字面和 24 设计像素那一档重建；换了才动。
     fn sync_preview(&mut self, px: i32) {
-        let Some(face) = self.current().map(|s| s.to_string()) else { return };
+        let Some(face) = self.current().map(|s| s.to_string()) else {
+            return;
+        };
         if face == self.preview_face && px == self.preview_px && !self.preview.0.is_null() {
             return;
         }
@@ -825,13 +917,25 @@ pub struct Pick {
 
 impl Pick {
     pub fn file(spec: FileSpec) -> Self {
-        Self { kind: PickKind::File(FilePick::new(spec)), edits: HashMap::new(), focus: None }
+        Self {
+            kind: PickKind::File(FilePick::new(spec)),
+            edits: HashMap::new(),
+            focus: None,
+        }
     }
     pub fn color(c: u32) -> Self {
-        Self { kind: PickKind::Color(ColorPick::new(c)), edits: HashMap::new(), focus: None }
+        Self {
+            kind: PickKind::Color(ColorPick::new(c)),
+            edits: HashMap::new(),
+            focus: None,
+        }
     }
     pub fn font(face: &str, px: i32) -> Self {
-        Self { kind: PickKind::Font(FontPick::new(face, px)), edits: HashMap::new(), focus: None }
+        Self {
+            kind: PickKind::Font(FontPick::new(face, px)),
+            edits: HashMap::new(),
+            focus: None,
+        }
     }
 
     pub fn title(&self) -> String {
@@ -871,11 +975,7 @@ impl Pick {
                 if f.spec.folder {
                     "选择文件夹"
                 } else if f.spec.save {
-                    if f.confirm_over {
-                        "覆盖"
-                    } else {
-                        "保存"
-                    }
+                    if f.confirm_over { "覆盖" } else { "保存" }
                 } else {
                     "打开"
                 }
@@ -1089,21 +1189,27 @@ impl Pick {
                         if total <= view {
                             return Act::None;
                         }
-                        let thumb = list::thumb_rect(g.track, f.scroll as i32 * g.row_h, view, total);
+                        let thumb =
+                            list::thumb_rect(g.track, f.scroll as i32 * g.row_h, view, total);
                         if over(&thumb, x, y) {
                             f.grab = Grab::Sb;
                             f.sb_off = y - thumb.top;
                             return Act::Capture;
                         }
-                        let span = (g.track.bottom - g.track.top - (thumb.bottom - thumb.top)).max(1);
-                        let t = ((y - g.track.top - (thumb.bottom - thumb.top) / 2) as f64 / span as f64).clamp(0.0, 1.0);
+                        let span =
+                            (g.track.bottom - g.track.top - (thumb.bottom - thumb.top)).max(1);
+                        let t = ((y - g.track.top - (thumb.bottom - thumb.top) / 2) as f64
+                            / span as f64)
+                            .clamp(0.0, 1.0);
                         let max = (n as i32).saturating_sub(g.visible as i32).max(1);
                         f.scroll = (t * max as f64).round() as usize;
                         Act::None
                     }
                     i if i >= ID_ROW => {
                         let i = i - ID_ROW;
-                        let Some(e) = f.entries.get(i) else { return Act::None };
+                        let Some(e) = f.entries.get(i) else {
+                            return Act::None;
+                        };
                         let is_dir = e.dir;
                         if shift && f.anchor != usize::MAX && f.spec.multi {
                             let (a, b) = (f.anchor.min(i), f.anchor.max(i));
@@ -1187,7 +1293,9 @@ impl Pick {
                         return Act::Capture;
                     }
                     let span = (g.track.bottom - g.track.top - (thumb.bottom - thumb.top)).max(1);
-                    let t = ((y - g.track.top - (thumb.bottom - thumb.top) / 2) as f64 / span as f64).clamp(0.0, 1.0);
+                    let t = ((y - g.track.top - (thumb.bottom - thumb.top) / 2) as f64
+                        / span as f64)
+                        .clamp(0.0, 1.0);
                     let max = (n as i32).saturating_sub(g.visible as i32).max(1);
                     f.scroll = (t * max as f64).round() as usize;
                     Act::None
@@ -1209,18 +1317,18 @@ impl Pick {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn key(
-        &mut self,
-        rect: RECT,
-        top: i32,
-        k: f64,
-        vk: u32,
-        ctrl: bool,
-        shift: bool,
-    ) -> Act {
+    pub fn key(&mut self, rect: RECT, top: i32, k: f64, vk: u32, ctrl: bool, shift: bool) -> Act {
         let focus = self.focus_id();
-        let path_text = if vk == VK_ENTER && focus == Some(E_PATH) { Some(self.edit_text(E_PATH)) } else { None };
-        let rename_text = if vk == VK_ENTER && focus == Some(E_RENAME) { Some(self.edit_text(E_RENAME)) } else { None };
+        let path_text = if vk == VK_ENTER && focus == Some(E_PATH) {
+            Some(self.edit_text(E_PATH))
+        } else {
+            None
+        };
+        let rename_text = if vk == VK_ENTER && focus == Some(E_RENAME) {
+            Some(self.edit_text(E_RENAME))
+        } else {
+            None
+        };
         match &mut self.kind {
             PickKind::File(f) => {
                 if let Some(t) = path_text {
@@ -1281,13 +1389,18 @@ impl Pick {
                     }
                     VK_A if ctrl => {
                         if f.spec.multi {
-                            f.marked =
-                                f.entries.iter().filter(|e| !e.dir).map(|e| e.name.clone()).collect();
+                            f.marked = f
+                                .entries
+                                .iter()
+                                .filter(|e| !e.dir)
+                                .map(|e| e.name.clone())
+                                .collect();
                         }
                         Act::None
                     }
                     VK_F2 if !shift => {
-                        if f.sel != usize::MAX {
+                        // "此电脑"层（桌面入口+盘符）没有可改名的真路径，不弹改名框。
+                        if f.sel != usize::MAX && !f.dir.is_empty() {
                             f.renaming = Some(f.sel);
                             self.focus = Some(E_RENAME);
                         }
@@ -1485,11 +1598,31 @@ impl Pick {
         // 按钮排：主行动钮在最右，与全软件对话框同一排法。
         let row = dialog::btn_rects(rect.right - pad, rect.bottom - pad, 2, &tk);
         let (r0, _, _) = unsafe {
-            kit::action_button(hdc, &tk, skin, row[0], "取消", true, font_btn, skin.surface(Surface::Popup), pt)
+            kit::action_button(
+                hdc,
+                &tk,
+                skin,
+                row[0],
+                "取消",
+                true,
+                font_btn,
+                skin.surface(Surface::Popup),
+                pt,
+            )
         };
         ui.push_hit((ID_CANCEL, r0));
         let (r1, _, _) = unsafe {
-            kit::action_button(hdc, &tk, skin, row[1], ok_label, ok_on, font_btn, skin.surface(Surface::Popup), pt)
+            kit::action_button(
+                hdc,
+                &tk,
+                skin,
+                row[1],
+                ok_label,
+                ok_on,
+                font_btn,
+                skin.surface(Surface::Popup),
+                pt,
+            )
         };
         if ok_on {
             ui.push_hit((ID_OK, r1));
@@ -1512,7 +1645,6 @@ impl Pick {
 }
 
 struct FileGeom {
-    body: RECT,
     top_row: RECT,
     bottom_row: RECT,
     list: RECT,
@@ -1540,7 +1672,12 @@ fn file_geom(f: &FilePick, rect: RECT, top: i32, k: f64) -> FileGeom {
     let gap = tk.space(Space::Sm);
     let fh = tk.field_h();
     let body = body_rect(rect, top, k);
-    let top_row = RECT { left: body.left, top: body.top, right: body.right, bottom: body.top + fh };
+    let top_row = RECT {
+        left: body.left,
+        top: body.top,
+        right: body.right,
+        bottom: body.top + fh,
+    };
     let bottom_row = RECT {
         left: body.left,
         top: body.bottom - fh,
@@ -1548,7 +1685,11 @@ fn file_geom(f: &FilePick, rect: RECT, top: i32, k: f64) -> FileGeom {
         bottom: body.bottom,
     };
     let label_w = if f.spec.folder { 0 } else { tk.px(56.0) };
-    let filter_w = if !f.spec.folder && f.spec.filters.len() > 1 { tk.px(104.0) } else { 0 };
+    let filter_w = if !f.spec.folder && f.spec.filters.len() > 1 {
+        tk.px(104.0)
+    } else {
+        0
+    };
     let name_r = RECT {
         left: bottom_row.left + label_w,
         top: bottom_row.top,
@@ -1561,7 +1702,12 @@ fn file_geom(f: &FilePick, rect: RECT, top: i32, k: f64) -> FileGeom {
         right: bottom_row.right,
         bottom: bottom_row.bottom,
     };
-    let list = RECT { left: body.left, top: top_row.bottom + gap, right: body.right, bottom: bottom_row.top - gap };
+    let list = RECT {
+        left: body.left,
+        top: top_row.bottom + gap,
+        right: body.right,
+        bottom: bottom_row.top - gap,
+    };
     let bar = list::bar_w(&tk);
     let track = RECT {
         left: list.right - bar - 2,
@@ -1571,7 +1717,17 @@ fn file_geom(f: &FilePick, rect: RECT, top: i32, k: f64) -> FileGeom {
     };
     let row_h = tk.item_side();
     let visible = ((list.bottom - list.top) / row_h).max(0) as usize;
-    FileGeom { body, top_row, bottom_row, list, track, row_h, visible, name_r, filter, label_w }
+    FileGeom {
+        top_row,
+        bottom_row,
+        list,
+        track,
+        row_h,
+        visible,
+        name_r,
+        filter,
+        label_w,
+    }
 }
 
 struct ColorGeom {
@@ -1593,11 +1749,31 @@ fn color_geom(rect: RECT, top: i32, k: f64) -> ColorGeom {
     let body_h = (body.bottom - body.top).max(1);
     let sw = (body_h - block - gap * 3 - tk.px(18.0)).clamp(tk.px(120.0), tk.px(250.0));
     let hue_w = tk.px(16.0);
-    let sv = RECT { left: body.left, top: body.top, right: body.right - hue_w - gap, bottom: body.top + sw };
-    let hue = RECT { left: sv.right + gap, top: sv.top, right: body.right, bottom: sv.bottom };
+    let sv = RECT {
+        left: body.left,
+        top: body.top,
+        right: body.right - hue_w - gap,
+        bottom: body.top + sw,
+    };
+    let hue = RECT {
+        left: sv.right + gap,
+        top: sv.top,
+        right: body.right,
+        bottom: sv.bottom,
+    };
     let by = sv.bottom + gap;
-    let old = RECT { left: sv.left, top: by, right: sv.left + block, bottom: by + block };
-    let new = RECT { left: old.right + gap, top: by, right: old.right + gap + block, bottom: by + block };
+    let old = RECT {
+        left: sv.left,
+        top: by,
+        right: sv.left + block,
+        bottom: by + block,
+    };
+    let new = RECT {
+        left: old.right + gap,
+        top: by,
+        right: old.right + gap + block,
+        bottom: by + block,
+    };
     let hex = RECT {
         left: new.right + pad,
         top: by,
@@ -1610,7 +1786,15 @@ fn color_geom(rect: RECT, top: i32, k: f64) -> ColorGeom {
         right: body.right,
         bottom: hex.bottom + gap + tk.px(18.0),
     };
-    ColorGeom { sv, hue, old, new, hex, rgb: rgb_r, block }
+    ColorGeom {
+        sv,
+        hue,
+        old,
+        new,
+        hex,
+        rgb: rgb_r,
+        block,
+    }
 }
 
 struct FontGeom {
@@ -1626,7 +1810,12 @@ fn font_geom(rect: RECT, top: i32, k: f64) -> FontGeom {
     let gap = tk.space(Space::Md);
     let body = body_rect(rect, top, k);
     let list_w = tk.px(230.0);
-    let list = RECT { left: body.left, top: body.top, right: body.left + list_w, bottom: body.bottom };
+    let list = RECT {
+        left: body.left,
+        top: body.top,
+        right: body.left + list_w,
+        bottom: body.bottom,
+    };
     let bar = list::bar_w(&tk);
     let track = RECT {
         left: list.right - bar - 2,
@@ -1636,27 +1825,62 @@ fn font_geom(rect: RECT, top: i32, k: f64) -> FontGeom {
     };
     let row_h = tk.item_side();
     let visible = ((list.bottom - list.top) / row_h).max(0) as usize;
-    let preview = RECT { left: list.right + gap, top: body.top, right: body.right, bottom: body.bottom };
-    FontGeom { list, track, row_h, visible, preview }
+    let preview = RECT {
+        left: list.right + gap,
+        top: body.top,
+        right: body.right,
+        bottom: body.bottom,
+    };
+    FontGeom {
+        list,
+        track,
+        row_h,
+        visible,
+        preview,
+    }
 }
 
 // ───────────────────────────── 绘制 ─────────────────────────────
 
 fn txt_ell(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT) {
-    unsafe { paint_gdi::text(hdc, r, s, c, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS) };
+    unsafe {
+        paint_gdi::text(
+            hdc,
+            r,
+            s,
+            c,
+            font,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        )
+    };
 }
 
 fn txt_mid(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT) {
     unsafe { paint_gdi::text(hdc, r, s, c, font, DT_CENTER | DT_SINGLELINE | DT_VCENTER) };
 }
 
-unsafe fn icon_button(hdc: HDC, rect: RECT, path: &str, w: f64, skin: &Skin, k: f64, pt: (i32, i32)) -> State {
+unsafe fn icon_button(
+    hdc: HDC,
+    rect: RECT,
+    path: &str,
+    w: f64,
+    skin: &Skin,
+    k: f64,
+    pt: (i32, i32),
+) -> State {
     let tk = Tokens::new(k);
     let bg = skin.surface(Surface::Field);
     let hov = over(&rect, pt.0, pt.1);
     let rad = tk.radius(rect.bottom - rect.top);
     if hov {
-        crate::glass::fill_round(hdc, &rect, rad, rad, skin.state_bg(StateRole::Hover, bg), 255);
+        crate::glass::fill_round(
+            hdc,
+            &rect,
+            rad,
+            rad,
+            skin.state_bg(StateRole::Hover, bg),
+            255,
+        );
     }
     let ink = icon_ink(skin, if hov { Fill::Hover } else { Fill::Normal }, bg);
     let sz = tk.icon_fit((rect.right - rect.left).min(rect.bottom - rect.top));
@@ -1664,7 +1888,10 @@ unsafe fn icon_button(hdc: HDC, rect: RECT, path: &str, w: f64, skin: &Skin, k: 
     let x = (rect.left + rect.right) / 2 - (12.0 * u) as i32;
     let y = (rect.top + rect.bottom) / 2 - (12.0 * u) as i32;
     glyphs::stroke_svg(hdc, x, y, u, ink, w, path);
-    State { hover: hov, ..State::default() }
+    State {
+        hover: hov,
+        ..State::default()
+    }
 }
 
 /// 文件夹那一枚：实心两笔，颜色钉死在主题色本体（不跟图标主题走）。
@@ -1672,15 +1899,42 @@ unsafe fn folder_icon(hdc: HDC, x: i32, y: i32, sz: i32, skin: &Skin) {
     let u = sz as f64 / 24.0;
     let col = skin.accent(AccentRole::Base);
     let bg = skin.surface(Surface::Field);
-    glyphs::fill_svg(hdc, x, y, u, col, bg, 1.0, "M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v3H3z");
-    glyphs::fill_svg(hdc, x, y, u, col, bg, 0.72, "M3 10h18v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z");
+    glyphs::fill_svg(
+        hdc,
+        x,
+        y,
+        u,
+        col,
+        bg,
+        1.0,
+        "M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v3H3z",
+    );
+    glyphs::fill_svg(
+        hdc,
+        x,
+        y,
+        u,
+        col,
+        bg,
+        0.72,
+        "M3 10h18v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z",
+    );
 }
 
 unsafe fn drive_icon(hdc: HDC, x: i32, y: i32, sz: i32, skin: &Skin) {
     let u = sz as f64 / 24.0;
     let col = skin.icon(IconRole::Default);
     let bg = skin.surface(Surface::Field);
-    glyphs::fill_svg(hdc, x, y, u, col, bg, 1.0, "M3 8h18v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z");
+    glyphs::fill_svg(
+        hdc,
+        x,
+        y,
+        u,
+        col,
+        bg,
+        1.0,
+        "M3 8h18v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z",
+    );
     // 门禁放行：硬盘图标侧壁那道高光，是图标画稿的一部分，不随皮肤取色
     glyphs::ell_svg(hdc, x, y, u, 0xffffff, bg, 0.8, 18.0, 12.5, 1.2);
     glyphs::fill_svg(hdc, x, y, u, col, bg, 0.6, "M5 5h9l2 3H4z");
@@ -1689,7 +1943,11 @@ unsafe fn drive_icon(hdc: HDC, x: i32, y: i32, sz: i32, skin: &Skin) {
 unsafe fn file_icon(hdc: HDC, r: &RECT, name: &str, skin: &Skin, dir: &str) {
     let bg = skin.surface(Surface::Field);
     let sz = (r.right - r.left).max(2);
-    let path = if dir.is_empty() { name.to_string() } else { join(dir, name) };
+    let path = if dir.is_empty() {
+        name.to_string()
+    } else {
+        join(dir, name)
+    };
     if sysicon::draw(hdc, &path, r.left, r.top, sz, bg) {
         return;
     }
@@ -1714,18 +1972,36 @@ unsafe fn paint_file(
     let fb = skin.surface(Surface::Field);
     let fh = tk.field_h();
     // 顶行：向上钮 / 路径框 / 新建文件夹钮
-    let up = RECT { left: g.top_row.left, top: g.top_row.top, right: g.top_row.left + fh, bottom: g.top_row.bottom };
+    let up = RECT {
+        left: g.top_row.left,
+        top: g.top_row.top,
+        right: g.top_row.left + fh,
+        bottom: g.top_row.bottom,
+    };
     let newdir = RECT {
         left: g.top_row.right - fh,
         top: g.top_row.top,
         right: g.top_row.right,
         bottom: g.top_row.bottom,
     };
-    icon_button(hdc, up, "M12 5.1 6.5 10.9h3.15v5.6h4.7v-5.6H17.5z M5.8 19.7h12.4", 1.6, skin, k, pt);
+    icon_button(
+        hdc,
+        up,
+        "M12 5.1 6.5 10.9h3.15v5.6h4.7v-5.6H17.5z M5.8 19.7h12.4",
+        1.6,
+        skin,
+        k,
+        pt,
+    );
     ui.push_hit((ID_UP, up));
     icon_button(hdc, newdir, "M12 6v12M6 12h12", 1.7, skin, k, pt);
     ui.push_hit((ID_NEWDIR, newdir));
-    let path_r = RECT { left: up.right + gap, top: g.top_row.top, right: newdir.left - gap, bottom: g.top_row.bottom };
+    let path_r = RECT {
+        left: up.right + gap,
+        top: g.top_row.top,
+        right: newdir.left - gap,
+        bottom: g.top_row.bottom,
+    };
     field::paint(hdc, &tk, skin, &path_r, &State::default());
     // 底行：文件名标签 + 框 + 过滤器循环钮
     if !f.spec.folder {
@@ -1738,8 +2014,16 @@ unsafe fn paint_file(
         txt_ell(hdc, &lab, "文件名", skin.text(TextRole::Secondary), font);
         field::paint(hdc, &tk, skin, &g.name_r, &State::default());
         if g.filter.right > g.filter.left {
-            let label = f.spec.filters.get(f.filter).map(|x| x.0.as_str()).unwrap_or("所有文件");
-            let st = State { hover: over(&g.filter, pt.0, pt.1), ..State::default() };
+            let label = f
+                .spec
+                .filters
+                .get(f.filter)
+                .map(|x| x.0.as_str())
+                .unwrap_or("所有文件");
+            let st = State {
+                hover: over(&g.filter, pt.0, pt.1),
+                ..State::default()
+            };
             let spec = paint_gdi::resolve(
                 crate::ui::control::Role::Button,
                 crate::ui::control::Variant::Plain,
@@ -1802,13 +2086,20 @@ unsafe fn paint_file(
         let ix = row.left + tk.px(8.0);
         let iy = (row.top + row.bottom) / 2 - box_ / 2;
         if e.dir {
-            if f.dir.is_empty() {
+            if f.dir.is_empty() && e.name != DESKTOP_ENTRY {
                 drive_icon(hdc, ix, iy, box_, skin);
             } else {
+                // "此电脑"层的桌面入口和普通目录同用一枚实心文件夹，
+                // 和主窗左树里桌面那一行对齐。
                 folder_icon(hdc, ix, iy, box_, skin);
             }
         } else {
-            let irect = RECT { left: ix, top: iy, right: ix + box_, bottom: iy + box_ };
+            let irect = RECT {
+                left: ix,
+                top: iy,
+                right: ix + box_,
+                bottom: iy + box_,
+            };
             file_icon(hdc, &irect, &e.name, skin, &f.dir);
         }
         let tr = RECT {
@@ -1820,7 +2111,12 @@ unsafe fn paint_file(
         txt_ell(hdc, &tr, &e.name, tc, font);
         ui.push_hit((ID_ROW + i, row));
     }
-    crate::glass::border(hdc, &g.list, tk.radius(g.list.bottom - g.list.top).min(lrad), skin.border(BorderRole::Soft));
+    crate::glass::border(
+        hdc,
+        &g.list,
+        tk.radius(g.list.bottom - g.list.top).min(lrad),
+        skin.border(BorderRole::Soft),
+    );
     if n > g.visible {
         let thumb = list::thumb_rect(
             g.track,
@@ -1890,14 +2186,29 @@ unsafe fn paint_color(
     crate::glass::border(hdc, &g.new, brad, skin.border(BorderRole::ControlHot));
     let lab_h = tk.px(12.0);
     if g.block >= lab_h * 2 + 4 {
-        let lo = RECT { left: g.old.left, top: g.old.bottom - lab_h - 2, right: g.old.right, bottom: g.old.bottom - 2 };
+        let lo = RECT {
+            left: g.old.left,
+            top: g.old.bottom - lab_h - 2,
+            right: g.old.right,
+            bottom: g.old.bottom - 2,
+        };
         txt_mid(hdc, &lo, "原", skin.ink_on(c.old), font);
-        let ln = RECT { left: g.new.left, top: g.new.bottom - lab_h - 2, right: g.new.right, bottom: g.new.bottom - 2 };
+        let ln = RECT {
+            left: g.new.left,
+            top: g.new.bottom - lab_h - 2,
+            right: g.new.right,
+            bottom: g.new.bottom - 2,
+        };
         txt_mid(hdc, &ln, "新", skin.ink_on(c.color()), font);
     }
     field::paint(hdc, &tk, skin, &g.hex, &State::default());
     let col = c.color();
-    let s = format!("R {}   G {}   B {}", (col >> 16) & 0xff, (col >> 8) & 0xff, col & 0xff);
+    let s = format!(
+        "R {}   G {}   B {}",
+        (col >> 16) & 0xff,
+        (col >> 8) & 0xff,
+        col & 0xff
+    );
     txt_ell(hdc, &g.rgb, &s, skin.text(TextRole::Secondary), font);
 }
 
@@ -1954,11 +2265,21 @@ unsafe fn paint_font(
         } else {
             skin.text(TextRole::Primary)
         };
-        let tr = RECT { left: row.left + tk.px(10.0), top: row.top, right: row.right - tk.px(4.0), bottom: row.bottom };
+        let tr = RECT {
+            left: row.left + tk.px(10.0),
+            top: row.top,
+            right: row.right - tk.px(4.0),
+            bottom: row.bottom,
+        };
         txt_ell(hdc, &tr, name, tc, font);
         ui.push_hit((ID_FONT_ROW + i, row));
     }
-    crate::glass::border(hdc, &g.list, tk.radius(g.list.bottom - g.list.top).min(rad), skin.border(BorderRole::Soft));
+    crate::glass::border(
+        hdc,
+        &g.list,
+        tk.radius(g.list.bottom - g.list.top).min(rad),
+        skin.border(BorderRole::Soft),
+    );
     if n > g.visible {
         let thumb = list::thumb_rect(
             g.track,
@@ -1972,7 +2293,13 @@ unsafe fn paint_font(
     }
     // 右侧预览：选中字体画三行不同内容，字面名在下面。
     let Some(face) = f.current().map(|s| s.to_string()) else {
-        txt_ell(hdc, &g.preview, "左边挑一个字体", skin.text(TextRole::Secondary), font);
+        txt_ell(
+            hdc,
+            &g.preview,
+            "左边挑一个字体",
+            skin.text(TextRole::Secondary),
+            font,
+        );
         return;
     };
     f.sync_preview(tk.px(24.0));
@@ -1987,12 +2314,33 @@ unsafe fn paint_font(
         bottom: g.preview.bottom - tk.px(14.0),
     };
     let lh = tk.px(40.0);
-    let line1 = RECT { left: inner.left, top: inner.top, right: inner.right, bottom: inner.top + lh };
-    let line2 = RECT { left: inner.left, top: inner.top + lh, right: inner.right, bottom: inner.top + lh * 2 };
-    let line3 = RECT { left: inner.left, top: inner.top + lh * 2, right: inner.right, bottom: inner.top + lh * 3 };
+    let line1 = RECT {
+        left: inner.left,
+        top: inner.top,
+        right: inner.right,
+        bottom: inner.top + lh,
+    };
+    let line2 = RECT {
+        left: inner.left,
+        top: inner.top + lh,
+        right: inner.right,
+        bottom: inner.top + lh * 2,
+    };
+    let line3 = RECT {
+        left: inner.left,
+        top: inner.top + lh * 2,
+        right: inner.right,
+        bottom: inner.top + lh * 3,
+    };
     txt_ell(hdc, &line1, "Xsee 看图", ink, f.preview);
     txt_ell(hdc, &line2, "Aa Bb Cc 0123", ink, f.preview);
-    txt_ell(hdc, &line3, "永和九年，岁在癸丑", skin.text(TextRole::Secondary), f.preview);
+    txt_ell(
+        hdc,
+        &line3,
+        "永和九年，岁在癸丑",
+        skin.text(TextRole::Secondary),
+        f.preview,
+    );
     let info = RECT {
         left: inner.left,
         top: inner.bottom - tk.px(18.0),
@@ -2008,7 +2356,14 @@ mod tests {
 
     #[test]
     fn hsv_roundtrip_keeps_the_corners() {
-        for c in [0x000000u32, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0x123456] {
+        for c in [
+            0x000000u32,
+            0xFFFFFF,
+            0xFF0000,
+            0x00FF00,
+            0x0000FF,
+            0x123456,
+        ] {
             let (h, s, v) = rgb_to_hsv(c);
             assert_eq!(hsv_to_rgb(h, s, v), c, "c={c:06X}");
         }
@@ -2038,5 +2393,27 @@ mod tests {
     #[test]
     fn logical_order_puts_2_before_10() {
         assert_eq!(cmp_logical("a2", "a10"), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn desktop_layer_lists_the_entry_first_and_up_returns_to_root() {
+        // 此电脑层的桌面是虚拟入口：enter 落到真桌面路径、up 直接回此电脑。
+        let mut f = FilePick::new(FileSpec::open("t", "", vec![], false));
+        assert_eq!(f.dir, "");
+        assert_eq!(
+            f.entries.first().map(|e| e.name.as_str()),
+            Some(DESKTOP_ENTRY),
+            "此电脑层第一行应是桌面"
+        );
+        let desk = desktop_dir().expect("测试机应有桌面目录");
+        let di = f
+            .entries
+            .iter()
+            .position(|e| e.name == DESKTOP_ENTRY)
+            .unwrap();
+        f.enter(di);
+        assert_eq!(f.dir, norm_dir(&desk), "enter 桌面应落到真桌面路径");
+        f.up();
+        assert_eq!(f.dir, "", "从桌面回退应回此电脑，不是 C:\\Users\\…");
     }
 }

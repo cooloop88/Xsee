@@ -63,8 +63,15 @@ path = "bin/dirt_probe.rs"
 # 认的格式是这七种起步，avif/exr/tga 等默认格式段也要保留（用户点名要支持）——
 # 不关 default，多链的解码器是格式支持不是肥肉。其余格式（heic/psd/raw）走 WIC/自写解码。
 image = { version = "0.25.10", features = ["png", "jpeg", "bmp", "gif", "tiff", "ico", "webp"] }
+# EXR 按块直接累加到目标盒：要自己驱动 exr 的分块 reader。image 也用它，
+# 版本跟着 image 走（已在 Cargo.lock）。默认 feature 带 rayon，解压仍多线程。
+exr = "1.74.2"
 jpeg-decoder = "0.3.2"
 crossbeam-channel = "0.5.17"
+# 显影后处理（色调/标定/缩图/降噪）是逐像素的活，24MP 单线程跑不动。
+# 版本跟着 rawler 的间接依赖走（已在 Cargo.lock 里），offline 能解析。
+rayon = "1.12"
+flate2 = "1.1"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Imaging",
@@ -98,6 +105,26 @@ windows = { version = "0.62", features = [
     "Win32_UI_Controls_Dialogs",
 ] }
 jpeg-encoder = "0.7.0"
+# RAW 真解码（显影管线自带：白平衡/去马赛克/转 sRGB）。看图与预览走它，缩略图格仍用机内预览。
+# LGPL-2.1：自用、免费分发没问题；哪天要闭源商业分发再换 LibRaw（LGPL/CDDL 双许可）。
+# 本地 vendored 副本（vendor/rawler，源出 0.8.0）：砍掉了 jxl-oxide（JPEG XL 压缩 DNG 用不上），
+# 升级 rawler 时要把这份手术重做一遍。JXL 压缩的 DNG 会报"不支持的压缩方法"，落回机内预览。
+#
+# 本地改动清单（2026-11-16，重做手术时逐条搬）：
+#   1. develop.rs 新增 `ProcessingStep::DemosaicHalf` —— 半尺寸 2×2 合桶
+#      （`Superpixel3Channel`），比 PPG 快 3~4 倍；`used_half` 决定裁切框是否减半。
+#   2. sensor/bayer/superpixel.rs 的 3 通道合桶重写：按 CFA 现查颜色（X-Trans 也能用），
+#      就地写预分配缓冲（原来 flatten 收集多搬一遍 66MB）。
+#   3. develop.rs 拆出 `develop_intermediate_owned`，省掉整幅 RawImage 克隆。
+#   4. imgop/mod.rs `convert_to_f32_unscaled`、pixarray.rs `Color2D::crop` 改并行。
+#   5. imgop/develop.rs 的 `neutral_wb`（档里没 WB 时的兜底，防 NaN 显影成黑）—— 上游没有。
+rawler = { path = "vendor/rawler" }
+
+# GoPro GPR 的 VC-5 压缩块只有官方参考解码器能解（Apache-2.0 / MIT 双许可）。
+# C 源码 vendor 在 third_party/gpr_vc5，build.rs 用 cc 离线编成静态库。
+[build-dependencies]
+cc = "1.10"
+
 
 [[bin]]
 name = "sc"
@@ -172,4 +199,25 @@ path = "bin/layout_probe.rs"
 [[bin]]
 name = "mkglyphs"
 path = "bin/mkglyphs.rs"
+
+# RAW 对比图：机内预览 vs 全幅显影+显示收尾，整图并排 + 中心/暗部同尺度裁片
+[[bin]]
+name = "rawcmp"
+path = "bin/rawcmp.rs"
+
+[[bin]]
+name = "probe_art"
+path = "bin/probe_art.rs"
+
+[[bin]]
+name = "linprobe"
+path = "bin/linprobe.rs"
+
+[[bin]]
+name = "undistort"
+path = "bin/undistort.rs"
+
+[[bin]]
+name = "pathcmp"
+path = "bin/pathcmp.rs"
 

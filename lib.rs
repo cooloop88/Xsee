@@ -1,19 +1,26 @@
 pub mod anim;
 pub mod appicon;
+pub mod art;
 pub mod assoc;
 pub mod cache;
-pub mod clip;
 pub mod catdb;
+pub mod clip;
+pub mod cmp;
 pub mod dec;
+pub mod acr3_tone;
+pub mod dcp;
+pub mod denoise_art;
 pub mod drag;
 pub mod drop;
 pub mod edit;
 pub mod editor;
 pub mod encode;
+pub mod exif;
+pub mod exrfast;
 pub mod exsort;
 pub mod extcmd;
-pub mod fmticon;
 pub mod floatwin;
+pub mod fmticon;
 pub mod frame;
 pub mod fx;
 pub mod glass;
@@ -27,6 +34,7 @@ pub mod pick;
 pub mod pool;
 pub mod preview;
 pub mod psd;
+pub mod rawdev;
 pub mod refwin;
 pub mod scan;
 pub mod screen;
@@ -36,6 +44,8 @@ pub mod sysicon;
 pub mod theme;
 pub mod ui;
 pub mod viewer;
+pub mod x3f;
+pub mod gprvc5;
 
 pub struct Rgba {
     pub w: u32,
@@ -49,9 +59,15 @@ pub struct Thumb {
     pub from_preview: bool,
 }
 
-/// 主界面格子、画布模式那根线、别要缩略图的地方共用这一档：同一个尺寸才共用同一份缓存，
-/// 换一处写死一个数字就是多解一遍原图。
-pub const THUMB_TIER: (u32, u32) = (181, 125);
+/// 缩略图的固定模板尺寸：**全软件只有这一档，编译期定死，和滑块、系统缩放、
+/// DPI 全无关**（他 2026-11-13 定）。主界面格子、画布模式那根线、别处要一张
+/// 小图的地方都读它；解码、缓存、以图搜图指纹三件事共用同一对 key。
+/// 换一个数字就是换一本账、多一档，不许按运行环境现算。
+///
+/// 2026-11-13 由 181×125 提到 226×156：他的 125% 屏上卡片最大是 252×189 物理像素，
+/// 181×125 的源被放大 1.5 倍，满屏都糊。156 = 125 档 × 1.25，覆盖到滑块 125 那档
+/// 仍 1:1；最大档（150）只剩 1.21 倍轻微放大。像素 1.56 倍，缓存实测约 5.9→11 KB/张。
+pub const THUMB_TIER: (u32, u32) = (226, 156);
 
 /// 看图用：BGRA 行对齐位图 + 原图尺寸
 pub struct View {

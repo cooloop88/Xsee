@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
-use xsee_host::{cache, pool::Pool, scan};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::GetCurrentProcess;
+use xsee_host::{cache, pool::Pool, scan};
 
 fn peak_mb() -> f64 {
     unsafe {
@@ -33,10 +33,18 @@ fn main() {
         }
         None => (173, 119),
     };
-    let workers: usize = opt(&args, "--workers").and_then(|s| s.parse().ok()).unwrap_or(8);
-    let seconds: f64 = opt(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(5.0);
-    let limit: usize = opt(&args, "--limit").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let repeat: usize = opt(&args, "--repeat").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let workers: usize = opt(&args, "--workers")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let seconds: f64 = opt(&args, "--seconds")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5.0);
+    let limit: usize = opt(&args, "--limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let repeat: usize = opt(&args, "--repeat")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
     let save: Option<String> = opt(&args, "--save");
     if args.iter().any(|a| a == "--no-cache") {
         cache::set_enabled(false);

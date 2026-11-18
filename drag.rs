@@ -3,10 +3,9 @@
 //! 把选中的文件拖给资源管理器或别的程序。数据格式就是标准的 CF_HDROP，
 //! 拖出的是真实路径，目标程序按普通文件处理，不需要知道我们是谁。
 
-use windows::core::{implement, PCWSTR, Interface, BOOL, HRESULT, Result};
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-    E_NOTIMPL, GlobalFree, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK,
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
+    GlobalFree, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK,
 };
 use windows::Win32::System::Com::{
     DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -22,6 +21,7 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
     CFSTR_PERFORMEDDROPEFFECT, CFSTR_PREFERREDDROPEFFECT, DROPFILES, SHCreateStdEnumFmtEtc,
 };
+use windows::core::{BOOL, HRESULT, Interface, PCWSTR, Result, implement};
 
 /// 目标程序拿这个决定"不按 Ctrl 时算复制还是移动"。默认按移动报过去，
 /// 拖进别的文件夹就是搬走，原位置不留；按住 Ctrl 由目标程序自己改成复制。
@@ -143,11 +143,7 @@ impl IDataObject_Impl for FileDrop_Impl {
         }
     }
 
-    fn GetCanonicalFormatEtc(
-        &self,
-        inp: *const FORMATETC,
-        out: *mut FORMATETC,
-    ) -> HRESULT {
+    fn GetCanonicalFormatEtc(&self, inp: *const FORMATETC, out: *mut FORMATETC) -> HRESULT {
         unsafe {
             *out = *inp;
             (*out).ptd = std::ptr::null_mut();
@@ -164,8 +160,10 @@ impl IDataObject_Impl for FileDrop_Impl {
                 if !h.0.is_null() {
                     let p = GlobalLock(h);
                     if !p.is_null() {
-                        self.performed
-                            .store((p as *const u32).read_unaligned(), std::sync::atomic::Ordering::SeqCst);
+                        self.performed.store(
+                            (p as *const u32).read_unaligned(),
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                         let _ = GlobalUnlock(h);
                     }
                 }
@@ -205,11 +203,7 @@ impl IDataObject_Impl for FileDrop_Impl {
 }
 
 impl IDropSource_Impl for FileDrop_Impl {
-    fn QueryContinueDrag(
-        &self,
-        fescapepressed: BOOL,
-        grfkeystate: MODIFIERKEYS_FLAGS,
-    ) -> HRESULT {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             DRAGDROP_S_CANCEL
         } else if (grfkeystate.0 & MK_LBUTTON.0) == 0 {

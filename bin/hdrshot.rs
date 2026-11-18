@@ -32,6 +32,13 @@ fn main() {
         let out = PathBuf::from("work").join(format!("shot_{stem}_{}x{}.png", v.w, v.h));
         let img = image::RgbaImage::from_raw(v.w, v.h, px).unwrap();
         img.save(&out).unwrap();
-        println!("OK {ms:.0}ms\t{}x{}\t原图{}x{}\t{}", v.w, v.h, v.nw, v.nh, out.display());
+        println!(
+            "OK {ms:.0}ms\t{}x{}\t原图{}x{}\t{}",
+            v.w,
+            v.h,
+            v.nw,
+            v.nh,
+            out.display()
+        );
     }
 }

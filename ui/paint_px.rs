@@ -29,7 +29,12 @@ pub struct CloseColors {
 /// 返回 `(条高, 关闭钮方框)`；方框贴右上、与条垂直居中。
 pub fn titlebar_metrics(w: i32, tk: &Tokens) -> (i32, RECT) {
     let h = dialog::titlebar_h(tk);
-    let bar = RECT { left: 0, top: 0, right: w, bottom: h };
+    let bar = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
     (h, dialog::close_rect(bar, tk))
 }
 
@@ -37,9 +42,31 @@ pub fn titlebar_metrics(w: i32, tk: &Tokens) -> (i32, RECT) {
 /// 整条 alpha 钉成不透 —— 它是操作件，跟着背景一起透就按不住了。
 pub unsafe fn titlebar(px: *mut u32, w: i32, h: i32, tk: &Tokens, fill: u32, edge: u32) -> i32 {
     let (sh, _) = titlebar_metrics(w, tk);
-    put(px, w, h, &RECT { left: 0, top: 0, right: w, bottom: sh }, fill);
+    put(
+        px,
+        w,
+        h,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: sh,
+        },
+        fill,
+    );
     let ew = tk.px(1.0).max(1);
-    put(px, w, h, &RECT { left: 0, top: (sh - ew).max(0), right: w, bottom: sh }, edge);
+    put(
+        px,
+        w,
+        h,
+        &RECT {
+            left: 0,
+            top: (sh - ew).max(0),
+            right: w,
+            bottom: sh,
+        },
+        edge,
+    );
     sh
 }
 
@@ -65,7 +92,15 @@ pub unsafe fn titlebar_text(
 
 /// 关闭钮（像素后端）：悬停/按下底 + 两笔对角 ✕，圆角取 `Tokens::radius`。
 /// 常态不铺底（对话框那套），只有指上去才亮。
-pub unsafe fn close(px: *mut u32, w: i32, h: i32, r: &RECT, tk: &Tokens, st: State, c: CloseColors) {
+pub unsafe fn close(
+    px: *mut u32,
+    w: i32,
+    h: i32,
+    r: &RECT,
+    tk: &Tokens,
+    st: State,
+    c: CloseColors,
+) {
     close_core(px, w, h, r, tk, st, c, None);
 }
 
@@ -272,19 +307,107 @@ pub unsafe fn ring(px: *mut u32, w: i32, h: i32, r: &RECT, cut: i32, col: u32) {
     }
     let rf = (cut as f64).min(rw * 0.5).min(rh * 0.5).max(0.0);
     if rf < 1.0 {
-        put(px, w, h, &RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + 1 }, col);
-        put(px, w, h, &RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom }, col);
-        put(px, w, h, &RECT { left: r.left, top: r.top, right: r.left + 1, bottom: r.bottom }, col);
-        put(px, w, h, &RECT { left: r.right - 1, top: r.top, right: r.right, bottom: r.bottom }, col);
+        put(
+            px,
+            w,
+            h,
+            &RECT {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.top + 1,
+            },
+            col,
+        );
+        put(
+            px,
+            w,
+            h,
+            &RECT {
+                left: r.left,
+                top: r.bottom - 1,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            col,
+        );
+        put(
+            px,
+            w,
+            h,
+            &RECT {
+                left: r.left,
+                top: r.top,
+                right: r.left + 1,
+                bottom: r.bottom,
+            },
+            col,
+        );
+        put(
+            px,
+            w,
+            h,
+            &RECT {
+                left: r.right - 1,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            col,
+        );
         return;
     }
     let rad = rf as i32;
     if r.right - r.left > rad * 2 {
-        put(px, w, h, &RECT { left: r.left + rad, top: r.top, right: r.right - rad, bottom: r.top + 1 }, col);
-        put(px, w, h, &RECT { left: r.left + rad, top: r.bottom - 1, right: r.right - rad, bottom: r.bottom }, col);
+        put(
+            px,
+            w,
+            h,
+            &RECT {
+                left: r.left + rad,
+                top: r.top,
+                right: r.right - rad,
+                bottom: r.top + 1,
+            },
+            col,
+        );
+        put(
+            px,
+            w,
+            h,
+            &RECT {
+                left: r.left + rad,
+                top: r.bottom - 1,
+                right: r.right - rad,
+                bottom: r.bottom,
+            },
+            col,
+        );
         if r.bottom - r.top > rad * 2 {
-            put(px, w, h, &RECT { left: r.left, top: r.top + rad, right: r.left + 1, bottom: r.bottom - rad }, col);
-            put(px, w, h, &RECT { left: r.right - 1, top: r.top + rad, right: r.right, bottom: r.bottom - rad }, col);
+            put(
+                px,
+                w,
+                h,
+                &RECT {
+                    left: r.left,
+                    top: r.top + rad,
+                    right: r.left + 1,
+                    bottom: r.bottom - rad,
+                },
+                col,
+            );
+            put(
+                px,
+                w,
+                h,
+                &RECT {
+                    left: r.right - 1,
+                    top: r.top + rad,
+                    right: r.right,
+                    bottom: r.bottom - rad,
+                },
+                col,
+            );
         }
     }
     for (cx, cy) in [
@@ -298,7 +421,13 @@ pub unsafe fn ring(px: *mut u32, w: i32, h: i32, r: &RECT, cut: i32, col: u32) {
                 let lx = (cx + i - r.left) as f64;
                 let ly = (cy + j - r.top) as f64;
                 let co = crate::glass::rr_cov(lx, ly, rw, rh, rf);
-                let ci = crate::glass::rr_cov(lx - 1.0, ly - 1.0, rw - 2.0, rh - 2.0, (rf - 1.0).max(0.0));
+                let ci = crate::glass::rr_cov(
+                    lx - 1.0,
+                    ly - 1.0,
+                    rw - 2.0,
+                    rh - 2.0,
+                    (rf - 1.0).max(0.0),
+                );
                 put_cov(px, w, h, cx + i, cy + j, col, (co - ci).clamp(0.0, 1.0));
             }
         }
@@ -319,7 +448,12 @@ pub unsafe fn cut_corners(px: *mut u32, w: i32, h: i32, rad: i32) {
             if cov >= 0.999 {
                 continue;
             }
-            for (xx, yy) in [(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)] {
+            for (xx, yy) in [
+                (x, y),
+                (w - 1 - x, y),
+                (x, h - 1 - y),
+                (w - 1 - x, h - 1 - y),
+            ] {
                 fade(px, w, h, xx, yy, cov);
             }
         }
@@ -346,7 +480,13 @@ unsafe fn fade(px: *mut u32, w: i32, h: i32, x: i32, y: i32, cov: f64) {
 
 /// 浮层四角的底图备份。浮层是压在画布上的一块，不是窗口边：圆角外面
 /// 要露出底下的图/黑底，不能像窗口四角那样直接抹成透明。
-pub unsafe fn save_corners(px: *mut u32, w: i32, h: i32, r: &RECT, rad: i32) -> Vec<(i32, i32, u32)> {
+pub unsafe fn save_corners(
+    px: *mut u32,
+    w: i32,
+    h: i32,
+    r: &RECT,
+    rad: i32,
+) -> Vec<(i32, i32, u32)> {
     let mut v = Vec::with_capacity((rad.max(0) as usize * rad.max(0) as usize) * 4);
     for j in 0..rad.max(0) {
         for i in 0..rad.max(0) {
@@ -366,7 +506,14 @@ pub unsafe fn save_corners(px: *mut u32, w: i32, h: i32, r: &RECT, rad: i32) -> 
 }
 
 /// 画完再按覆盖度把四角混回备份：`cov` 处是浮层，`1−cov` 处是底图。
-pub unsafe fn restore_corners(px: *mut u32, w: i32, _h: i32, r: &RECT, rad: i32, saved: &[(i32, i32, u32)]) {
+pub unsafe fn restore_corners(
+    px: *mut u32,
+    w: i32,
+    _h: i32,
+    r: &RECT,
+    rad: i32,
+    saved: &[(i32, i32, u32)],
+) {
     let rw = (r.right - r.left) as f64;
     let rh = (r.bottom - r.top) as f64;
     let rf = (rad as f64).min(rw * 0.5).min(rh * 0.5).max(0.0);
@@ -398,7 +545,18 @@ mod tests {
         let mut buf = vec![0u32; 4 * 4];
         let px = buf.as_mut_ptr();
         unsafe {
-            put(px, 4, 4, &RECT { left: 0, top: 0, right: 2, bottom: 2 }, 0x0012_3456);
+            put(
+                px,
+                4,
+                4,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: 2,
+                    bottom: 2,
+                },
+                0x0012_3456,
+            );
             assert_eq!(buf[0], 0xFF12_3456);
             assert_eq!(buf[5], 0xFF12_3456);
             // 越界的部分不写，缓冲保持 0。
@@ -411,7 +569,12 @@ mod tests {
         let mut buf = vec![0u32; 20 * 20];
         let px = buf.as_mut_ptr();
         unsafe {
-            let r = RECT { left: 2, top: 2, right: 18, bottom: 18 };
+            let r = RECT {
+                left: 2,
+                top: 2,
+                right: 18,
+                bottom: 18,
+            };
             put(px, 20, 20, &r, 0x0088_8888);
             opaque(px, 20, 20, &r);
             ring(px, 20, 20, &r, 4, 0x00ff_ffff);
@@ -426,7 +589,10 @@ mod tests {
             let tk = Tokens::new(k);
             let (h, c) = titlebar_metrics(400, &tk);
             assert_eq!(h, dialog::titlebar_h(&tk), "条高取对话框那一份");
-            assert!((c.top + c.bottom - h).abs() <= 1, "✕ 在条里竖直居中（奇高时差 1 像素）");
+            assert!(
+                (c.top + c.bottom - h).abs() <= 1,
+                "✕ 在条里竖直居中（奇高时差 1 像素）"
+            );
             assert_eq!(c.right, 400 - tk.space(Space::Sm), "✕ 贴右上，内缩同一档");
             assert!(c.left > 0 && c.right > c.left, "方框落在条内");
         }
@@ -455,14 +621,32 @@ mod tests {
     fn close_tiny_and_zero_radius_are_safe() {
         let mut buf = vec![0u32; 8 * 8];
         let tk = Tokens::new(1.0);
-        let c = CloseColors { hover: 0x0022_3344, press: 0x0033_4455, ink: 0x00ff_ffff, dim: 0x0088_8888 };
-        let st = State { hover: true, ..Default::default() };
+        let c = CloseColors {
+            hover: 0x0022_3344,
+            press: 0x0033_4455,
+            ink: 0x00ff_ffff,
+            dim: 0x0088_8888,
+        };
+        let st = State {
+            hover: true,
+            ..Default::default()
+        };
         unsafe {
-            let empty = RECT { left: 2, top: 2, right: 2, bottom: 6 };
+            let empty = RECT {
+                left: 2,
+                top: 2,
+                right: 2,
+                bottom: 6,
+            };
             close(buf.as_mut_ptr(), 8, 8, &empty, &tk, st, c);
             assert!(buf.iter().all(|&p| p == 0), "空矩形不动笔");
             // 1×1：半径被钳到 0，仍要落一格。
-            let dot = RECT { left: 3, top: 3, right: 4, bottom: 4 };
+            let dot = RECT {
+                left: 3,
+                top: 3,
+                right: 4,
+                bottom: 4,
+            };
             close(buf.as_mut_ptr(), 8, 8, &dot, &tk, st, c);
             assert_eq!(buf[3 * 8 + 3] >> 24, 0xFF);
             assert_eq!(buf[0], 0, "框外不写");
@@ -474,10 +658,31 @@ mod tests {
         // 半透底 + 亮色悬停：抗锯齿那几档最容易把通道写成大于 alpha。
         let mut buf = vec![0x80_40_40_40u32; 40 * 40];
         let tk = Tokens::new(1.5);
-        let r = RECT { left: 4, top: 4, right: 32, bottom: 32 };
-        let c = CloseColors { hover: 0x00ff_ffff, press: 0x00ff_ffff, ink: 0x00ff_ffff, dim: 0x00ff_ffff };
+        let r = RECT {
+            left: 4,
+            top: 4,
+            right: 32,
+            bottom: 32,
+        };
+        let c = CloseColors {
+            hover: 0x00ff_ffff,
+            press: 0x00ff_ffff,
+            ink: 0x00ff_ffff,
+            dim: 0x00ff_ffff,
+        };
         unsafe {
-            close(buf.as_mut_ptr(), 40, 40, &r, &tk, State { hover: true, ..Default::default() }, c);
+            close(
+                buf.as_mut_ptr(),
+                40,
+                40,
+                &r,
+                &tk,
+                State {
+                    hover: true,
+                    ..Default::default()
+                },
+                c,
+            );
             for &p in buf.iter() {
                 let a = (p >> 24) & 0xff;
                 for sh in [16, 8, 0] {

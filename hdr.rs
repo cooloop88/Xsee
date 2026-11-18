@@ -103,8 +103,17 @@ pub fn decode(path: &str, bw: u32, bh: u32) -> Option<Rgba> {
         for (ty, ks) in &groups {
             for &k in ks {
                 add_row(
-                    &data, starts[k], wu, tuw, *ty, head.flip_x, head.exposure,
-                    &mut acc, &mut cnt, &mut row, &mut samp,
+                    &data,
+                    starts[k],
+                    wu,
+                    tuw,
+                    *ty,
+                    head.flip_x,
+                    head.exposure,
+                    &mut acc,
+                    &mut cnt,
+                    &mut row,
+                    &mut samp,
                 );
             }
         }
@@ -139,8 +148,17 @@ pub fn decode(path: &str, bw: u32, bh: u32) -> Option<Rgba> {
                         for &(ty, ref ks) in ch {
                             for &k in ks {
                                 add_row(
-                                    data, starts[k], wu, tuw, ty - lo, head.flip_x,
-                                    head.exposure, ap, cp, &mut row, &mut sp,
+                                    data,
+                                    starts[k],
+                                    wu,
+                                    tuw,
+                                    ty - lo,
+                                    head.flip_x,
+                                    head.exposure,
+                                    ap,
+                                    cp,
+                                    &mut row,
+                                    &mut sp,
                                 );
                             }
                         }
@@ -245,7 +263,11 @@ fn read_line(r: &mut impl Read) -> Option<String> {
     if v.is_empty() && b[0] != b'\n' {
         return None;
     }
-    Some(String::from_utf8_lossy(&v).trim_end_matches('\r').to_string())
+    Some(
+        String::from_utf8_lossy(&v)
+            .trim_end_matches('\r')
+            .to_string(),
+    )
 }
 
 fn read_header(r: &mut impl Read) -> Option<Head> {
@@ -284,7 +306,11 @@ fn read_line_slice(data: &[u8], p: &mut usize) -> Option<String> {
         return None;
     }
     *p = i + 1;
-    Some(String::from_utf8_lossy(&data[start..i]).trim_end_matches('\r').to_string())
+    Some(
+        String::from_utf8_lossy(&data[start..i])
+            .trim_end_matches('\r')
+            .to_string(),
+    )
 }
 
 fn read_header_slice(data: &[u8]) -> Option<(Head, usize)> {
@@ -342,13 +368,7 @@ fn parse_res(res: &str, exposure: f32) -> Option<Head> {
 
 /// 读一条扫描线。want=false 时只把 RLE 流走一遍、不写像素（跳过不用的行）。
 /// 返回 true 表示这一行的像素被解出来了。
-fn read_scanline(
-    data: &[u8],
-    p: &mut usize,
-    w: usize,
-    row: &mut [u8],
-    want: bool,
-) -> Option<bool> {
+fn read_scanline(data: &[u8], p: &mut usize, w: usize, row: &mut [u8], want: bool) -> Option<bool> {
     let head = data.get(*p..*p + 4)?;
     *p += 4;
     let new_rle =

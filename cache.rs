@@ -1,14 +1,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
+use image::codecs::jpeg::JpegEncoder;
 
 use crate::Rgba;
 use crate::scan;
@@ -237,6 +237,25 @@ fn idx(s: Store) -> &'static Mutex<Idx> {
     IDXS[s.i()].get_or_init(|| Mutex::new(Idx::open(s)))
 }
 
+/// 等一把锁，最多 `ms` 毫秒。缩略图库整理那两把锁一旦被谁攥住不放，宁可当场认输，
+/// 也不能让维护页永远停在「清点记录…」——那种状态除了重启软件没别的出路。
+/// 认输的后果都是往安全那边倒：拿不到锁就当没整理成，库里一张都没动。
+fn lock_wait<T>(m: &'static Mutex<T>, ms: u64) -> Option<MutexGuard<'static, T>> {
+    let t0 = Instant::now();
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(_)) => return None,
+            Err(TryLockError::WouldBlock) => {
+                if t0.elapsed() >= Duration::from_millis(ms) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
 fn dat(s: Store) -> &'static Mutex<Dat> {
     DATS[s.i()].get_or_init(|| Mutex::new(Dat::open(s)))
 }
@@ -248,6 +267,21 @@ fn fnv(path: &str) -> u64 {
         h = h.wrapping_mul(0x100_0000_01b3);
     }
     h
+}
+
+/// 屏幕档是编码好的成品 JPEG，影调已经烘死在像素里。出图口径一变（比如 RAW
+/// 补了自动色阶），旧档就是另一种样子：同一张图「适应窗口」贴盘上的旧档、
+/// 「实际大小」重新显影，屏幕上两张不一样。所以档的键要带一个口径版本。
+/// 缩略图不带：它按原图尺寸/时间戳验命中，换代时自有重建路径。
+/// **改出图管线（显影/色调映射）时把这个数加一。**
+const TIER_GEN: u64 = 3;
+
+/// 索引键里的路径哈希。屏幕档多混一版口径版本，换代时旧档自然不再命中。
+fn key_hash(s: Store, path: &str) -> u64 {
+    match s {
+        Store::Tier => fnv(path) ^ TIER_GEN.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        Store::Thumb => fnv(path),
+    }
 }
 
 /// 指纹表按哈希和索引对齐：同一张图大小写不同的路径必须落到同一条。
@@ -378,10 +412,7 @@ fn migrate_index() -> bool {
             len: u32::from_le_bytes(chunk[28..32].try_into().unwrap()),
             fp: None,
         };
-        if s.len == 0
-            || s.len > MAX_REC_LEN
-            || s.off as u64 + s.len as u64 > dat_len
-        {
+        if s.len == 0 || s.len > MAX_REC_LEN || s.off as u64 + s.len as u64 > dat_len {
             continue;
         }
         out.extend_from_slice(&rec_bytes(&k, &s));
@@ -515,8 +546,8 @@ impl Dat {
             .map(|m| m.len())
             .unwrap_or(0);
         // 空洞从"索引里还在用的区间"反推：没被引用的那截就是可以拿回来重写的地方。
-        let used: Vec<(u64, u64)> = idx(s)
-            .lock()
+        // 索引要是等不到，就当没有空洞——写新的只会往尾巴追加，绝不会盖到别人的字节。
+        let used: Vec<(u64, u64)> = lock_wait(idx(s), 20_000)
             .map(|i| {
                 i.map
                     .values()
@@ -620,9 +651,7 @@ fn write_at(d: &mut Dat, off: u64, jpg: &[u8]) -> (bool, bool) {
         }
     } else {
         match d.rw.as_mut() {
-            Some(f) => {
-                f.seek(SeekFrom::Start(off)).is_ok() && f.write_all(jpg).is_ok()
-            }
+            Some(f) => f.seek(SeekFrom::Start(off)).is_ok() && f.write_all(jpg).is_ok(),
             None => false,
         }
     };
@@ -635,7 +664,9 @@ fn write_at(d: &mut Dat, off: u64, jpg: &[u8]) -> (bool, bool) {
 fn forget(s: Store, key: Key) {
     let d = dat(s);
     let Ok(mut i) = idx(s).lock() else { return };
-    let Some(slot) = i.map.get(&key).copied() else { return };
+    let Some(slot) = i.map.get(&key).copied() else {
+        return;
+    };
     if slot.len == 0 && slot.fp.is_none() {
         return;
     }
@@ -682,12 +713,35 @@ fn rewrite(s: Store, i: &mut Idx) {
     i.file = OpenOptions::new().create(true).append(true).open(&p).ok();
 }
 
+/// 按绝对偏移读满一截，**不移动文件指针**（Windows 的 `seek_read` 走带偏移的
+/// `ReadFile`）。数据段那个 append 句柄是所有线程共用的一份文件位置：读要是用
+/// `seek` + `read`，并发之间就会互相把位置改掉，只能攥着全局锁读——那正是
+/// 「全部重建」四路、网格滚动、右格预览互相拖慢的地方。带偏移的读没有这个约束，
+/// 句柄复制一份出来就能各读各的。
+fn read_exact_at(buf: &mut [u8], f: &File, off: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = f.seek_read(&mut buf[done..], off + done as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
 /// 按 (路径, 盒尺寸) 取缓存里那份 JPEG。
 /// None = 压根没这条（或这条只剩指纹、没有缩略图）；Some((key, None)) = 有条目但
 /// 数据段读不出来（坏条）；Some((key, Some(jpg))) = 拿到了。要不要把坏条删掉归调用方决定。
 fn cached(s: Store, path: &str, bw: u32, bh: u32) -> Option<(Key, Option<Vec<u8>>)> {
+    // 键里的宽高是 u16：超过 65535 的盒子在这里截断，会读出一条别人的记录。
+    // `has_at` 一直是这么挡的，读路径也得同一道闸。
+    if bw > u16::MAX as u32 || bh > u16::MAX as u32 {
+        return None;
+    }
     let st = stamp(path)?;
-    let key = (fnv(path), bw as u16, bh as u16);
+    let key = (key_hash(s, path), bw as u16, bh as u16);
     // 还攒在内存里没落盘的那份先认：它比盘上那条新，而且省掉读盘。
     if let Some(jpg) = batch().lock().ok().and_then(|b| {
         let &n = b.at.get(&(s, key))?;
@@ -698,7 +752,9 @@ fn cached(s: Store, path: &str, bw: u32, bh: u32) -> Option<(Key, Option<Vec<u8>
     }
     let slot = {
         let i = idx(s).lock().ok()?;
-        i.map.get(&key).filter(|s| s.mtime == st.mtime && s.size == st.size)?
+        i.map
+            .get(&key)
+            .filter(|s| s.mtime == st.mtime && s.size == st.size)?
             .clone()
     };
     if slot.len == 0 {
@@ -709,11 +765,17 @@ fn cached(s: Store, path: &str, bw: u32, bh: u32) -> Option<(Key, Option<Vec<u8>
         return Some((key, None));
     }
     let mut jpg = vec![0u8; slot.len as usize];
-    let read_ok = {
-        let mut d = dat(s).lock().ok()?;
-        let Some(f) = d.file.as_mut() else { return None };
-        f.seek(SeekFrom::Start(slot.off as u64)).is_ok() && f.read_exact(&mut jpg).is_ok()
+    // 读盘放到锁外（2026-11-13 22:25 定）：数据段锁只负责「句柄还开着没」这一件事。
+    // 攥着它做随机读，等于把所有并发读串成一条线——重建四路、网格滚动、右格预览
+    // 同时在读时，每张都得排在别人一次寻道（机械盘约 6 毫秒）后面。这跟 `compact`
+    // 持锁顺序读写是同一个教训。
+    // 句柄复制一份（`try_clone` 只是 DuplicateHandle，微秒级），读用带偏移的
+    // `ReadFile`，不动共享位置；append 那条写路照旧靠 `write_all` 落尾，互不干扰。
+    let rd = {
+        let d = dat(s).lock().ok()?;
+        d.file.as_ref()?.try_clone().ok()?
     };
+    let read_ok = read_exact_at(&mut jpg, &rd, slot.off as u64).is_ok();
     Some((key, read_ok.then_some(jpg)))
 }
 
@@ -744,7 +806,10 @@ pub fn lookup_full(path: &str, bw: u32, bh: u32) -> Option<(Rgba, bool)> {
     let has_fp = batch()
         .lock()
         .ok()
-        .and_then(|b| b.at.get(&(Store::Thumb, key)).map(|&n| b.items[n].fp.is_some()))
+        .and_then(|b| {
+            b.at.get(&(Store::Thumb, key))
+                .map(|&n| b.items[n].fp.is_some())
+        })
         .or_else(|| {
             idx(Store::Thumb)
                 .lock()
@@ -791,7 +856,7 @@ fn has_at(s: Store, path: &str, bw: u32, bh: u32) -> bool {
         return false;
     }
     let Some(st) = stamp(path) else { return false };
-    let key = (fnv(path), bw as u16, bh as u16);
+    let key = (key_hash(s, path), bw as u16, bh as u16);
     // 攒在内存里还没落盘的也算有：扫描线靠这一句判"这张扫过没有"。
     if batch().lock().map_or(false, |b| {
         b.at.get(&(s, key)).is_some_and(|&n| b.items[n].st == st)
@@ -986,7 +1051,7 @@ fn put_at(
     fp: Option<Fp>,
     force: bool,
 ) {
-    let Some((st, key)) = stamp_key(path, bw, bh, img) else {
+    let Some((st, key)) = stamp_key(s, path, bw, bh, img) else {
         return;
     };
     // 盘上已经有这一档、原图也没动过：非强制、无指纹时不必再收一遍。
@@ -1009,13 +1074,27 @@ fn put_at(
                 let old = b.items[n].jpg.len();
                 b.bytes -= old;
                 b.bytes += jpg.len();
-                b.items[n] = Pending { s, path: path.to_string(), st, key, jpg, fp };
+                b.items[n] = Pending {
+                    s,
+                    path: path.to_string(),
+                    st,
+                    key,
+                    jpg,
+                    fp,
+                };
             }
         } else {
             let n = b.items.len();
             b.bytes += jpg.len();
             b.at.insert((s, key), n);
-            b.items.push(Pending { s, path: path.to_string(), st, key, jpg, fp });
+            b.items.push(Pending {
+                s,
+                path: path.to_string(),
+                st,
+                key,
+                jpg,
+                fp,
+            });
         }
         // 满了就整份取出、先松锁再交出去：交接那一下可能等落盘线，别攥着队列锁等。
         (b.bytes >= BATCH_BYTES).then(|| std::mem::take(&mut *b))
@@ -1029,21 +1108,30 @@ pub fn replace_jpg(path: &str, bw: u32, bh: u32, img: &Rgba, jpg: Vec<u8>, fp: O
     put_at(Store::Thumb, path, bw, bh, img, jpg, fp, true);
 }
 
-fn stamp_key(path: &str, bw: u32, bh: u32, img: &Rgba) -> Option<(Stamp, Key)> {
-    if !enabled() || img.w > u16::MAX as u32 || img.h > u16::MAX as u32 {
+fn stamp_key(s: Store, path: &str, bw: u32, bh: u32, img: &Rgba) -> Option<(Stamp, Key)> {
+    if !enabled()
+        || bw > u16::MAX as u32
+        || bh > u16::MAX as u32
+        || img.w > u16::MAX as u32
+        || img.h > u16::MAX as u32
+    {
         return None;
     }
     let st = stamp(path)?;
-    Some((st, (fnv(path), bw as u16, bh as u16)))
+    Some((st, (key_hash(s, path), bw as u16, bh as u16)))
 }
 
 /// 把一张位图编成缓存里那种 JPEG 字节。出图线先编一次拿到手，指纹从这串字节算、
 /// 落盘也落这串字节——同一份像素，不用写完再从盘上读回来解一遍。
+///
+/// 质量 88（2026-11-13 从 75 提上来）：缩略图会被卡片等比放大 1.2 倍左右，
+/// q75 的块效应跟着一起放大，肉眼就是"糊"；88 对 226×156 这种小图只多两成字节，
+/// 而色边、方块明显收敛。
 pub fn encode(img: &Rgba) -> Option<Vec<u8>> {
-    encode_quality(img, 75)
+    encode_quality(img, 88)
 }
 
-/// 指定质量编一份缓存用 JPEG。缩略图那档固定 75；屏幕档要当原图看，用 85。
+/// 指定质量编一份缓存用 JPEG。缩略图那档固定 88；屏幕档要当原图看，用 85。
 pub fn encode_quality(img: &Rgba, q: u8) -> Option<Vec<u8>> {
     // image 的 JPEG 编码器只收 L8/Rgb8（给 Rgba8 直接回 Unsupported），
     // 缩略图本来全不透明，所以扔掉 alpha 再编。
@@ -1054,7 +1142,10 @@ pub fn encode_quality(img: &Rgba, q: u8) -> Option<Vec<u8>> {
     let mut jpg = Vec::new();
     {
         let mut enc = JpegEncoder::new_with_quality(&mut jpg, q);
-        if enc.encode(&rgb, img.w, img.h, ExtendedColorType::Rgb8).is_err() {
+        if enc
+            .encode(&rgb, img.w, img.h, ExtendedColorType::Rgb8)
+            .is_err()
+        {
             return None;
         }
     }
@@ -1086,7 +1177,9 @@ fn put(s: Store, path: &str, st: Stamp, key: Key, jpg: Vec<u8>, fp: Option<Fp>) 
     }
     let off = {
         let Ok(mut d) = d.lock() else { return };
-        let Some(off) = alloc(&mut d, len) else { return };
+        let Some(off) = alloc(&mut d, len) else {
+            return;
+        };
         let (ok, appended) = write_at(&mut d, off, &jpg);
         if !ok {
             if appended {
@@ -1126,12 +1219,10 @@ fn release_locked(i: &Idx, d: &Mutex<Dat>, off: u64, len: u64, not_key: Key) {
         return;
     }
     let shared = i.map.iter().any(|(k, v)| {
-        *k != not_key
-            && v.len > 0
-            && {
-                let a = v.off as u64;
-                a < off + len && off < a + v.len as u64
-            }
+        *k != not_key && v.len > 0 && {
+            let a = v.off as u64;
+            a < off + len && off < a + v.len as u64
+        }
     });
     if shared {
         return;
@@ -1185,7 +1276,12 @@ fn recover_pack(dpath: &Path) {
 /// 全程攥着索引和数据段两把锁，这几秒里别的缓存调用排队等。
 /// 换文件分两步且先落标记：中途断电或进程被杀，下次启动自己退回整理前的状态，
 /// 不会出现"新账配旧账"——那会把甲图的缩略图当成乙图的画出来。
-pub fn compact(s: Store) -> Option<(u64, u64)> {
+/// 整理数据段。`prog(已抄条数, 总条数, 已写字节, 这一本原来多大)` 每 256 条报一次，
+/// 给维护页的进度条用；不管进度就传 `&|_, _, _, _| {}`。
+pub fn compact(
+    s: Store,
+    prog: &(dyn Fn(usize, usize, u64, u64) + Sync),
+) -> Option<(u64, u64)> {
     if !enabled() {
         return None;
     }
@@ -1193,26 +1289,50 @@ pub fn compact(s: Store) -> Option<(u64, u64)> {
     let mark = side(&dpath, ".pack");
     let tmp = side(&dpath, ".pack.new");
     let old = side(&dpath, ".pack.old");
-    let Ok(mut i) = idx(s).lock() else { return None };
-    let Ok(mut d) = dat(s).lock() else { return None };
+    // 数据段那一本必须先点着，而且要在**没攥索引锁**的时候点：`Dat::open` 初始化
+    // 要读索引来算空洞，它自己会去锁索引。先锁索引、再触发它初始化，就是不折不扣的
+    // 自死锁——屏幕档那本头一次整理就卡在这儿，框里停在「清点记录…」，一秒都不动。
+    // （`put` 早就这么排了，`compact` 这一处漏了。）
+    let dm = dat(s);
+    // 等锁给个上限：正常几秒就进去，真碰上谁把锁攥死，认输返回也比让这一页
+    // 永远卡在「清点记录…」强（那除了重启软件没别的办法）。
+    let Some(mut i) = lock_wait(idx(s), 90_000) else {
+        return None;
+    };
+    let Some(mut d) = lock_wait(dm, 90_000) else {
+        return None;
+    };
     let before = d.pos;
     if before == 0 && i.map.is_empty() {
         // 这本还没存过东西：别为了整理凭空落一个空文件在缓存目录里。
         return Some((0, 0));
     }
     // 按老位置从头到尾抄，读盘就是近似顺序；乱着读机械盘要吃双倍时间
-    let mut keys: Vec<Key> = i.map.iter().filter(|(_, v)| v.len > 0).map(|(k, _)| *k).collect();
+    let mut keys: Vec<Key> = i
+        .map
+        .iter()
+        .filter(|(_, v)| v.len > 0)
+        .map(|(k, _)| *k)
+        .collect();
     keys.sort_by_key(|k| i.map.get(k).map(|v| v.off).unwrap_or(0));
-    let mut out = OpenOptions::new()
+    // 几万条记录逐条 write_all 会让盘吃几万次小写，两把锁就这么被攥住好几分钟，
+    // 界面每帧去问账本就全堵在锁上（点「整理数据段」像死机就是这么来的）。
+    // 写端合成 1MB 一刷、读端按老位置连着读（只有碰上洞才 seek），
+    // 抄的是同样的字节、同样的顺序，持锁时间却能短一个数量级。
+    let file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(&tmp)
         .ok()?;
+    let mut out = BufWriter::with_capacity(1 << 20, file);
     let mut next = 0u64;
     let mut moved: Vec<(Key, u32)> = Vec::with_capacity(keys.len());
     let mut buf = Vec::new();
-    for k in keys {
+    // 头一条一定要 seek：句柄当前位置未必在 0。之后位置就跟着读到哪儿走。
+    let mut rd = u64::MAX;
+    let total = keys.len();
+    for (n, k) in keys.into_iter().enumerate() {
         let (off, len) = match i.map.get(&k) {
             Some(v) if v.len > 0 => (v.off as u64, v.len as usize),
             _ => continue,
@@ -1220,8 +1340,10 @@ pub fn compact(s: Store) -> Option<(u64, u64)> {
         buf.clear();
         buf.resize(len, 0);
         let read_ok = d.rw.as_mut().is_some_and(|f| {
-            f.seek(SeekFrom::Start(off)).is_ok() && f.read_exact(&mut buf).is_ok()
+            (rd == off || f.seek(SeekFrom::Start(off)).is_ok())
+                && f.read_exact(&mut buf).is_ok()
         });
+        rd = off + len as u64;
         if !read_ok || out.write_all(&buf).is_err() {
             // 旧文件一个字都还没动，直接收手就是安全的
             drop(out);
@@ -1230,8 +1352,13 @@ pub fn compact(s: Store) -> Option<(u64, u64)> {
         }
         moved.push((k, next as u32));
         next += len as u64;
+        // 每 256 条报一次：几万条也只报几百次，抢锁/原子写可以忽略。
+        if n & 255 == 0 {
+            prog(n + 1, total, next, before);
+        }
     }
-    if out.sync_all().is_err() {
+    prog(total, total, next, before);
+    if out.flush().is_err() || out.get_ref().sync_all().is_err() {
         drop(out);
         let _ = std::fs::remove_file(&tmp);
         return None;
@@ -1326,7 +1453,9 @@ pub fn attach_fp(path: &str, bw: u32, bh: u32, fp: Fp) {
             }
         }
     }
-    let Ok(mut i) = idx(Store::Thumb).lock() else { return };
+    let Ok(mut i) = idx(Store::Thumb).lock() else {
+        return;
+    };
     let old = i.map.get(&key).copied();
     let (off, len, old_fp) = match old {
         Some(s) if s.mtime == st.mtime && s.size == st.size => (s.off, s.len, s.fp),
@@ -1354,7 +1483,9 @@ pub fn put_fp(key: Key, fp: Fp) -> bool {
     if !enabled() {
         return false;
     }
-    let Ok(mut i) = idx(Store::Thumb).lock() else { return false };
+    let Ok(mut i) = idx(Store::Thumb).lock() else {
+        return false;
+    };
     let Some(s) = i.map.get(&key).copied() else {
         return false;
     };
@@ -1393,9 +1524,7 @@ pub fn missing_fps(bw: u32, bh: u32, prefix: Option<&str>) -> Vec<(String, Key, 
         Ok(i) => i
             .map
             .iter()
-            .filter(|(k, s)| {
-                k.1 == bw as u16 && k.2 == bh as u16 && s.len > 0 && s.fp.is_none()
-            })
+            .filter(|(k, s)| k.1 == bw as u16 && k.2 == bh as u16 && s.len > 0 && s.fp.is_none())
             .map(|(k, s)| (*k, s.mtime, s.size))
             .collect(),
         Err(_) => return Vec::new(),
@@ -1451,7 +1580,9 @@ pub fn import_fps(rows: &[(String, u32, u32, u32, u64, Fp)]) -> bool {
     }
     let mut imported: Vec<String> = Vec::new();
     let ok = {
-        let Ok(mut i) = idx(Store::Thumb).lock() else { return false };
+        let Ok(mut i) = idx(Store::Thumb).lock() else {
+            return false;
+        };
         let mut buf = Vec::new();
         for (path, bw, bh, mtime, size, fp) in rows {
             if *bw > u16::MAX as u32 || *bh > u16::MAX as u32 || scan::excluded(path) {
@@ -1504,7 +1635,9 @@ pub fn clear_fps(keys: &[Key]) -> usize {
     if !enabled() || keys.is_empty() {
         return 0;
     }
-    let Ok(mut i) = idx(Store::Thumb).lock() else { return 0 };
+    let Ok(mut i) = idx(Store::Thumb).lock() else {
+        return 0;
+    };
     let mut n = 0usize;
     for key in keys {
         let Some(s) = i.map.get(key).copied() else {
@@ -1613,6 +1746,9 @@ pub fn known_paths() -> Vec<String> {
             out.push(p);
         }
     }
-    out.sort_by_key(|p| p.to_ascii_lowercase());
+    // 排序键只算一次（`sort_by_cached_key`）。用 `sort_by_key` 的话每次比较都要
+    // 小写化分配一个 String：十七万条就是三百多万次分配，而这一句只是给
+    // 「重建全部」排个执行顺序。
+    out.sort_by_cached_key(|p| p.to_ascii_lowercase());
     out
 }

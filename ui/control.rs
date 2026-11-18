@@ -126,7 +126,12 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool {
 
 impl Ui {
     pub fn new() -> Self {
-        Self { controls: Vec::new(), hot: 0, active: 0, focus: 0 }
+        Self {
+            controls: Vec::new(),
+            hot: 0,
+            active: 0,
+            focus: 0,
+        }
     }
 
     /// 一帧开头清空，保留容量。
@@ -135,7 +140,14 @@ impl Ui {
     }
 
     pub fn add(&mut self, id: Id, role: Role, variant: Variant, rect: RECT, state: State) -> usize {
-        self.controls.push(Control { id, role, variant, rect, hit: None, state });
+        self.controls.push(Control {
+            id,
+            role,
+            variant,
+            rect,
+            hit: None,
+            state,
+        });
         self.controls.len() - 1
     }
 
@@ -146,7 +158,14 @@ impl Ui {
     pub fn add_front(&mut self, id: Id, role: Role, variant: Variant, rect: RECT, state: State) {
         // 同 id 已经在表里：提到命中优先级的最高处（表尾，反序扫描先碰到它）。
         // 新 id 仍按旧窗口的登记顺序插表头，先登记的那条因此留在更高的位置。
-        let c = Control { id, role, variant, rect, hit: None, state };
+        let c = Control {
+            id,
+            role,
+            variant,
+            rect,
+            hit: None,
+            state,
+        };
         if let Some(i) = self.controls.iter().position(|c| c.id == id) {
             self.controls.remove(i);
             self.controls.push(c);
@@ -165,14 +184,27 @@ impl Ui {
         hit: RECT,
         state: State,
     ) -> usize {
-        self.controls.push(Control { id, role, variant, rect, hit: Some(hit), state });
+        self.controls.push(Control {
+            id,
+            role,
+            variant,
+            rect,
+            hit: Some(hit),
+            state,
+        });
         self.controls.len() - 1
     }
 
     /// 迁移期入口：旧命中表只有 `(id, rect)` 两项，没有角色和状态。
     /// 角色/状态都不参与命中，这里按 `add_front` 登记一笔，绘制仍由各窗自己现画。
     pub fn push_hit(&mut self, pair: (Id, RECT)) {
-        self.add_front(pair.0, Role::Button, Variant::Plain, pair.1, State::default());
+        self.add_front(
+            pair.0,
+            Role::Button,
+            Variant::Plain,
+            pair.1,
+            State::default(),
+        );
     }
 
     /// 迁移期：把一整张旧 `(id, rect)` 表灌进来，登记顺序与旧表一致。
@@ -196,9 +228,11 @@ impl Ui {
 
     /// 反向遍历：最后画的在最上层，先命中它；禁用的不算命中。
     pub fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        self.controls.iter().rev().position(|c| {
-            !c.state.disabled && inside(&c.hit_rect(), x, y)
-        }).map(|i| self.controls.len() - 1 - i)
+        self.controls
+            .iter()
+            .rev()
+            .position(|c| !c.state.disabled && inside(&c.hit_rect(), x, y))
+            .map(|i| self.controls.len() - 1 - i)
     }
 
     /// 悬停只置到光标底下那一个，其余一律清掉——各处自己判 `over()` 就是"同一状态多种实现"的病根。
@@ -216,7 +250,12 @@ impl Ui {
     // 审计留档（2026-11-04）：暂无宿主。各窗帧末自行清 hover/pressed，
     // 等 P1 迁移后改调这一处。
     pub fn end(&mut self) {
-        self.active = self.controls.iter().find(|c| c.state.pressed).map(|c| c.id).unwrap_or(0);
+        self.active = self
+            .controls
+            .iter()
+            .find(|c| c.state.pressed)
+            .map(|c| c.id)
+            .unwrap_or(0);
     }
 
     /// 按 id 找表内下标。窗口里那些"我记得第 3 个是刷新钮"的硬编号就是这么失效的。
@@ -262,7 +301,12 @@ mod tests {
     use super::*;
 
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
-        RECT { left: l, top: t, right: rr, bottom: b }
+        RECT {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        }
     }
 
     #[test]
@@ -293,8 +337,23 @@ mod tests {
     #[test]
     fn hit_returns_topmost_and_skips_disabled() {
         let mut ui = Ui::new();
-        ui.add(1, Role::Button, Variant::Secondary, r(0, 0, 100, 40), State::default());
-        ui.add(2, Role::Button, Variant::Secondary, r(20, 10, 60, 30), State { disabled: true, ..State::default() });
+        ui.add(
+            1,
+            Role::Button,
+            Variant::Secondary,
+            r(0, 0, 100, 40),
+            State::default(),
+        );
+        ui.add(
+            2,
+            Role::Button,
+            Variant::Secondary,
+            r(20, 10, 60, 30),
+            State {
+                disabled: true,
+                ..State::default()
+            },
+        );
         // 压在上面的那颗是禁用的：不算命中，让给底下那颗
         assert_eq!(ui.hit(25, 15), Some(0));
         assert_eq!(ui.hit(200, 200), None);
@@ -303,20 +362,51 @@ mod tests {
     #[test]
     fn rects_snapshot_skips_disabled_and_id_at_follows_hit() {
         let mut ui = Ui::new();
-        ui.add(1, Role::Button, Variant::Secondary, r(0, 0, 100, 40), State::default());
-        ui.add(2, Role::DockItem, Variant::Plain, r(10, 0, 30, 40), State { disabled: true, ..State::default() });
+        ui.add(
+            1,
+            Role::Button,
+            Variant::Secondary,
+            r(0, 0, 100, 40),
+            State::default(),
+        );
+        ui.add(
+            2,
+            Role::DockItem,
+            Variant::Plain,
+            r(10, 0, 30, 40),
+            State {
+                disabled: true,
+                ..State::default()
+            },
+        );
         // 禁用件画得出来但点不着，快照里也不该有它
         assert_eq!(ui.rects().len(), 1);
         assert_eq!(ui.rects()[0].0, 1);
-        assert_eq!(ui.id_at(15, 20), Some(1), "压在禁用件上的那一点落到底下那颗");
+        assert_eq!(
+            ui.id_at(15, 20),
+            Some(1),
+            "压在禁用件上的那一点落到底下那颗"
+        );
         assert_eq!(ui.id_at(200, 200), None);
     }
 
     #[test]
     fn sync_hover_sets_only_under_cursor() {
         let mut ui = Ui::new();
-        ui.add(1, Role::IconButton, Variant::Ghost, r(0, 0, 20, 20), State::default());
-        ui.add(2, Role::IconButton, Variant::Ghost, r(20, 0, 40, 20), State::default());
+        ui.add(
+            1,
+            Role::IconButton,
+            Variant::Ghost,
+            r(0, 0, 20, 20),
+            State::default(),
+        );
+        ui.add(
+            2,
+            Role::IconButton,
+            Variant::Ghost,
+            r(20, 0, 40, 20),
+            State::default(),
+        );
         ui.sync_hover((25, 5));
         assert!(!ui.controls[0].state.hover);
         assert!(ui.controls[1].state.hover);
@@ -326,14 +416,27 @@ mod tests {
     #[test]
     fn zero_area_controls_never_hit() {
         let mut ui = Ui::new();
-        ui.add(7, Role::Splitter, Variant::Plain, r(100, 0, 100, 300), State::default());
+        ui.add(
+            7,
+            Role::Splitter,
+            Variant::Plain,
+            r(100, 0, 100, 300),
+            State::default(),
+        );
         assert_eq!(ui.hit(100, 150), None);
     }
 
     #[test]
     fn outer_hit_rect_wins_over_painted_rect() {
         let mut ui = Ui::new();
-        ui.add_hit(9, Role::IconButton, Variant::Ghost, r(10, 10, 26, 26), r(6, 6, 30, 30), State::default());
+        ui.add_hit(
+            9,
+            Role::IconButton,
+            Variant::Ghost,
+            r(10, 10, 26, 26),
+            r(6, 6, 30, 30),
+            State::default(),
+        );
         assert_eq!(ui.hit(7, 7), Some(0));
         assert_eq!(ui.hit(3, 3), None);
     }
@@ -341,10 +444,19 @@ mod tests {
     #[test]
     fn clear_reuses_the_table() {
         let mut ui = Ui::new();
-        ui.add(1, Role::Badge, Variant::Plain, r(0, 0, 40, 16), State::default());
+        ui.add(
+            1,
+            Role::Badge,
+            Variant::Plain,
+            r(0, 0, 40, 16),
+            State::default(),
+        );
         ui.clear();
         assert!(ui.controls.is_empty());
-        assert!(ui.controls.capacity() > 0, "整表复用，不在滚动路径上重新分配");
+        assert!(
+            ui.controls.capacity() > 0,
+            "整表复用，不在滚动路径上重新分配"
+        );
     }
 
     /// 迁移期兼容层：一张表里所有登记都走 `add_front`，先登记的落到表尾，
@@ -354,15 +466,39 @@ mod tests {
     fn add_front_keeps_first_registered_winning_on_overlap() {
         let mut ui = Ui::new();
         // 标题条先登记（覆盖整条），✕ 后登记、压在上面
-        ui.add_front(1, Role::Button, Variant::Plain, r(0, 0, 300, 30), State::default());
-        ui.add_front(2, Role::IconButton, Variant::Ghost, r(270, 0, 300, 30), State::default());
+        ui.add_front(
+            1,
+            Role::Button,
+            Variant::Plain,
+            r(0, 0, 300, 30),
+            State::default(),
+        );
+        ui.add_front(
+            2,
+            Role::IconButton,
+            Variant::Ghost,
+            r(270, 0, 300, 30),
+            State::default(),
+        );
         assert_eq!(ui.id_at(280, 15), Some(1), "重叠区还给先登记的标题条");
         assert_eq!(ui.id_at(100, 15), Some(1));
 
         // 整行先登记，行尾小按钮后登记
         let mut ui = Ui::new();
-        ui.add_front(10, Role::ListRow, Variant::Plain, r(0, 40, 300, 70), State::default());
-        ui.add_front(11, Role::IconButton, Variant::Ghost, r(272, 42, 296, 66), State::default());
+        ui.add_front(
+            10,
+            Role::ListRow,
+            Variant::Plain,
+            r(0, 40, 300, 70),
+            State::default(),
+        );
+        ui.add_front(
+            11,
+            Role::IconButton,
+            Variant::Ghost,
+            r(272, 42, 296, 66),
+            State::default(),
+        );
         assert_eq!(ui.id_at(284, 54), Some(10), "行尾按钮压着行时仍归行");
         assert_eq!(ui.id_at(50, 54), Some(10));
     }
@@ -372,11 +508,29 @@ mod tests {
     #[test]
     fn add_front_brings_first_registered_back_to_the_top() {
         let mut ui = Ui::new();
-        ui.add(1, Role::Button, Variant::Plain, r(0, 0, 100, 100), State::default());
-        ui.add(2, Role::IconButton, Variant::Ghost, r(10, 10, 90, 90), State::default());
+        ui.add(
+            1,
+            Role::Button,
+            Variant::Plain,
+            r(0, 0, 100, 100),
+            State::default(),
+        );
+        ui.add(
+            2,
+            Role::IconButton,
+            Variant::Ghost,
+            r(10, 10, 90, 90),
+            State::default(),
+        );
         assert_eq!(ui.id_at(50, 50), Some(2), "后登记的 B 压在上面");
 
-        ui.add_front(1, Role::Button, Variant::Plain, r(0, 0, 100, 100), State::default());
+        ui.add_front(
+            1,
+            Role::Button,
+            Variant::Plain,
+            r(0, 0, 100, 100),
+            State::default(),
+        );
         assert_eq!(ui.id_at(50, 50), Some(1), "add_front(A) 后重叠区归先登记者");
     }
 }

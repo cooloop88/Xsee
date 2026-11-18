@@ -10,14 +10,14 @@
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, FillRect, LineTo, MoveToEx, PS_SOLID, Polygon, SelectObject, HDC, HFONT, HGDIOBJ,
+    DeleteObject, FillRect, HDC, HFONT, HGDIOBJ, LineTo, MoveToEx, PS_SOLID, Polygon, SelectObject,
 };
 
 use crate::glyphs::{self, Glyph};
 use crate::theme::{self, Skin};
-use crate::ui::control::{Fill, Role, State, Ui, Variant};
-use crate::ui::palette::{BorderRole, SkinRoles, Surface, icon_ink};
+use crate::ui::control::{Role, State, Ui, Variant};
 use crate::ui::paint_gdi;
+use crate::ui::palette::{BorderRole, SkinRoles, Surface, icon_ink};
 use crate::ui::tokens::Tokens;
 
 /// 一行菜单。`sep` 为真时是分隔线，`id` / `label` / `key` 都不参与绘制。
@@ -133,19 +133,19 @@ pub unsafe fn draw_panel(
         Chrome::Frost => {
             // 壳只有一处落笔：与对话框、编辑窗浮层、右键菜单同一支玻璃
             // （[`crate::ui::dialog::shell`] 认栏那一支 `Pane`）。菜单不再自己无条件磨砂。
+            // 原先细线皮肤在这里补的顶缘高光（top+1 一条 Soft 边色）一并撤了：
+            // shell 的 ring 四边已有发丝线，顶缘再画一道就是两像素黑边，
+            // 浮在浅色底上尤其显眼（他 2026-11-10 报的黑线就是这一族）。
             crate::ui::dialog::shell(hdc, tk, skin, *rect, |hdc| {
-                if style.fine {
-                    fill(
-                        hdc,
-                        &RECT { left: rect.left + 1, top: rect.top + 1, right: rect.right - 1, bottom: rect.top + 2 },
-                        skin.border(BorderRole::Soft),
-                    );
-                }
-                draw_rows(hdc, ui, tk, skin, on, rows, layout, pt, keep, held, font, font_sm, style);
+                draw_rows(
+                    hdc, ui, tk, skin, on, rows, layout, pt, keep, held, font, font_sm, style,
+                );
             });
         }
         Chrome::None => {
-            draw_rows(hdc, ui, tk, skin, on, rows, layout, pt, keep, held, font, font_sm, style);
+            draw_rows(
+                hdc, ui, tk, skin, on, rows, layout, pt, keep, held, font, font_sm, style,
+            );
         }
     }
 }
@@ -178,7 +178,12 @@ unsafe fn draw_rows(
         if row.sep {
             fill(
                 hdc,
-                &RECT { left: r.left + pad, top: (r.top + r.bottom) / 2, right: r.right - pad, bottom: (r.top + r.bottom) / 2 + 1 },
+                &RECT {
+                    left: r.left + pad,
+                    top: (r.top + r.bottom) / 2,
+                    right: r.right - pad,
+                    bottom: (r.top + r.bottom) / 2 + 1,
+                },
                 skin.border(BorderRole::Soft),
             );
             continue;
@@ -198,7 +203,15 @@ unsafe fn draw_rows(
             ui.add(row.id, Role::MenuRow, Variant::Plain, *r, st);
         }
 
-        let mut spec = paint_gdi::resolve(Role::MenuRow, Variant::Plain, &st, skin, tk, r.bottom - r.top, on);
+        let mut spec = paint_gdi::resolve(
+            Role::MenuRow,
+            Variant::Plain,
+            &st,
+            skin,
+            tk,
+            r.bottom - r.top,
+            on,
+        );
         if !st.hover && !st.pressed && !st.selected {
             // 菜单行常态（含禁用）没有自己的底：面板就是底，铺一块就等于每行坐在牌子上。
             spec.bg = None;
@@ -213,7 +226,11 @@ unsafe fn draw_rows(
         };
 
         // 勾与图标共用左边那一列：勾上的行画勾，图标让位。
-        let icon_bg = if spec.bg.is_some() { spec.bg.unwrap_or(on) } else { on };
+        let icon_bg = if spec.bg.is_some() {
+            spec.bg.unwrap_or(on)
+        } else {
+            on
+        };
         let ck = RECT {
             left: r.left + icon_x,
             top: r.top,
@@ -255,7 +272,14 @@ unsafe fn draw_rows(
             right: r.right - key_right,
             bottom: r.bottom + spec.dy,
         };
-        paint_gdi::text(hdc, &lr, row.label, ink, font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        paint_gdi::text(
+            hdc,
+            &lr,
+            row.label,
+            ink,
+            font,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
 
         if !row.key.is_empty() {
             let kr = RECT {
@@ -271,7 +295,14 @@ unsafe fn draw_rows(
             } else {
                 skin.text(crate::ui::palette::TextRole::Disabled)
             };
-            paint_gdi::text(hdc, &kr, row.key, kc, font_sm, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            paint_gdi::text(
+                hdc,
+                &kr,
+                row.key,
+                kc,
+                font_sm,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
         }
 
         if row.submenu {
@@ -287,10 +318,21 @@ unsafe fn draw_rows(
                     (ar.left + ar.right) / 2,
                     (ar.top + ar.bottom) / 2,
                     (3.2 * k) as i32,
-                    if st.hover || st.selected { spec.text } else { skin.text(crate::ui::palette::TextRole::Disabled) },
+                    if st.hover || st.selected {
+                        spec.text
+                    } else {
+                        skin.text(crate::ui::palette::TextRole::Disabled)
+                    },
                 );
             } else {
-                paint_gdi::text(hdc, &ar, "▸", spec.text, font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                paint_gdi::text(
+                    hdc,
+                    &ar,
+                    "▸",
+                    spec.text,
+                    font_sm,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
             }
         }
     }
@@ -301,7 +343,14 @@ unsafe fn draw_check(hdc: HDC, r: &RECT, style: Style, c: u32, font_sm: HFONT, k
     if style.bands {
         tick(hdc, (r.left + r.right) / 2, (r.top + r.bottom) / 2, c, k);
     } else {
-        paint_gdi::text(hdc, r, "✓", c, font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        paint_gdi::text(
+            hdc,
+            r,
+            "✓",
+            c,
+            font_sm,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
     }
 }
 
@@ -324,8 +373,14 @@ unsafe fn tick(hdc: HDC, cx: i32, cy: i32, c: u32, k: f64) {
 unsafe fn tri(hdc: HDC, cx: i32, cy: i32, r: i32, c: u32) {
     let pts = [
         POINT { x: cx + r, y: cy },
-        POINT { x: cx - r, y: cy - (r * 4) / 5 },
-        POINT { x: cx - r, y: cy + (r * 4) / 5 },
+        POINT {
+            x: cx - r,
+            y: cy - (r * 4) / 5,
+        },
+        POINT {
+            x: cx - r,
+            y: cy + (r * 4) / 5,
+        },
     ];
     let brush = CreateSolidBrush(theme::cref(c));
     let pen = CreatePen(PS_SOLID, 1, theme::cref(c));
@@ -344,7 +399,11 @@ unsafe fn tri(hdc: HDC, cx: i32, cy: i32, r: i32, c: u32) {
 pub fn panel_height(rows: &[Row], tk: &Tokens) -> i32 {
     let mut h = tk.px(theme::MENU_INSET_Y);
     for row in rows {
-        h += if row.sep { tk.px(theme::MENU_SEP_H) } else { tk.px(theme::MENU_ROW_H) };
+        h += if row.sep {
+            tk.px(theme::MENU_SEP_H)
+        } else {
+            tk.px(theme::MENU_ROW_H)
+        };
     }
     h
 }
@@ -389,7 +448,11 @@ pub fn panel_height_skin(rows: &[Row], tk: &Tokens, skin: &Skin) -> i32 {
         tk.px(theme::MENU_INSET_Y)
     };
     for row in rows {
-        h += if row.sep { tk.px(theme::MENU_SEP_H) } else { rh };
+        h += if row.sep {
+            tk.px(theme::MENU_SEP_H)
+        } else {
+            rh
+        };
     }
     h
 }
@@ -406,16 +469,41 @@ mod tests {
 
     fn rows() -> [Row<'static>; 3] {
         [
-            Row { id: 1, label: "打开", key: "", icon: None, sep: false, submenu: false, checked: false, check_end: false, disabled: false },
+            Row {
+                id: 1,
+                label: "打开",
+                key: "",
+                icon: None,
+                sep: false,
+                submenu: false,
+                checked: false,
+                check_end: false,
+                disabled: false,
+            },
             Row::separator(),
-            Row { id: 2, label: "删除", key: "", icon: None, sep: false, submenu: false, checked: false, check_end: false, disabled: true },
+            Row {
+                id: 2,
+                label: "删除",
+                key: "",
+                icon: None,
+                sep: false,
+                submenu: false,
+                checked: false,
+                check_end: false,
+                disabled: true,
+            },
         ]
     }
 
     #[test]
     fn row_at_skips_separators_and_disabled_rows() {
         let tk = Tokens::new(1.0);
-        let rc = RECT { left: 0, top: 0, right: 200, bottom: 200 };
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 200,
+        };
         let rows = rows();
         assert_eq!(row_at(&rc, &rows, &tk, 10), Some(0));
         assert_eq!(row_at(&rc, &rows, &tk, 26 + 3), None); // 分隔线

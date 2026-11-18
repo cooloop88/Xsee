@@ -1,12 +1,12 @@
 use std::error::Error;
 use std::time::Instant;
 
-use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
 };
+use windows::core::{GUID, HSTRING, Interface};
 
 fn scale_to(w: u32, h: u32, long_edge: u32) -> (u32, u32) {
     if w >= h {

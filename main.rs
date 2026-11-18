@@ -30,10 +30,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("用法：probe <图片> [输出目录]");
         return Ok(());
     };
-    let outdir = args
-        .get(2)
-        .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("xsee-scale").display().to_string());
+    let outdir = args.get(2).cloned().unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("xsee-scale")
+            .display()
+            .to_string()
+    });
     std::fs::create_dir_all(&outdir)?;
 
     let f = File::open(&path)?;

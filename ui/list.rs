@@ -8,16 +8,14 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, HDC, HGDIOBJ,
-};
+use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC, HGDIOBJ};
 
 use crate::glass;
 use crate::glyphs::{self, Glyph};
-use crate::theme::{cref, Skin};
+use crate::theme::{Skin, cref};
 use crate::ui::control::{Role, State, Ui, Variant};
-use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, StateRole, Surface, TextRole};
 use crate::ui::paint_gdi;
+use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, StateRole, Surface, TextRole};
 use crate::ui::tokens::{Space, Tokens};
 
 // ───────────────────────────── 滚动条 ─────────────────────────────
@@ -36,7 +34,8 @@ pub fn thumb_rect(track: RECT, pos: i32, view_h: i32, total_h: i32) -> RECT {
         .min(h);
     let span = (h - len).max(1);
     let over = (total - view).max(1);
-    let ty = track.top + (pos.max(0) as i64 * span as i64 / over as i64).clamp(0, span as i64) as i32;
+    let ty =
+        track.top + (pos.max(0) as i64 * span as i64 / over as i64).clamp(0, span as i64) as i32;
     RECT {
         left: track.left,
         top: ty,
@@ -76,7 +75,11 @@ pub unsafe fn draw_scrollbar(
         tk,
         skin,
         *thumb,
-        State { hover: hot, pressed, ..State::default() },
+        State {
+            hover: hot,
+            pressed,
+            ..State::default()
+        },
     );
 }
 
@@ -140,7 +143,15 @@ pub unsafe fn draw_row(
     let left = row_content_left(r, row.indent, tk, row.icon.is_some());
     if let Some(g) = row.icon {
         let iy = (r.top + r.bottom - isz) / 2 + spec.dy;
-        glyphs::paint(hdc, g, left - isz - tk.space(Space::Xs), iy, isz, spec.icon.unwrap_or(spec.text), on);
+        glyphs::paint(
+            hdc,
+            g,
+            left - isz - tk.space(Space::Xs),
+            iy,
+            isz,
+            spec.icon.unwrap_or(spec.text),
+            on,
+        );
     }
 
     // 行尾那截次要文字：右对齐，最多占半行，剩下的留给行名
@@ -156,9 +167,16 @@ pub unsafe fn draw_row(
         } else {
             skin.text(TextRole::Secondary)
         };
-        paint_gdi::text(hdc, &sub_r, row.sub, c, font, windows::Win32::Graphics::Gdi::DT_RIGHT
-            | windows::Win32::Graphics::Gdi::DT_SINGLELINE
-            | windows::Win32::Graphics::Gdi::DT_VCENTER);
+        paint_gdi::text(
+            hdc,
+            &sub_r,
+            row.sub,
+            c,
+            font,
+            windows::Win32::Graphics::Gdi::DT_RIGHT
+                | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                | windows::Win32::Graphics::Gdi::DT_VCENTER,
+        );
         body.right = sub_r.left - tk.space(Space::Xs);
     }
 
@@ -207,28 +225,56 @@ pub unsafe fn draw_header(
         if c.rect.right <= c.rect.left || c.rect.bottom <= c.rect.top {
             continue;
         }
-        let st = State { hover: hot == Some(i), ..State::default() };
+        let st = State {
+            hover: hot == Some(i),
+            ..State::default()
+        };
         ui.add(c.id, Role::ListHeader, Variant::Plain, c.rect, st);
-        let spec = paint_gdi::resolve(Role::ListHeader, Variant::Plain, &st, skin, tk,
-            c.rect.bottom - c.rect.top, on);
+        let spec = paint_gdi::resolve(
+            Role::ListHeader,
+            Variant::Plain,
+            &st,
+            skin,
+            tk,
+            c.rect.bottom - c.rect.top,
+            on,
+        );
         // 表头底归宿主（它骑在面板上），这一层只管字与箭头
         let mut rr = c.rect;
         rr.left += tk.space(Space::Sm);
         rr.right -= tk.space(Space::Sm);
         // 表头悬停与列表行同一条：字取主题色本体，不按底挑黑白。
-        let ink = if st.hover { skin.accent(AccentRole::Base) } else { spec.text };
+        let ink = if st.hover {
+            skin.accent(AccentRole::Base)
+        } else {
+            spec.text
+        };
         if let Some(asc) = c.sort {
             let aw = tk.space(Space::Md);
             let mut ar = rr;
             ar.left = (ar.right - aw).max(rr.left);
-            paint_gdi::text(hdc, &ar, sort_arrow(asc), ink, font, windows::Win32::Graphics::Gdi::DT_RIGHT
-                | windows::Win32::Graphics::Gdi::DT_SINGLELINE
-                | windows::Win32::Graphics::Gdi::DT_VCENTER);
+            paint_gdi::text(
+                hdc,
+                &ar,
+                sort_arrow(asc),
+                ink,
+                font,
+                windows::Win32::Graphics::Gdi::DT_RIGHT
+                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows::Win32::Graphics::Gdi::DT_VCENTER,
+            );
             rr.right = ar.left - tk.space(Space::Xs);
         }
-        paint_gdi::text(hdc, &rr, c.label, ink, font, windows::Win32::Graphics::Gdi::DT_SINGLELINE
-            | windows::Win32::Graphics::Gdi::DT_VCENTER
-            | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
+        paint_gdi::text(
+            hdc,
+            &rr,
+            c.label,
+            ink,
+            font,
+            windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                | windows::Win32::Graphics::Gdi::DT_VCENTER
+                | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+        );
     }
     hot.filter(|i| *i < cols.len())
 }
@@ -240,7 +286,12 @@ pub fn expander_box(area: RECT, tk: &Tokens) -> RECT {
     let d = tk.icon().max(8);
     let cy = (area.top + area.bottom) / 2;
     let cx = area.left + d / 2 + tk.space(Space::Xs) / 2;
-    RECT { left: cx - d / 2, top: cy - d / 2, right: cx + d / 2, bottom: cy + d / 2 }
+    RECT {
+        left: cx - d / 2,
+        top: cy - d / 2,
+        right: cx + d / 2,
+        bottom: cy + d / 2,
+    }
 }
 
 /// 三角的命中区：本体太小点不着，外扩到不小于 20 物理像素的方块。
@@ -251,7 +302,12 @@ pub fn expander_hit(area: RECT, tk: &Tokens) -> RECT {
     let cy = (b.top + b.bottom) / 2;
     let w = (b.right - b.left).max(min) / 2;
     let h = (b.bottom - b.top).max(min) / 2;
-    RECT { left: cx - w, top: cy - h, right: cx + w, bottom: cy + h }
+    RECT {
+        left: cx - w,
+        top: cy - h,
+        right: cx + w,
+        bottom: cy + h,
+    }
 }
 
 /// 实心三角：`open` 朝下、收起朝右（和原来那枚 `tri` 同一个朝向，不翻面）。
@@ -268,7 +324,10 @@ pub unsafe fn draw_expander(
 ) {
     let b = expander_box(area, tk);
     let hit = expander_hit(area, tk);
-    let st = State { hover, ..State::default() };
+    let st = State {
+        hover,
+        ..State::default()
+    };
     ui.add_hit(id, Role::Expander, Variant::Plain, b, hit, st);
     let c = if hover {
         skin.accent(AccentRole::Base)
@@ -276,22 +335,47 @@ pub unsafe fn draw_expander(
         skin.text(TextRole::Secondary)
     };
     let d = (b.right - b.left) / 3;
-    tri(hdc, (b.left + b.right) / 2, (b.top + b.bottom) / 2, d, c, open);
+    tri(
+        hdc,
+        (b.left + b.right) / 2,
+        (b.top + b.bottom) / 2,
+        d,
+        c,
+        open,
+    );
 }
 
 /// 实心三角。原来树、类别、工具栏、路径栏各写一份，朝向还都靠一个 `bool` 控制。
 pub unsafe fn tri(hdc: HDC, cx: i32, cy: i32, d: i32, col: u32, down: bool) {
     let v = if down {
         [
-            POINT { x: cx - d, y: cy - d / 2 },
-            POINT { x: cx + d, y: cy - d / 2 },
-            POINT { x: cx, y: cy + d / 2 },
+            POINT {
+                x: cx - d,
+                y: cy - d / 2,
+            },
+            POINT {
+                x: cx + d,
+                y: cy - d / 2,
+            },
+            POINT {
+                x: cx,
+                y: cy + d / 2,
+            },
         ]
     } else {
         [
-            POINT { x: cx - d / 2, y: cy - d },
-            POINT { x: cx - d / 2, y: cy + d },
-            POINT { x: cx + d / 2, y: cy },
+            POINT {
+                x: cx - d / 2,
+                y: cy - d,
+            },
+            POINT {
+                x: cx - d / 2,
+                y: cy + d,
+            },
+            POINT {
+                x: cx + d / 2,
+                y: cy,
+            },
         ]
     };
     let (ob, op, br) = glyphs::ibrush(hdc, col);
@@ -310,7 +394,12 @@ pub fn splitter_hit(r: RECT, tk: &Tokens) -> RECT {
     }
     let cx = (r.left + r.right) / 2;
     let half = min / 2;
-    RECT { left: cx - half, top: r.top, right: cx + half, bottom: r.bottom }
+    RECT {
+        left: cx - half,
+        top: r.top,
+        right: cx + half,
+        bottom: r.bottom,
+    }
 }
 
 /// 栏宽分隔条。**注册时用外扩后的命中带，绘制仍按调用方给的矩形**——所以把
@@ -326,15 +415,27 @@ pub unsafe fn draw_splitter(
     hover: bool,
 ) {
     let hit = splitter_hit(r, tk);
-    let st = State { hover, ..State::default() };
+    let st = State {
+        hover,
+        ..State::default()
+    };
     ui.add_hit(id, Role::Splitter, Variant::Plain, r, hit, st);
     if !hover || r.bottom <= r.top {
         return;
     }
     let cx = (r.left + r.right) / 2;
     let w = tk.px(1.0).max(1);
-    let band = RECT { left: cx - w / 2, top: r.top, right: cx - w / 2 + w, bottom: r.bottom };
-    fill_solid(hdc, &band, skin.state_bg(StateRole::Hover, skin.surface(Surface::Base)));
+    let band = RECT {
+        left: cx - w / 2,
+        top: r.top,
+        right: cx - w / 2 + w,
+        bottom: r.bottom,
+    };
+    fill_solid(
+        hdc,
+        &band,
+        skin.state_bg(StateRole::Hover, skin.surface(Surface::Base)),
+    );
 }
 
 // ───────────────────────────── 三态勾选 ─────────────────────────────
@@ -361,7 +462,8 @@ const CHECK_MAX: i32 = 11;
 /// 勾选框的边长（设计值，皮肤可调但按 `CHECK_MAX` 封顶）。
 /// 小控件按半高钳制圆角，不被 12 圆角吃掉。
 pub fn check_size(tk: &Tokens) -> i32 {
-    tk.px(crate::theme::visual().check().min(CHECK_MAX) as f64).max(9)
+    tk.px(crate::theme::visual().check().min(CHECK_MAX) as f64)
+        .max(9)
 }
 
 /// 勾选框方框：靠行首、垂直居中。
@@ -369,7 +471,12 @@ pub fn check_box(r: RECT, tk: &Tokens) -> RECT {
     let d = check_size(tk);
     let top = (r.top + r.bottom - d) / 2;
     let left = r.left + tk.space(Space::Xs);
-    RECT { left, top, right: left + d, bottom: top + d }
+    RECT {
+        left,
+        top,
+        right: left + d,
+        bottom: top + d,
+    }
 }
 
 /// 画一枚三态勾选。整行都能点，方框只是它的落笔位置。
@@ -429,13 +536,25 @@ pub unsafe fn draw_checkbox_at(
     let k = (b.right - b.left) as f64 / check_size(tk) as f64;
     match mark {
         Check3::On => {
-            glyphs::stroke_svg(hdc, cx - (4.5 * k) as i32, cy - (3.0 * k) as i32, k, ink, 1.6,
-                "M0 3.4 3.2 6.4 9 0.6");
+            glyphs::stroke_svg(
+                hdc,
+                cx - (4.5 * k) as i32,
+                cy - (3.0 * k) as i32,
+                k,
+                ink,
+                1.6,
+                "M0 3.4 3.2 6.4 9 0.6",
+            );
         }
         Check3::Part => {
             let h = (1.6 * k).max(1.0) as i32;
             let w = ((b.right - b.left) as f64 * 0.45).round() as i32;
-            let bar = RECT { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy - h / 2 + h };
+            let bar = RECT {
+                left: cx - w / 2,
+                top: cy - h / 2,
+                right: cx + w / 2,
+                bottom: cy - h / 2 + h,
+            };
             fill_solid(hdc, &bar, ink);
         }
         Check3::Off => {}
@@ -448,7 +567,12 @@ pub unsafe fn draw_checkbox_at(
 pub unsafe fn check_mark(hdc: HDC, tk: &Tokens, cell: RECT, c: u32) {
     let d = tk.px(16.0).max(10);
     let inset = tk.space(Space::Xs);
-    let b = RECT { left: cell.right - d - inset, top: cell.top + inset, right: cell.right - inset, bottom: cell.top + inset + d };
+    let b = RECT {
+        left: cell.right - d - inset,
+        top: cell.top + inset,
+        right: cell.right - inset,
+        bottom: cell.top + inset + d,
+    };
     let rad = tk.radius(d);
     glass::card(hdc, &b, rad, c, c, 0);
 }
@@ -457,7 +581,12 @@ pub unsafe fn check_mark(hdc: HDC, tk: &Tokens, cell: RECT, c: u32) {
 pub unsafe fn pin(hdc: HDC, tk: &Tokens, cell: RECT, c: u32) {
     let d = tk.px(6.0).max(4);
     let inset = tk.space(Space::Sm);
-    let b = RECT { left: cell.left + inset, top: cell.top + inset, right: cell.left + inset + d, bottom: cell.top + inset + d };
+    let b = RECT {
+        left: cell.left + inset,
+        top: cell.top + inset,
+        right: cell.left + inset + d,
+        bottom: cell.top + inset + d,
+    };
     let rad = tk.radius(d);
     glass::card(hdc, &b, rad, c, c, 0);
 }
@@ -474,7 +603,12 @@ pub unsafe fn overlay_rect(hdc: HDC, r: RECT, rad: i32, c: u32) {
     // `glass::ring` 在 `sf.frame=1` 的皮肤上要多套一圈写死的近黑外圈 + 2px 内圈，
     // 那套是给面板/对话框装饰边用的；框选套上它就会比另一套皮肤粗一档。
     // 这里只保留一道与正文同色的 1px，深浅两套在相同 DPI 下像素宽完全一致。
-    let outer = RECT { left: r.left, top: r.top, right: r.right + 1, bottom: r.bottom + 1 };
+    let outer = RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right + 1,
+        bottom: r.bottom + 1,
+    };
     glass::stroke_round(hdc, &outer, rad, c, 1, 255);
 }
 
@@ -505,8 +639,20 @@ pub unsafe fn progress(hdc: HDC, tk: &Tokens, skin: &Skin, track: RECT, done: i3
     if w <= 0 {
         return;
     }
-    let bar = RECT { left: track.left, top: track.top, right: track.left + w, bottom: track.bottom };
-    glass::card(hdc, &bar, rad, skin.accent(AccentRole::Base), skin.accent(AccentRole::Base), 0);
+    let bar = RECT {
+        left: track.left,
+        top: track.top,
+        right: track.left + w,
+        bottom: track.bottom,
+    };
+    glass::card(
+        hdc,
+        &bar,
+        rad,
+        skin.accent(AccentRole::Base),
+        skin.accent(AccentRole::Base),
+        0,
+    );
 }
 
 /// 占位走光的节拍。`motion <= 0`（关掉动效）时**恒为 0**，走光带静止不闪——
@@ -530,8 +676,18 @@ pub unsafe fn pending_band(hdc: HDC, _tk: &Tokens, skin: &Skin, cell: RECT, moti
     let phase = band_t(motion, t);
     let span = (cell.right - cell.left) + 2 * w;
     let x = cell.left - w + (span as f64 * phase).round() as i32;
-    let band = RECT { left: x, top: cell.top, right: x + w, bottom: cell.bottom };
-    glass::blend(hdc, &band, skin.tint_on(skin.surface(Surface::Raised), 0.10), 40);
+    let band = RECT {
+        left: x,
+        top: cell.top,
+        right: x + w,
+        bottom: cell.bottom,
+    };
+    glass::blend(
+        hdc,
+        &band,
+        skin.tint_on(skin.surface(Surface::Raised), 0.10),
+        40,
+    );
 }
 
 /// 分组标题（扫描名单、文件关联那几处）：一条发丝 + 一行次文，只有一份实现。
@@ -550,10 +706,21 @@ pub unsafe fn section_title(
     }
     let mut tr = r;
     tr.left += tk.space(Space::Sm);
-    paint_gdi::text(hdc, &tr, title, skin.text(TextRole::Secondary), font,
-        windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER);
+    paint_gdi::text(
+        hdc,
+        &tr,
+        title,
+        skin.text(TextRole::Secondary),
+        font,
+        windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER,
+    );
     let w = tk.px(1.0).max(1);
-    let line = RECT { left: r.left + tk.space(Space::Sm), top: r.bottom - w, right: r.right - tk.space(Space::Sm), bottom: r.bottom };
+    let line = RECT {
+        left: r.left + tk.space(Space::Sm),
+        top: r.bottom - w,
+        right: r.right - tk.space(Space::Sm),
+        bottom: r.bottom,
+    };
     fill_solid(hdc, &line, skin.border(BorderRole::Hair));
 }
 
@@ -574,11 +741,21 @@ mod tests {
     use crate::ui::control::{Fill, Ui};
 
     fn track() -> RECT {
-        RECT { left: 0, top: 10, right: 8, bottom: 110 } // 高 100
+        RECT {
+            left: 0,
+            top: 10,
+            right: 8,
+            bottom: 110,
+        } // 高 100
     }
 
     fn row(l: i32, t: i32, r: i32, b: i32) -> RECT {
-        RECT { left: l, top: t, right: r, bottom: b }
+        RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
     }
 
     #[test]
@@ -635,7 +812,10 @@ mod tests {
         // 真实分隔条：1 像素宽、300 高
         let hair = row(100, 0, 101, 300);
         let band = splitter_hit(hair, &tk);
-        assert!(band.right - band.left >= 8, "1 像素的缝抓不住，命中带要有 8");
+        assert!(
+            band.right - band.left >= 8,
+            "1 像素的缝抓不住，命中带要有 8"
+        );
         assert_eq!(band.top, hair.top);
         assert_eq!(band.bottom, hair.bottom);
         // 零面积那条（死代码留下的）不许因此变成可命中
@@ -650,14 +830,20 @@ mod tests {
         let area = row(0, 0, 200, 30);
         let hit = expander_hit(area, &tk);
         assert!(hit.right - hit.left >= tk.px(20.0).max(12) - 2);
-        assert!(hit.top >= area.top - 1 && hit.bottom <= area.bottom + 1, "命中区不许长出这一行");
+        assert!(
+            hit.top >= area.top - 1 && hit.bottom <= area.bottom + 1,
+            "命中区不许长出这一行"
+        );
     }
 
     #[test]
     fn check_three_states_share_one_mark_color() {
         assert!(!Check3::Off.is_on());
         assert!(Check3::On.is_on());
-        assert!(Check3::Part.is_on(), "半选也是「有值」，横杠与勾同色，不另开一支");
+        assert!(
+            Check3::Part.is_on(),
+            "半选也是「有值」，横杠与勾同色，不另开一支"
+        );
     }
 
     #[test]
@@ -672,7 +858,11 @@ mod tests {
     #[test]
     fn check_size_centers_in_all_tree_row_heights() {
         let tk = Tokens::new(1.0);
-        assert_eq!(check_size(&tk), 11, "100% 下勾选框边长是设计 11（与行内图标同档）");
+        assert_eq!(
+            check_size(&tk),
+            11,
+            "100% 下勾选框边长是设计 11（与行内图标同档）"
+        );
         for h in [28, 32, 36] {
             let r = row(0, 0, 240, h);
             let b = check_box(r, &tk);
@@ -681,7 +871,10 @@ mod tests {
             assert!(b.top >= r.top && b.bottom <= r.bottom, "行高 {h}：方框越界");
             let up = b.top - r.top;
             let down = r.bottom - b.bottom;
-            assert!((up - down).abs() <= 1, "行高 {h}：上下留白 {up}/{down}，没有居中");
+            assert!(
+                (up - down).abs() <= 1,
+                "行高 {h}：上下留白 {up}/{down}，没有居中"
+            );
         }
     }
 
@@ -695,7 +888,11 @@ mod tests {
 
     #[test]
     fn pending_band_freezes_when_motion_is_zero() {
-        assert_eq!(band_t(0.0, 0.5), band_t(0.0, 9.0), "关掉动效后占位带不能继续自转");
+        assert_eq!(
+            band_t(0.0, 0.5),
+            band_t(0.0, 9.0),
+            "关掉动效后占位带不能继续自转"
+        );
         assert_eq!(band_t(0.0, 0.5), 0.0);
         assert!((0.0..1.0).contains(&band_t(0.2, 0.55)));
     }
@@ -706,10 +903,25 @@ mod tests {
         let mut ui = Ui::new();
         assert!(ui.controls.is_empty());
         // 反向校验：真正该登记的件确实会登记（否则上面那条空表断言毫无意义）
-        ui.add(1, Role::Overlay, Variant::Plain, row(0, 0, 50, 50), State::default());
+        ui.add(
+            1,
+            Role::Overlay,
+            Variant::Plain,
+            row(0, 0, 50, 50),
+            State::default(),
+        );
         assert_eq!(ui.controls.len(), 1);
         ui.clear();
-        ui.add(1, Role::ListRow, Variant::Plain, row(0, 0, 50, 50), State { hover: true, ..State::default() });
+        ui.add(
+            1,
+            Role::ListRow,
+            Variant::Plain,
+            row(0, 0, 50, 50),
+            State {
+                hover: true,
+                ..State::default()
+            },
+        );
         assert_eq!(ui.controls[0].state.fill(), Fill::Hover);
     }
 

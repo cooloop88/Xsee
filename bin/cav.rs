@@ -1,6 +1,6 @@
 //! 缓存数据段的复用验证台：重做、加新图、改名之后盘上到底长多少字节，读回来串不串图。
 //! 用法: cav <测试目录>      XSEE_CACHE_DIR 要预先指到一个空目录。
-use xsee_host::{cache, Rgba};
+use xsee_host::{Rgba, cache};
 
 const BOX: u32 = 96;
 
@@ -12,11 +12,7 @@ fn img(seed: u8) -> Rgba {
         p[2] = seed / 3;
         p[3] = 255;
     }
-    Rgba {
-        w: BOX,
-        h: BOX,
-        px,
-    }
+    Rgba { w: BOX, h: BOX, px }
 }
 
 /// 造一个"原图"：缓存只问它的大小和修改时间，内容不参与。
@@ -64,22 +60,21 @@ fn report(tag: &str, prev: &mut u64) {
 /// 整理模式：拿真实库的副本验"重抄一遍之后，还在用的字节一个都没搬错"。
 /// 先从名单里抽一批读回像素存着，整理完再读一遍逐字节比对。
 fn pack_mode(cache_dir: &str) {
-    let names = match std::fs::read_to_string(
-        std::path::Path::new(cache_dir).join(cache::PATHS_FILE),
-    ) {
-        Ok(s) => s,
-        Err(_) => {
-            println!("没有 {}，先跑一遍默认模式", cache::PATHS_FILE);
-            return;
-        }
-    };
+    let names =
+        match std::fs::read_to_string(std::path::Path::new(cache_dir).join(cache::PATHS_FILE)) {
+            Ok(s) => s,
+            Err(_) => {
+                println!("没有 {}，先跑一遍默认模式", cache::PATHS_FILE);
+                return;
+            }
+        };
     let mut paths: Vec<String> = names.lines().map(|s| s.to_string()).collect();
     paths.sort();
     paths.dedup();
     let mut picked: Vec<String> = Vec::new();
     let mut before: Vec<Vec<u8>> = Vec::new();
     for p in paths {
-        if let Some((img, _)) = cache::lookup_full(&p, 181, 125) {
+        if let Some((img, _)) = cache::lookup_full(&p, xsee_host::THUMB_TIER.0, xsee_host::THUMB_TIER.1) {
             picked.push(p);
             before.push(img.px);
             if picked.len() >= 300 {
@@ -94,7 +89,7 @@ fn pack_mode(cache_dir: &str) {
         picked.len()
     );
     let t = std::time::Instant::now();
-    let res = cache::compact(cache::Store::Thumb);
+    let res = cache::compact(cache::Store::Thumb, &|_, _, _, _| {});
     let secs = t.elapsed().as_secs_f64();
     let (n1, b1) = cache::stats();
     match res {
@@ -106,7 +101,7 @@ fn pack_mode(cache_dir: &str) {
     }
     let mut diff = 0;
     for (i, p) in picked.iter().enumerate() {
-        match cache::lookup_full(p, 181, 125) {
+        match cache::lookup_full(p, xsee_host::THUMB_TIER.0, xsee_host::THUMB_TIER.1) {
             Some((img, _)) => {
                 if img.px != before[i] {
                     diff += 1;
@@ -175,7 +170,10 @@ fn main() {
         paths[i] = np;
     }
     let (n, b) = cache::stats();
-    println!("改名一半      条数 {n:<6} 数据段 {b:>10}（改名前后差 {}）", b.saturating_sub(before));
+    println!(
+        "改名一半      条数 {n:<6} 数据段 {b:>10}（改名前后差 {}）",
+        b.saturating_sub(before)
+    );
     println!("  读回核对：错 {} 张", verify(&paths, &seeds));
 
     for i in 0..paths.len() {

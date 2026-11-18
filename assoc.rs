@@ -12,13 +12,13 @@
 //! （开关 `assoc_check`，默认开）。清单为空就是从没关联过，那时一条都不写。
 
 use std::path::Path;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_NONE, REG_OPTION_NON_VOLATILE,
     REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
+use windows::core::PCWSTR;
 
 use crate::fmticon::FMTS;
 use crate::theme;
@@ -40,14 +40,14 @@ const VERB_NAME: &str = "用 Xsee 打开";
 /// 这里要"双击能不能看"，多一个少一个都会对不上。所以下面只列候选，最后统一拿
 /// `scan::is_image` 过滤一遍，真正以它为准。
 const EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "png", "bmp", "gif", "tif", "tiff", "ico", "jfif", "webp", "heic",
-    "psd", "psb", "nef", "cr2", "cr3", "arw", "rw2", "dng", "orf", "raf", "pef", "srw", "x3f",
-    "3fr", "fff", "iiq",
+    "jpg", "jpeg", "jpe", "png", "bmp", "gif", "tif", "tiff", "ico", "jfif", "webp", "heic", "psd",
+    "psb", "nef", "cr2", "cr3", "arw", "rw2", "dng", "orf", "raf", "pef", "srw", "x3f", "3fr",
+    "fff", "iiq",
     // image 库默认解码器段的格式，is_image 认了这边跟着列。
     "avif", "tga", "dds", "qoi", "exr", "hdr", "ff", "pbm", "pgm", "ppm", "pnm", "pam",
     // JPEG XR（WIC 内置）+ 2026-10-26 对照 ACDSee 补齐的 RAW 后缀（走 is_raw）。
     "wdp", "hdp", "jxr", "crw", "nrw", "rwl", "mrw", "kdc", "k25", "dcr", "erf", "mos", "srf",
-    "sr2", "raw",
+    "sr2", "raw", "gpr",
 ];
 
 pub fn supported_exts() -> Vec<&'static str> {
@@ -100,7 +100,15 @@ fn open_read(sub: &str) -> Option<HKEY> {
     let p = sub_path(sub);
     let w = wide(&p);
     let mut hk = HKEY::default();
-    let e = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), None, KEY_READ, &mut hk) };
+    let e = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(w.as_ptr()),
+            None,
+            KEY_READ,
+            &mut hk,
+        )
+    };
     if e.0 == 0 { Some(hk) } else { None }
 }
 
@@ -111,9 +119,15 @@ fn close(hk: HKEY) {
 }
 
 fn set_sz(hk: HKEY, name: Option<&str>, val: &str) -> Result<(), String> {
-    let bytes: Vec<u8> = val.encode_utf16().chain([0]).flat_map(|w| w.to_le_bytes()).collect();
+    let bytes: Vec<u8> = val
+        .encode_utf16()
+        .chain([0])
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
     let wname = name.map(wide);
-    let np = wname.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+    let np = wname
+        .as_ref()
+        .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
     let e = unsafe { RegSetValueExW(hk, np, None, REG_SZ, Some(&bytes)) };
     if e.0 == 0 { Ok(()) } else { Err(err_msg(e.0)) }
 }
@@ -129,7 +143,11 @@ fn del_value(hk: HKEY, name: &str) -> Result<(), String> {
     let w = wide(name);
     let e = unsafe { RegDeleteValueW(hk, PCWSTR(w.as_ptr())) };
     // 本来就没有这一条也算删干净了：取消勾选是幂等的。
-    if e.0 == 0 || e.0 == ERROR_FILE_NOT_FOUND.0 { Ok(()) } else { Err(err_msg(e.0)) }
+    if e.0 == 0 || e.0 == ERROR_FILE_NOT_FOUND.0 {
+        Ok(())
+    } else {
+        Err(err_msg(e.0))
+    }
 }
 
 fn has_value(hk: HKEY, name: &str) -> bool {
@@ -145,8 +163,16 @@ fn get_sz(sub: &str) -> Option<String> {
     let hk = open_read(sub)?;
     let mut buf = [0u8; 8192];
     let mut sz = buf.len() as u32;
-    let r =
-        unsafe { RegQueryValueExW(hk, PCWSTR::null(), None, None, Some(buf.as_mut_ptr()), Some(&mut sz)) };
+    let r = unsafe {
+        RegQueryValueExW(
+            hk,
+            PCWSTR::null(),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut sz),
+        )
+    };
     close(hk);
     if r.0 != 0 || sz < 2 {
         return None;
@@ -197,7 +223,9 @@ fn set_ext(ext: &str, on: bool) -> Result<(), String> {
     if e.is_empty() {
         return Ok(());
     }
-    let Some(idx) = crate::fmticon::index(&e) else { return Ok(()) };
+    let Some(idx) = crate::fmticon::index(&e) else {
+        return Ok(());
+    };
     let pid = progid_for(idx);
     if on {
         let hk = create(&format!(".{e}\\OpenWithProgids"))?;
@@ -207,7 +235,9 @@ fn set_ext(ext: &str, on: bool) -> Result<(), String> {
         a.and(b)
     } else {
         // 删值要 KEY_SET_VALUE，只读句柄删不动。
-        let Some(hk) = open_write(&format!(".{e}\\OpenWithProgids")) else { return Ok(()) };
+        let Some(hk) = open_write(&format!(".{e}\\OpenWithProgids")) else {
+            return Ok(());
+        };
         let a = del_value(hk, &pid);
         let b = del_value(hk, LEGACY_PROGID);
         close(hk);
@@ -221,7 +251,13 @@ fn open_write(sub: &str) -> Option<HKEY> {
     let w = wide(&p);
     let mut hk = HKEY::default();
     let e = unsafe {
-        RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()), None, KEY_SET_VALUE, &mut hk)
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(w.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hk,
+        )
     };
     if e.0 == 0 { Some(hk) } else { None }
 }
@@ -233,7 +269,9 @@ pub fn is_associated(ext: &str) -> bool {
     if e.is_empty() {
         return false;
     }
-    let Some(hk) = open_read(&format!(".{e}\\OpenWithProgids")) else { return false };
+    let Some(hk) = open_read(&format!(".{e}\\OpenWithProgids")) else {
+        return false;
+    };
     let r = match crate::fmticon::index(&e) {
         Some(idx) => has_value(hk, &progid_for(idx)) || has_value(hk, LEGACY_PROGID),
         None => has_value(hk, LEGACY_PROGID),
@@ -250,7 +288,11 @@ fn write_fmt_progid(exe: &Path, idx: usize) -> Result<(), String> {
     close(hk);
     r?;
     let hk = create(&format!("{pid}\\DefaultIcon"))?;
-    let r = set_sz(hk, None, &format!("\"{}\",-{}", exe.display(), ICON_BASE + idx as u32));
+    let r = set_sz(
+        hk,
+        None,
+        &format!("\"{}\",-{}", exe.display(), ICON_BASE + idx as u32),
+    );
     close(hk);
     r?;
     write_command(&format!("{pid}\\shell\\open\\command"), exe)
@@ -337,7 +379,11 @@ pub fn apply_all(exe: &Path, items: &[(String, bool)]) -> Result<(), String> {
     // 记下这一批勾中的扩展名，启动复查照这份补。全不勾时清单跟着清空：
     // 从没关联过的人不该被程序擅自关联上。
     set_saved_exts(items);
-    if errs.is_empty() { Ok(()) } else { Err(errs.join("；")) }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
 }
 
 /// 上一次点「应用」时勾中的那批扩展名，分号分隔存在界面设置那一处。
@@ -348,14 +394,20 @@ pub fn saved_exts() -> Vec<String> {
 }
 
 fn set_saved_exts(items: &[(String, bool)]) {
-    let on: Vec<String> = items.iter().filter(|(_, o)| *o).map(|(e, _)| norm(e)).collect();
+    let on: Vec<String> = items
+        .iter()
+        .filter(|(_, o)| *o)
+        .map(|(e, _)| norm(e))
+        .collect();
     let s = on.join(";");
     theme::ui_put("assoc_exts", if s.is_empty() { None } else { Some(&s) });
 }
 
 /// 启动复查的开关。没记过就算开——默认人人都查一次，关掉得在关联页明确点掉。
 pub fn check_on() -> bool {
-    theme::ui_get("assoc_check").map(|v| v != "0").unwrap_or(true)
+    theme::ui_get("assoc_check")
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 pub fn set_check_on(on: bool) {
@@ -419,7 +471,9 @@ pub fn recheck(exe: &Path) -> Repair {
     let cmd_want = command_line(exe);
     let mut fmts: Vec<usize> = Vec::new();
     for e in &want {
-        let Some(idx) = crate::fmticon::index(e) else { continue };
+        let Some(idx) = crate::fmticon::index(e) else {
+            continue;
+        };
         if !fmts.contains(&idx) {
             fmts.push(idx);
         }
@@ -442,7 +496,8 @@ pub fn recheck(exe: &Path) -> Repair {
         let icon_want = format!("\"{}\",-{}", exe.display(), ICON_BASE + i as u32);
         // 根键上那个值是显示名，没有就是整棵树被人删了；建起来顺手把三项一起写全。
         let gone = get_sz(&pid).is_none();
-        let stale = get_sz(&format!("{pid}\\shell\\open\\command")).as_deref() != Some(cmd_want.as_str())
+        let stale = get_sz(&format!("{pid}\\shell\\open\\command")).as_deref()
+            != Some(cmd_want.as_str())
             || get_sz(&format!("{pid}\\DefaultIcon")).as_deref() != Some(icon_want.as_str());
         if (gone || stale) && write_fmt_progid(exe, i).is_ok() {
             if gone {

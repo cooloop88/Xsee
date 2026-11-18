@@ -16,7 +16,7 @@ fn main() {
     print!("{path}");
     let _ = std::io::stdout().flush();
     let t = std::time::Instant::now();
-    match xsee_host::job::make(&path, 181, 125) {
+    match xsee_host::job::make(&path, xsee_host::THUMB_TIER.0, xsee_host::THUMB_TIER.1) {
         Ok(th) => println!(
             "  OK  {}x{}  {:.0} ms",
             th.img.w,

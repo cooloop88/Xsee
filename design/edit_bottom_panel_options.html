@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>编辑窗 · 底坞切换成参数条 · 交互演示</title>
+<style>
+  :root{
+    --shell:#0d1016; --shell2:#141922; --shellink:#e7ecf3; --shellink2:#9aa7b8; --shellline:#242b36;
+    --bg:#0a0c0f; --ink:#e9edf2; --dim:#9aa5b0;
+    --acc:#c8f050; --accd:#86a136; --accink:#0a0c0f;
+    --pane:#16181c; --field:#16181b; --line:#252729;
+    --dockbg:rgba(233,237,242,.055); --dockblur:26px; --hi:.11; --edge:#252729;
+    --radius:12px; --shadow:0 6px 22px -6px rgba(0,0,0,.95);
+    --font:"Segoe UI","Microsoft YaHei",sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{background:var(--shell);color:var(--shellink);font-family:var(--font);font-size:13px;line-height:1.55;padding:26px 30px 60px}
+  h1{font-size:21px;margin:0 0 6px;font-weight:650;letter-spacing:.3px}
+  .lead{color:var(--shellink2);max-width:1050px;margin:0 0 18px}
+  .lead b{color:var(--shellink);font-weight:600}
+  .lead .key{color:#c8f050}
+
+  .controls{background:var(--shell2);border:1px solid var(--shellline);border-radius:12px;padding:14px 16px;margin-bottom:20px;display:flex;flex-wrap:wrap;gap:20px 34px;align-items:center}
+  .cgroup{display:flex;flex-direction:column;gap:8px}
+  .clab{font-size:11px;color:var(--shellink2);letter-spacing:.5px;text-transform:uppercase}
+  .chips{display:flex;flex-wrap:wrap;gap:7px}
+  .chip{background:#1b222d;border:1px solid #2b3441;color:#c4cfdd;border-radius:999px;padding:6px 13px;font-size:12px;cursor:pointer;transition:.15s;user-select:none}
+  .chip:hover{border-color:#415064;color:#fff}
+  .chip.on{background:#c8f050;border-color:#c8f050;color:#0a0c0f;font-weight:600}
+  .hint{color:#7f8c9e;font-size:11.5px;max-width:360px;margin-left:auto}
+  .hint em{color:#b9c6d6;font-style:normal}
+
+  /* 模拟编辑窗 */
+  .mock{background:var(--bg);border:1px solid var(--edge);border-radius:10px;padding:10px;color:var(--ink);font-family:var(--font);max-width:960px}
+  .win{height:470px;background:var(--bg);border:1px solid var(--line);border-radius:calc(var(--radius) - 2px);overflow:hidden;display:flex;flex-direction:column}
+  .wintop{height:38px;flex:0 0 38px;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--dockbg);backdrop-filter:blur(var(--dockblur));-webkit-backdrop-filter:blur(var(--dockblur));border-bottom:1px solid var(--line)}
+  .brand{font-weight:700;font-size:13px;color:var(--acc)}
+  .fname{font-size:12px;color:var(--dim)}
+  .winbtns{margin-left:auto;color:var(--dim);font-size:12px;letter-spacing:6px}
+  .winbody{flex:1;display:flex;min-height:0}
+  .rail{width:52px;flex:0 0 52px;background:var(--dockbg);backdrop-filter:blur(var(--dockblur));-webkit-backdrop-filter:blur(var(--dockblur));border-right:1px solid var(--line);display:flex;flex-direction:column;align-items:center;gap:14px;padding-top:14px}
+  .rail i{width:22px;height:22px;border-radius:6px;border:1px solid var(--line);display:block;opacity:.6}
+  .rail i.hot{border-color:var(--acc);opacity:1}
+  .stage{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;position:relative}
+  .canvas{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:12px}
+  .photo{width:100%;height:100%;border-radius:6px;background:linear-gradient(180deg,#2a3d5c 0%,#4a6b8f 38%,#c98d5a 62%,#7a5238 63%,#3a2a22 100%);position:relative;overflow:hidden;transition:filter .08s linear}
+  .photo::before{content:"";position:absolute;left:14%;top:12%;width:74px;height:74px;border-radius:50%;background:radial-gradient(circle,#ffe6a8,#e8a54e);opacity:.92}
+  .photo::after{content:"示例照片 · 6000×4000";position:absolute;left:12px;bottom:10px;color:rgba(255,255,255,.78);font-size:11px}
+  .photo .mtn{position:absolute;left:-5%;right:-5%;bottom:0;height:46%;background:linear-gradient(180deg,#2f4a3a,#16251d);clip-path:polygon(0 60%,18% 22%,34% 55%,55% 8%,78% 50%,100% 18%,100% 100%,0 100%)}
+
+  /* ===== 底坞：两种状态叠在一起做切换 ===== */
+  .dock{height:58px;flex:0 0 58px;position:relative;overflow:hidden;
+    background:var(--dockbg);backdrop-filter:blur(var(--dockblur));-webkit-backdrop-filter:blur(var(--dockblur));
+    border-top:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,var(--hi))}
+  .face{position:absolute;inset:0;display:flex;align-items:center;padding:0 12px;gap:8px;transition:opacity .24s ease,transform .24s ease}
+  .dock:not(.params) .face-p{opacity:0;transform:translateY(12px);pointer-events:none}
+  .dock.params .face-t{opacity:0;transform:translateY(-12px);pointer-events:none}
+
+  /* 功能键态 */
+  .tbtn{height:36px;min-width:40px;padding:0 11px;border-radius:9px;border:1px solid var(--line);display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px;cursor:pointer;transition:.14s}
+  .tbtn b{font-size:15px;font-weight:400}
+  .tbtn:hover{border-color:var(--acc);color:var(--ink)}
+  .tbtn.on{border-color:var(--acc);color:var(--acc);background:rgba(0,0,0,.1)}
+  .sep{width:1px;height:22px;background:var(--line);margin:0 3px}
+  .tip{margin-left:auto;color:var(--dim);font-size:10.5px}
+
+  /* 参数态 */
+  .back{height:34px;min-width:34px;padding:0 9px;border-radius:8px;border:1px solid var(--line);color:var(--dim);font-size:16px;display:flex;align-items:center;justify-content:center;cursor:pointer}
+  .back:hover{border-color:var(--acc);color:var(--acc)}
+  .pname{font-size:11px;color:var(--dim);padding-right:10px;border-right:1px solid var(--line);white-space:nowrap}
+  .units{display:flex;gap:20px;align-items:center;flex:1;min-width:0}
+  .unit{width:150px;flex:0 0 150px}
+  .urow{display:flex;justify-content:space-between;font-size:11px;margin-bottom:7px}
+  .ulabel{color:var(--dim)}
+  .uval{color:var(--ink);font-variant-numeric:tabular-nums}
+  .utrack{height:5px;border-radius:4px;background:var(--field);border:1px solid var(--line);position:relative;cursor:pointer}
+  .utrack i{display:block;height:100%;background:var(--acc);border-radius:4px}
+  .utrack b{position:absolute;top:50%;width:13px;height:13px;border-radius:50%;background:var(--ink);border:2px solid var(--acc);transform:translate(-50%,-50%)}
+  .ufield{height:30px;background:var(--field);border:1px solid var(--line);border-radius:7px;display:flex;align-items:center;padding:0 10px;font-size:12px;color:var(--ink)}
+  .pbtn{height:34px;min-width:60px;padding:0 13px;border-radius:8px;border:1px solid var(--line);background:var(--field);color:var(--ink);font-size:12px;display:flex;align-items:center;justify-content:center;cursor:pointer;white-space:nowrap}
+  .pbtn.pri{background:var(--acc);border-color:var(--acc);color:var(--accink);font-weight:600}
+
+  .explain{max-width:960px;margin-top:14px;display:flex;gap:22px;flex-wrap:wrap;font-size:12px;color:var(--shellink2)}
+  .explain div{flex:1;min-width:250px}
+  .explain b{color:var(--shellink)}
+  .explain .g{color:#7fd1a6}
+
+  .decide{background:var(--shell2);border:1px solid var(--shellline);border-radius:14px;padding:20px 22px;margin-top:22px;max-width:960px}
+  .decide h2{font-size:15px;margin:0 0 10px}
+  .decide ul{margin:0;padding-left:20px;color:var(--shellink2)}
+  .decide li{margin:5px 0}
+  .decide b{color:var(--shellink)}
+  .ask{margin-top:14px;padding:12px 14px;background:#1b222d;border-left:3px solid #c8f050;border-radius:6px;color:#d7e0ec}
+</style>
+</head>
+<body>
+
+<h1>编辑窗 · 底坞切换成参数条</h1>
+<p class="lead">你的方案：点底坞上的功能键，<b>底坞这一条从「功能键」切换成「该功能的参数控件」</b>，调完再切回来。关键好处——<span class="key">底坞压在墙上、不压在图上</span>，它的磨砂底采样的是墙不是图，所以图实时刷新时它<b>根本不用跟着重绘</b>；而且不占画布、不盖图。下方是可点击的演示：点底坞里的「模糊 / 锐化 / 色调…」，再拖滑块看图实时变化，点 ← 返回。</p>
+
+<div class="controls">
+  <div class="cgroup">
+    <div class="clab">皮肤（配色·圆角·玻璃·投影 全跟随）</div>
+    <div class="chips" id="skinChips"></div>
+  </div>
+  <div class="cgroup">
+    <div class="clab">也可直接选功能演示</div>
+    <div class="chips" id="funcChips"></div>
+  </div>
+  <div class="hint">在底坞点功能键 → 切换出参数 → 拖滑块，<em>上方照片实时更新，底坞不受影响</em>。</div>
+</div>
+
+<div class="mock" id="mock"></div>
+
+<div class="explain">
+  <div><b>重绘解耦：</b><span class="g">图刷新只脏画布区，控件变化只脏底坞条</span>，两块不重叠，互不牵连——这正是浮层方案做不到的。</div>
+  <div><b>切换效果：</b>功能键淡出上移、参数控件淡入上移，约 0.24s；左侧 ← 返回。底坞高度不变，墙上的一片玻璃。</div>
+  <div><b>空间：</b>一条横排 1~3 个参数 + 按钮足够；「调整大小」的输入框 + 保持比例也放得下。</div>
+</div>
+
+<div class="decide">
+  <h2>落地要点 &amp; 需要你拍板</h2>
+  <ul>
+    <li><b>皮肤变量全套跟随</b>：底坞的底色、圆角、透明/实底、模糊、亮边、投影都读当前皮肤，切肤即时变（上面可切 5 套）。参数控件走同一套 Tokens 尺寸。</li>
+    <li><b>实时预览</b>：拖动时在降采样副本上算效果贴回画布，确定时才对原图全量算；确定进撤销栈，←/取消/Esc 还原到进参数态前那张。这套与底坞形态无关，照旧。</li>
+    <li><b>切换期间禁止拖图</b>：底坞在参数态时让画布平移手势让位给滑块，避免误操作。</li>
+    <li><b>可拖窗口那套删掉</b>：参数不再是可拖浮窗，预烘糊影（防色块跟着走）整段移除，代码更干净。</li>
+  </ul>
+  <div class="ask">如果这个方向对，我就按它落地到编辑窗源码：底坞加「功能键 ↔ 参数」切换 + 切换动画 + 降采样实时预览。你确认一句，或告诉我要调整的地方。</div>
+</div>
+
+<script>
+const SKINS = {
+  float:{name:'深·浮级',bg:'#0a0c0f',ink:'#e9edf2',dim:'#9aa5b0',acc:'#c8f050',accink:'#0a0c0f',
+    pane:'#16181c',field:'#16181b',line:'#252729',dockbg:'rgba(233,237,242,.055)',blur:26,hi:.11,edge:'#252729',
+    radius:12,shadow:'0 6px 22px -6px rgba(0,0,0,.95)'},
+  midnight:{name:'深·午夜玻璃',bg:'#05080f',ink:'#e6ecf8',dim:'#8894ab',acc:'#5b7cfa',accink:'#05080f',
+    pane:'#0d1420',field:'#0b111c',line:'#141923',dockbg:'rgba(230,236,248,.24)',blur:32,hi:.15,edge:'#141923',
+    radius:10,shadow:'0 6px 22px -6px rgba(0,0,0,.9)'},
+  crimson:{name:'深·绯红',bg:'#0d0809',ink:'#f2e4e6',dim:'#b39ea2',acc:'#d24b5a',accink:'#0d0809',
+    pane:'#1a1113',field:'#160e10',line:'#20181a',dockbg:'#1a1113',blur:0,hi:0,edge:'#20181a',
+    radius:0,shadow:'0 2px 8px -2px rgba(0,0,0,.7)'},
+  ice:{name:'浅·冰蓝',bg:'#eaf3ff',ink:'#15243a',dim:'#5b7085',acc:'#1b5cff',accink:'#ffffff',
+    pane:'#ffffff',field:'#f2f7ff',line:'#dbe4ef',dockbg:'#ffffff',blur:0,hi:0,edge:'#dbe4ef',
+    radius:10,shadow:'0 8px 24px -8px rgba(20,50,90,.28)'},
+  glass:{name:'浅·琉璃',bg:'#eef1f4',ink:'#2a2a35',dim:'#6f7580',acc:'#6b5bd2',accink:'#ffffff',
+    pane:'#ffffff',field:'#eef0f6',line:'#c8ccd0',dockbg:'rgba(255,255,255,.5)',blur:26,hi:.1,edge:'#c8ccd0',
+    radius:16,shadow:'0 10px 30px -10px rgba(60,50,110,.3)'}
+};
+const FUNCS = {
+  blur:{name:'模糊',icon:'◍',rows:[{label:'半径',min:0,max:20,val:3,step:1,fmt:v=>v.toFixed(0)}],fx:v=>`blur(${v[0]*0.55}px)`},
+  sharp:{name:'锐化',icon:'✦',rows:[{label:'半径',min:0,max:10,val:1.5,step:.1,fmt:v=>v.toFixed(1)},{label:'强度',min:0,max:3,val:.6,step:.05,fmt:v=>v.toFixed(2)}],fx:v=>`contrast(${100+v[1]*16}%) saturate(${100+v[0]*4}%)`},
+  hsv:{name:'色调/饱和度',icon:'◐',rows:[{label:'色相',min:-180,max:180,val:0,step:1,fmt:v=>v.toFixed(0)},{label:'饱和度',min:0,max:3,val:1,step:.02,fmt:v=>v.toFixed(2)},{label:'亮度',min:-1,max:1,val:0,step:.02,fmt:v=>v.toFixed(2)}],fx:v=>`hue-rotate(${v[0]}deg) saturate(${v[1]}) brightness(${1+v[2]})`},
+  resize:{name:'调整大小',icon:'⤢',fields:[{label:'宽度(W)',val:'6000'},{label:'高度(H)',val:'4000'}],keep:true,fx:()=> 'none'},
+  bg:{name:'背景颜色',icon:'▦',rows:[{label:'红',min:0,max:255,val:255,step:1,fmt:v=>v.toFixed(0)},{label:'绿',min:0,max:255,val:255,step:1,fmt:v=>v.toFixed(0)},{label:'蓝',min:0,max:255,val:255,step:1,fmt:v=>v.toFixed(0)}],fx:()=> 'none'}
+};
+const ORDER=['blur','sharp','hsv','resize','bg'];
+let curSkin='float', curFunc='sharp', inParams=false;
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+
+function buildChips(){
+  $('#skinChips').innerHTML=Object.entries(SKINS).map(([k,v])=>`<span class="chip${k===curSkin?' on':''}" data-skin="${k}">${v.name}</span>`).join('');
+  $('#funcChips').innerHTML=ORDER.map(k=>`<span class="chip${k===curFunc?' on':''}" data-func="${k}">${FUNCS[k].name}</span>`).join('');
+  $$('[data-skin]').forEach(e=>e.onclick=()=>{curSkin=e.dataset.skin;applySkin();buildChips()});
+  $$('[data-func]').forEach(e=>e.onclick=()=>{curFunc=e.dataset.func;buildChips();showParams(true);renderParams();resetVals()});
+}
+function applySkin(){
+  const s=SKINS[curSkin], r=document.documentElement.style;
+  r.setProperty('--bg',s.bg); r.setProperty('--ink',s.ink); r.setProperty('--dim',s.dim);
+  r.setProperty('--acc',s.acc); r.setProperty('--accink',s.accink);
+  r.setProperty('--pane',s.pane); r.setProperty('--field',s.field); r.setProperty('--line',s.line);
+  r.setProperty('--dockbg',s.dockbg); r.setProperty('--dockblur',s.blur+'px');
+  r.setProperty('--hi',s.hi); r.setProperty('--edge',s.edge);
+  r.setProperty('--radius',s.radius+'px'); r.setProperty('--shadow',s.shadow);
+}
+function winHTML(){
+  const tools=ORDER.map(k=>`<span class="tbtn${k===curFunc?' on':''}" data-tool="${k}"><b>${FUNCS[k].icon}</b>${FUNCS[k].name}</span>`).join('');
+  return `<div class="win">
+    <div class="wintop"><span class="brand">Xsee</span><span class="fname">示例照片.jpg — 编辑</span><span class="winbtns">─ □ ✕</span></div>
+    <div class="winbody">
+      <div class="rail"><i></i><i class="hot"></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="stage">
+        <div class="canvas"><div class="photo"><div class="mtn"></div></div></div>
+        <div class="dock" id="dock">
+          <div class="face face-t"><span class="tip">点一个功能 → 这一条切换成它的参数</span>${tools}</div>
+          <div class="face face-p" id="faceP"></div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+function renderParams(){
+  const f=FUNCS[curFunc];
+  let units='';
+  if(f.rows){
+    units=f.rows.map((r,i)=>{const pct=(r.val-r.min)/(r.max-r.min)*100;
+      return `<div class="unit" data-idx="${i}"><div class="urow"><span class="ulabel">${r.label}</span><span class="uval">${r.fmt(r.val)}</span></div>
+      <div class="utrack"><i style="width:${pct}%"></i><b style="left:${pct}%"></b></div></div>`}).join('');
+  }else{
+    units=f.fields.map(x=>`<div class="unit"><div class="urow"><span class="ulabel">${x.label}</span></div><div class="ufield">${x.val}</div></div>`).join('')+
+      (f.keep?`<div class="unit" style="width:auto;flex:0 0 auto"><div class="urow"><span class="ulabel">保持纵横比</span></div><span class="pbtn" style="height:30px;min-width:30px">✓</span></div>`:'');
+  }
+  $('#faceP').innerHTML=`<span class="back" id="back">←</span><span class="pname">${f.name}</span>
+    <div class="units">${units}</div><span class="pbtn" id="cancel">取消</span><span class="pbtn pri" id="ok">确定</span>`;
+  $('#back').onclick=$('#cancel').onclick=()=>showParams(false);
+  $('#ok').onclick=()=>showParams(false);
+  bindSliders();
+}
+function showParams(on){ inParams=on; $('#dock').classList.toggle('params',on) }
+function resetVals(){ FUNCS[curFunc].rows?.forEach(r=>{}); applyFx() }
+function applyFx(){ const f=FUNCS[curFunc]; $$('.photo').forEach(p=>p.style.filter=f.fx((f.rows||[]).map(r=>r.val))) }
+function bindSliders(){
+  $$('#faceP .unit').forEach(u=>{
+    const idx=+u.dataset.idx, r=FUNCS[curFunc].rows?.[idx]; if(!r) return;
+    const track=u.querySelector('.utrack'), val=u.querySelector('.uval');
+    const set=v=>{ v=Math.min(r.max,Math.max(r.min,v)); r.val=v;
+      const pct=(v-r.min)/(r.max-r.min)*100;
+      track.querySelector('i').style.width=pct+'%'; track.querySelector('b').style.left=pct+'%';
+      val.textContent=r.fmt(v); applyFx(); };
+    track.onpointerdown=e=>{set(fromX(e,track,r));track.setPointerCapture(e.pointerId)};
+    track.onpointermove=e=>{if(e.buttons)set(fromX(e,track,r))};
+  });
+}
+function fromX(e,track,r){const b=track.getBoundingClientRect();return r.min+(r.max-r.min)*(e.clientX-b.left)/b.width}
+
+// init
+$('#mock').innerHTML=winHTML();
+$$('[data-tool]').forEach(e=>e.onclick=()=>{curFunc=e.dataset.tool;buildChips();showParams(true);renderParams()});
+buildChips(); applySkin(); renderParams();
+</script>
+</body>
+</html>

@@ -36,12 +36,12 @@ g.space_xxl=24
 g.space_xxxl=32
 
 sf.opacity=1.0
-sf.blur_sigma=14.0
+sf.blur_sigma=8.0
 sf.blur_radius=32.0
 sf.tint=0xffffff
 sf.shadow_alpha=0.3
 sf.shadow_blur=24.0
-sf.shadow_dy=8.0
+sf.shadow_dy=6.0
 sf.hi=0.0
 sf.stroke_w=1
 sf.frame=0
@@ -187,3 +187,4 @@ L.slots.right.item.body.x=20
 L.slots.right.item.body.y=62
 L.slots.right.item.body.align=stretch
 L.slots.right.item.body.bottom=18
+

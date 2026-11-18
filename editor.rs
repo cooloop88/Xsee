@@ -6,27 +6,22 @@
 //! - `open_with`：整合进主程序时调用，在主进程内、由主消息循环驱动地建窗，不跑自己的循环。
 //! - `run_standalone`：独立 exe（xedit_glass）入口，建窗后自己跑 GetMessage 循环直到退出。
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::anim::{MOTION, ease_css, ease_rail, step_t};
+use crate::anim::{MOTION, ease_css, step_t};
+use crate::theme::{self, Look, Theme, cref};
 use crate::ui::menu;
 use crate::ui::palette::{AccentRole, SkinRoles, StateRole, icon_ink};
 use crate::ui::tokens::{Space, Tokens};
-use crate::theme::{self, cref, Look, Theme};
 use crate::{edit, encode, glass};
 use image::RgbaImage;
-use windows::core::{HSTRING, PCWSTR, PWSTR};
-use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OPENFILENAMEW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
@@ -37,10 +32,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR};
 
 const CLASS: &str = "XseeEditWnd";
 const TITLE: &str = "Xsee 图像编辑";
 const WM_NOTIFY_EDIT: u32 = WM_APP + 9;
+/// 后台预览线算完一帧的回执：UI 线程收走结果贴屏。WM_APP 段自留，别和宿主撞号。
+const WM_EDPREVIEW: u32 = WM_APP + 10;
+/// 后台解码完首图的回执：UI 线程收走结果换上画布、撤掉"加载中"。
+const WM_EDLOAD: u32 = WM_APP + 11;
+/// 选择器刚打开时原生输入框先**藏建**，等壳画上屏（WM_PAINT 尾）才露面。
+/// 子窗一出生就可见的话，系统先把它画出来，主窗那一帧还在 WM_PAINT 队列里
+/// 排队——打开瞬间屏幕上先冒出一条黑框（2026-11-10 主窗那边报的同一件事）。
+/// open_pick 置位，WM_PAINT 消费。
+static EDITS_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 调整大小两个输入框的编辑光标（软件模拟的闪烁竖条）。这两个框是手绘控件、不是原生
 /// EDIT 子窗，所以没有系统光标；这里自己用定时器驱动一个闪烁竖条当「输入标识」。
 const TID_CARET: usize = 1;
@@ -98,6 +103,8 @@ const D_STAY: usize = 732;
 const D_KEEP: usize = 740;
 const D_FW: usize = 742;
 const D_FH: usize = 743;
+/// 底坞参数条左侧的「← 返回」：等同取消，丢弃预览、退回工具键那一态。
+const D_BACK: usize = 744;
 
 #[derive(Clone, Copy)]
 struct Mi {
@@ -232,23 +239,91 @@ struct Tb {
 const MENU_ICONS: [u8; 8] = [16, 17, 5, 10, 9, 18, 19, 20];
 
 const TOOLS: &[Tb] = &[
-    Tb { id: M_SAVE, label: "保存", icon: 0 },
-    Tb { id: M_UNDO, label: "撤销", icon: 1 },
-    Tb { id: M_REDO, label: "重做", icon: 2 },
-    Tb { id: 0, label: "", icon: 99 },
-    Tb { id: M_PAN, label: "滚动", icon: 15 },
-    Tb { id: M_CROP, label: "裁剪", icon: 3 },
-    Tb { id: M_ZOOMOUT, label: "缩小", icon: 4 },
-    Tb { id: M_ZOOMIN, label: "放大", icon: 5 },
-    Tb { id: M_RESIZE, label: "调整大小", icon: 6 },
-    Tb { id: M_ROT90, label: "旋转", icon: 7 },
-    Tb { id: M_FLIPH, label: "翻转", icon: 8 },
-    Tb { id: M_BALANCE, label: "颜色均衡", icon: 9 },
-    Tb { id: M_HUE, label: "色调调整", icon: 10 },
-    Tb { id: M_AUTOLEVEL, label: "自动色阶", icon: 11 },
-    Tb { id: M_BLUR, label: "模糊", icon: 12 },
-    Tb { id: M_SHARPEN, label: "锐化", icon: 13 },
-    Tb { id: M_DESPECKLE, label: "消除斑点", icon: 14 },
+    Tb {
+        id: M_SAVE,
+        label: "保存",
+        icon: 0,
+    },
+    Tb {
+        id: M_UNDO,
+        label: "撤销",
+        icon: 1,
+    },
+    Tb {
+        id: M_REDO,
+        label: "重做",
+        icon: 2,
+    },
+    Tb {
+        id: 0,
+        label: "",
+        icon: 99,
+    },
+    Tb {
+        id: M_PAN,
+        label: "滚动",
+        icon: 15,
+    },
+    Tb {
+        id: M_CROP,
+        label: "裁剪",
+        icon: 3,
+    },
+    Tb {
+        id: M_ZOOMOUT,
+        label: "缩小",
+        icon: 4,
+    },
+    Tb {
+        id: M_ZOOMIN,
+        label: "放大",
+        icon: 5,
+    },
+    Tb {
+        id: M_RESIZE,
+        label: "调整大小",
+        icon: 6,
+    },
+    Tb {
+        id: M_ROT90,
+        label: "旋转",
+        icon: 7,
+    },
+    Tb {
+        id: M_FLIPH,
+        label: "翻转",
+        icon: 8,
+    },
+    Tb {
+        id: M_BALANCE,
+        label: "颜色均衡",
+        icon: 9,
+    },
+    Tb {
+        id: M_HUE,
+        label: "色调调整",
+        icon: 10,
+    },
+    Tb {
+        id: M_AUTOLEVEL,
+        label: "自动色阶",
+        icon: 11,
+    },
+    Tb {
+        id: M_BLUR,
+        label: "模糊",
+        icon: 12,
+    },
+    Tb {
+        id: M_SHARPEN,
+        label: "锐化",
+        icon: 13,
+    },
+    Tb {
+        id: M_DESPECKLE,
+        label: "消除斑点",
+        icon: 14,
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,11 +379,13 @@ impl PK {
         match self {
             PK::Resize => &[1.0, 1.0],
             PK::Rotate => &[15.0],
-            PK::Exposure => &[0.5, 0.1],
-            PK::Hue => &[5.0, 0.05, 0.02],
+            // 小数步长一律 0.01：色相饱和/亮度、曝光、锐化都按这个最小单位吸附。
+            // 角度（色相 5°、旋转 15°）和整数类（阈值/模糊/均衡/背景/尺寸）单位不同，不变。
+            PK::Exposure => &[0.01, 0.01],
+            PK::Hue => &[5.0, 0.01, 0.01],
             PK::Threshold => &[5.0],
             PK::Blur => &[1.0],
-            PK::Sharpen => &[0.5, 0.1],
+            PK::Sharpen => &[0.01, 0.01],
             PK::Balance => &[5.0, 5.0, 5.0],
             PK::Bg => &[5.0, 5.0, 5.0],
             PK::Exit | PK::Pick | PK::About => &[],
@@ -330,13 +407,20 @@ impl PK {
         }
     }
     /// 这一页拖滑块时要不要当场把效果算到图上给他看。
-    /// 逐像素那几页一趟几十毫秒，拖一路都算跟得上；模糊/锐化/旋转是按半径铺开的重活，
-    /// 一路算会把界面拖死，那几页改成松手算一次。
+    /// 如今实时预览一律在降采样底图上算（见 `preview`），模糊/锐化也快得跟得上，
+    /// 九种参数全部实时；只有改尺寸的 Resize、改方向的 Rotate 例外——它们动了画布几何，
+    /// 松手算一次即可，避免拖一路反复重排视图。
     fn live(self) -> bool {
-        matches!(self, PK::Exposure | PK::Hue | PK::Threshold | PK::Balance | PK::Bg)
+        !matches!(self, PK::Resize | PK::Rotate)
+    }
+    /// 是不是「调参数」那一类：有滑块/输入框、需要实时预览、原地占住底坞那一条。
+    /// 区别于 Exit/Pick/About——那三扇是真·模态对话框，仍走浮层壳。
+    fn docked(self) -> bool {
+        !matches!(self, PK::Exit | PK::Pick | PK::About)
     }
 }
 
+#[derive(Clone)]
 struct Dlg {
     kind: PK,
     rect: RECT,
@@ -364,6 +448,12 @@ struct Ed {
     img: RgbaImage,
     orig: RgbaImage,
     bgra: Vec<u8>,
+    /// 首图还在后台解码（RAW 全分辨率显影要 1 秒级）：窗口已弹出，画布显示"加载中"。
+    loading: bool,
+    /// 解码失败的提示（画布上替代"加载中"显示）。
+    load_err: Option<String>,
+    /// 当前加载代号：后台解完回传时比一下，过期的结果丢掉（换图快时不会把旧图贴上来）。
+    load_gen: u64,
     iw: u32,
     ih: u32,
     zoom: f64,
@@ -376,8 +466,6 @@ struct Ed {
     crop_seed: Option<(i32, i32)>,
     drag_pan: Option<(i32, i32, i32, i32)>,
     font: HFONT,
-    /// 标题栏左角那枚图标：(尺寸, 句柄)。尺寸变了才重取一份，取到就还旧的。
-    tb_icon: (i32, HICON),
     font_sm: HFONT,
     font_b: HFONT,
     font_num: HFONT,
@@ -431,8 +519,23 @@ struct Ed {
     dlg_ui: crate::ui::control::Ui,
     /// 打开参数框时那张图。拖滑块时的预览一律从它身上算，取消就整张还回它
     dlg_base: Option<RgbaImage>,
+    /// 预览底图：整张原图（与 `dlg_base` 同尺寸），实时预览就在这张上按原分辨率算，
+    /// 效果与"确定"后一致。缩放/平移只改显示映射，不重裁重算。
+    /// Arc 是给后台预览线用的——每次拖动快照只加引用计数，不整张深拷贝。
+    dlg_prev: Option<Arc<RgbaImage>>,
+    /// 降采样预览贴屏用的 BGRA 缓冲与尺寸。paint 里若有它就用它替 g.bgra/g.iw/g.ih，
+    /// 这样预览不碰原图数据、尺寸也不变，取消时直接丢弃即可整张还原。
+    prev_bgra: Vec<u8>,
+    prev_wh: (u32, u32),
     /// 按住框的标题条在拖这扇框：按下点相对框左上的偏移
     dlg_drag: Option<(i32, i32)>,
+    /// 拖动浮层时磨砂面的源：拖动首帧从**还没盖对话框的完整背景**烘一张整屏糊影，
+    /// 之后每帧按框当前位置取一块。和主窗口 `App.dlg_frost` 同一套修法——
+    /// 拖动帧离屏缓冲只画脏区，现抓底会抓到没画过的空像素，露出一块跟手的色板。
+    dlg_frost: Option<crate::glass::Frost>,
+    /// 底坞「功能键 ↔ 参数条」的切换补间（0=功能键，1=参数条）：0.12s，内容 12px 滑入。
+    /// 参数功能不再弹浮层，而是就地占住底坞那一条，图不被盖、布局不动。
+    bar_swap: f64,
     /// 按住第几行滑块在拖
     row_drag: Option<usize>,
     pt: (i32, i32),
@@ -468,6 +571,9 @@ fn ed() -> &'static Mutex<Ed> {
             img: RgbaImage::new(1, 1),
             orig: RgbaImage::new(1, 1),
             bgra: vec![0; 4],
+            loading: false,
+            load_err: None,
+            load_gen: 0,
             iw: 1,
             ih: 1,
             zoom: 1.0,
@@ -480,7 +586,6 @@ fn ed() -> &'static Mutex<Ed> {
             crop_seed: None,
             drag_pan: None,
             font: HFONT::default(),
-            tb_icon: (0, HICON::default()),
             font_sm: HFONT::default(),
             font_b: HFONT::default(),
             font_num: HFONT::default(),
@@ -510,7 +615,12 @@ fn ed() -> &'static Mutex<Ed> {
             dlg: None,
             dlg_ui: crate::ui::control::Ui::new(),
             dlg_base: None,
+            dlg_prev: None,
+            prev_bgra: Vec::new(),
+            prev_wh: (0, 0),
             dlg_drag: None,
+            dlg_frost: None,
+            bar_swap: 0.0,
             row_drag: None,
             pt: (-1, -1),
             notify: None,
@@ -526,8 +636,9 @@ fn ed() -> &'static Mutex<Ed> {
 fn pw(s: &str) -> &'static [u16] {
     // 字体名就那几样：按值缓存住。原来每次 Box::leak 一份，跨 DPI 显示器
     // 拖几个来回就攒几份永远不还的内存。
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static [u16]>>> =
-        std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, &'static [u16]>>,
+    > = std::sync::OnceLock::new();
     let mut m = SEEN
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
@@ -535,14 +646,21 @@ fn pw(s: &str) -> &'static [u16] {
     if let Some(v) = m.get(s) {
         return *v;
     }
-    let leaked: &'static [u16] =
-        Box::leak(s.encode_utf16().chain([0]).collect::<Vec<u16>>().into_boxed_slice());
+    let leaked: &'static [u16] = Box::leak(
+        s.encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+            .into_boxed_slice(),
+    );
     m.insert(s.to_string(), leaked);
     leaked
 }
 
 fn stem(path: &Path) -> String {
-    path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn over(r: &RECT, x: i32, y: i32) -> bool {
@@ -584,8 +702,6 @@ fn fine(th: &Theme) -> bool {
     th.style.is_fine()
 }
 
-
-
 /// 圆角裁剪。GDI 的裁剪区没有栈：先把当前那份取出来存着，画完再放回去。
 unsafe fn round_clip(hdc: HDC, r: &RECT, rad: i32) -> glass::RoundScope {
     glass::round_begin(hdc, r, rad)
@@ -595,28 +711,55 @@ unsafe fn unround(hdc: HDC, keep: glass::RoundScope) {
     glass::round_end(hdc, keep);
 }
 
-/// 圆角描边一圈。GDI 描不了半透明，颜色由调用方按底下那层换算好。
-unsafe fn rring(hdc: HDC, r: &RECT, rad: i32, c: u32) {
-    rring_w(hdc, r, rad, c, 1);
-}
 
-/// 圆角框带笔宽。GDI 的笔压在路径正中，要让它整条落在 r 里面，
-/// 传进来的 r 得先往里缩 w / 2。
-unsafe fn rring_w(hdc: HDC, r: &RECT, rad: i32, c: u32, w: i32) {
-    glass::stroke_round(hdc, r, rad, c, w, 255);
-}
 
 unsafe fn hline(hdc: HDC, x0: i32, x1: i32, y: i32, c: u32) {
-    fill(hdc, &RECT { left: x0, top: y, right: x1.max(x0 + 1), bottom: y + 1 }, c);
+    fill(
+        hdc,
+        &RECT {
+            left: x0,
+            top: y,
+            right: x1.max(x0 + 1),
+            bottom: y + 1,
+        },
+        c,
+    );
 }
 
 unsafe fn vline(hdc: HDC, x: i32, y0: i32, y1: i32, c: u32) {
-    fill(hdc, &RECT { left: x, top: y0, right: x + 1, bottom: y1.max(y0 + 1) }, c);
+    fill(
+        hdc,
+        &RECT {
+            left: x,
+            top: y0,
+            right: x + 1,
+            bottom: y1.max(y0 + 1),
+        },
+        c,
+    );
 }
 
 unsafe fn xmark(hdc: HDC, cx: i32, cy: i32, d: i32, col: u32) {
-    let a = [POINT { x: cx - d, y: cy - d }, POINT { x: cx + d, y: cy + d }];
-    let b = [POINT { x: cx + d, y: cy - d }, POINT { x: cx - d, y: cy + d }];
+    let a = [
+        POINT {
+            x: cx - d,
+            y: cy - d,
+        },
+        POINT {
+            x: cx + d,
+            y: cy + d,
+        },
+    ];
+    let b = [
+        POINT {
+            x: cx + d,
+            y: cy - d,
+        },
+        POINT {
+            x: cx - d,
+            y: cy + d,
+        },
+    ];
     line(hdc, col, 1, a[0].x, a[0].y, a[1].x, a[1].y);
     line(hdc, col, 1, b[0].x, b[0].y, b[1].x, b[1].y);
 }
@@ -631,13 +774,17 @@ unsafe fn wbtn_glyph(hdc: HDC, id: usize, cx: i32, cy: i32, sz: i32, col: u32) {
         T_MIN => hline(hdc, cx - arm, cx + arm, cy, col),
         T_MAX => frame(
             hdc,
-            &RECT { left: cx - fs, top: cy - fs, right: cx + fs, bottom: cy + fb },
+            &RECT {
+                left: cx - fs,
+                top: cy - fs,
+                right: cx + fs,
+                bottom: cy + fb,
+            },
             col,
         ),
         _ => xmark(hdc, cx, cy, arm, col),
     }
 }
-
 
 /// 画字与量字都转给统一层：编辑窗原来自己抄了一份，字色与量宽口径容易跟主窗漂开。
 unsafe fn txt(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT, extra: DRAW_TEXT_FORMAT) {
@@ -665,7 +812,6 @@ unsafe fn glyph(hdc: HDC, f: HFONT, r: &RECT, s: &str, c: u32) {
     txt(hdc, r, s, c, f, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 }
 
-
 /// 图标画法一律转给 `crate::glyphs`。
 ///
 /// 这里原来自己抄了一套，有两处比主窗那套差：
@@ -680,30 +826,87 @@ unsafe fn stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64, d: &str
     crate::glyphs::stroke_svg(hdc, x, y, u, col, w, d)
 }
 
-unsafe fn ell_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, bg: u32, alpha: f64, cx: f64, cy: f64, r: f64) {
+unsafe fn ell_svg(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    u: f64,
+    col: u32,
+    bg: u32,
+    alpha: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) {
     crate::glyphs::ell_svg(hdc, x, y, u, col, bg, alpha, cx, cy, r)
 }
 
-unsafe fn ell_stroke_svg(hdc: HDC, x: i32, y: i32, u: f64, col: u32, w: f64, cx: f64, cy: f64, r: f64) {
+unsafe fn ell_stroke_svg(
+    hdc: HDC,
+    x: i32,
+    y: i32,
+    u: f64,
+    col: u32,
+    w: f64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+) {
     crate::glyphs::ell_stroke_svg(hdc, x, y, u, col, w, cx, cy, r)
 }
 
 /// 工具条图标：24 格网 + SVG 折线，工艺照主窗口 browse.rs 的 icon()。
 /// 线宽以格为单位，随按钮尺寸缩放；实心块用 alpha 叠到底色上，和设计稿的 opacity 对齐。
 unsafe fn icon(hdc: HDC, code: u8, r: &RECT, bg: u32, c: u32) {
-    icon_sq(hdc, code, r.left, r.top, (r.right - r.left).min(r.bottom - r.top), bg, c);
+    let sz = (r.right - r.left).min(r.bottom - r.top);
+    if sz <= 0 {
+        return;
+    }
+    // 底坞图标也走 AA 瓷砖：和别的窗口同一支 4× 超采样笔，不再被 GDI 直画成锯齿。
+    // 灰度墨交给 aa_draw：icon_sq 以 gray 作墨、黑作底，填充的 opacity 自然折进覆盖率。
+    if crate::glyphs::aa_draw(hdc, code as usize, r.left, r.top, sz, c, |dc, u, gray| {
+        let s = (24.0 * u).round().max(1.0) as i32;
+        icon_sq(dc, code, 0, 0, s, 0x00000000, gray);
+    }) {
+        return;
+    }
+    // 烘不出来退回直画，宁可锯齿也不画空。
+    icon_sq(hdc, code, r.left, r.top, sz, bg, c);
 }
 
-/// [`icon`] 的不等边版本：编辑器的图标全是矢量笔，果冻按压直接套世界变换压扁。
+/// [`icon`] 的不等边版本：果冻按压把图标压扁时，先烘正方形 AA 瓷砖再拉伸贴过去，
+/// 一样保住抗锯齿；烘不出来退回世界变换直画。
 unsafe fn icon_box(hdc: HDC, code: u8, x: i32, y: i32, w: i32, h: i32, bg: u32, c: u32) {
     if w <= 0 || h <= 0 {
         return;
     }
     if w == h {
-        icon(hdc, code, &RECT { left: x, top: y, right: x + w, bottom: y + h }, bg, c);
+        icon(
+            hdc,
+            code,
+            &RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            bg,
+            c,
+        );
         return;
     }
-    crate::glyphs::vector_box(hdc, x, y, w, h, |dc, gx, gy, s| icon_sq(dc, code, gx, gy, s, bg, c));
+    let sz = w.max(h);
+    if let Some(bmp) = crate::glyphs::aa_bake_draw(hdc, code as usize, sz, c, |dc, u, gray| {
+        let s = (24.0 * u).round().max(1.0) as i32;
+        icon_sq(dc, code, 0, 0, s, 0x00000000, gray);
+    }) {
+        if crate::glass::scratch_blit_box(hdc, x, y, w, h, bmp, sz) {
+            return;
+        }
+    }
+    crate::glyphs::vector_box(hdc, x, y, w, h, |dc, gx, gy, s| {
+        icon_sq(dc, code, gx, gy, s, bg, c)
+    });
 }
 
 /// 方形格子里的原画法（边长 `sz`，左上角 `(x, y)`）。
@@ -742,7 +945,15 @@ unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) 
         }
         6 => {
             // 调整大小：对角双箭头
-            stroke_svg(hdc, x, y, u, c, 2.2, "M14.5 4H20v5.5M9.5 20H4v-5.5M20 4l-6 6M4 20l6-6");
+            stroke_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                2.2,
+                "M14.5 4H20v5.5M9.5 20H4v-5.5M20 4l-6 6M4 20l6-6",
+            );
         }
         7 => {
             // 旋转：右上开口的弧形箭头
@@ -770,7 +981,16 @@ unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) 
         }
         11 => {
             // 自动色阶：直方图
-            fill_svg(hdc, x, y, u, c, bg, 1.0, "M4 20v-7h2.6v7zM9 20V8h2.6v12zM14 20v-9h2.6v9zM19 20V5h2.6v15z");
+            fill_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                bg,
+                1.0,
+                "M4 20v-7h2.6v7zM9 20V8h2.6v12zM14 20v-9h2.6v9zM19 20V5h2.6v15z",
+            );
             stroke_svg(hdc, x, y, u, c, 2.0, "M3 21h18");
         }
         12 => {
@@ -781,7 +1001,16 @@ unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) 
         }
         13 => {
             // 锐化：四角星
-            fill_svg(hdc, x, y, u, c, bg, 1.0, "M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z");
+            fill_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                bg,
+                1.0,
+                "M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z",
+            );
         }
         14 => {
             // 消除斑点：圈住散点
@@ -794,7 +1023,16 @@ unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) 
         15 => {
             // 滚动：四向平移箭头
             stroke_svg(hdc, x, y, u, c, 2.2, "M12 4v16M4 12h16");
-            fill_svg(hdc, x, y, u, c, bg, 1.0, "M12 2.5l3.2 4.5H8.8zM12 21.5l3.2-4.5H8.8zM2.5 12l4.5-3.2v6.4zM21.5 12l-4.5-3.2v6.4z");
+            fill_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                bg,
+                1.0,
+                "M12 2.5l3.2 4.5H8.8zM12 21.5l3.2-4.5H8.8zM2.5 12l4.5-3.2v6.4zM21.5 12l-4.5-3.2v6.4z",
+            );
         }
         // 以下五枚是左栏（菜单入口）的图标，图形直接取主窗口 icon_line 同一批 SVG 路径。
         16 => {
@@ -806,22 +1044,55 @@ unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) 
         17 => {
             // 编辑：一支笔
             stroke_svg(hdc, x, y, u, c, 1.8, "M4.6 19.4h3.3l10-10-3.3-3.3-10 10z");
-            fill_svg(hdc, x, y, u, c, bg, 0.85, "m15.6 4.1 4.3 4.3 1.3-1.3c.45-.45.45-1.18 0-1.63l-2.67-2.67c-.45-.45-1.18-.45-1.63 0z");
+            fill_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                bg,
+                0.85,
+                "m15.6 4.1 4.3 4.3 1.3-1.3c.45-.45.45-1.18 0-1.63l-2.67-2.67c-.45-.45-1.18-.45-1.63 0z",
+            );
         }
         18 => {
             // 过滤：漏斗
-            fill_svg(hdc, x, y, u, c, bg, 0.3, "M4 4.5h16l-6 7.2v6.3l-4 2.1v-8.4z");
+            fill_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                bg,
+                0.3,
+                "M4 4.5h16l-6 7.2v6.3l-4 2.1v-8.4z",
+            );
             stroke_svg(hdc, x, y, u, c, 1.8, "M4 4.5h16l-6 7.2v6.3l-4 2.1v-8.4z");
         }
         19 => {
             // 效果：一枚星标
-            fill_svg(hdc, x, y, u, c, bg, 1.0, "m12 3 2.7 5.7 6.3.8-4.6 4.3 1.2 6.2L12 17l-5.6 3 1.2-6.2L3 9.5l6.3-.8z");
+            fill_svg(
+                hdc,
+                x,
+                y,
+                u,
+                c,
+                bg,
+                1.0,
+                "m12 3 2.7 5.7 6.3.8-4.6 4.3 1.2 6.2L12 17l-5.6 3 1.2-6.2L3 9.5l6.3-.8z",
+            );
         }
         20 => {
             // 帮助：圈里一个 i
             ell_stroke_svg(hdc, x, y, u, c, 1.8, 12.0, 12.0, 8.7);
             stroke_svg(hdc, x, y, u, c, 2.0, "M12 11.2v5.2");
             ell_svg(hdc, x, y, u, c, bg, 1.0, 12.0, 7.8, 1.2);
+        }
+        21 => {
+            // 返回：一横一折的左箭头（底坞参数条左上那枚）。和工具键走同一支笔，
+            // 悬停放大才不会因为"字模放大"发虚。
+            stroke_svg(hdc, x, y, u, c, 2.2, "M19.5 12H6");
+            stroke_svg(hdc, x, y, u, c, 2.2, "M6 12l5.2-5.2M6 12l5.2 5.2");
         }
         _ => {}
     }
@@ -880,14 +1151,29 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
     // 同一条边）。右缘位置与三枚钮的格子/内衬/缝全部取同一批皮肤槽
     // `L.slots.top.item.cap.*`，缺省值与主窗那张表逐项一致，任何皮肤都跟着主窗走。
     let cap_slot = th.layout.slots.top.item("cap");
-    let side = cap_slot.and_then(|i| i.cell).map(|v| px(v)).unwrap_or_else(|| tk.item_side());
-    let cpad = cap_slot.and_then(|i| i.pad).map(|v| px(v)).unwrap_or(px(6.0));
+    let side = cap_slot
+        .and_then(|i| i.cell)
+        .map(|v| px(v))
+        .unwrap_or_else(|| tk.item_side());
+    let cpad = cap_slot
+        .and_then(|i| i.pad)
+        .map(|v| px(v))
+        .unwrap_or(px(6.0));
     let cgap = cap_slot.and_then(|i| i.gap).map(|v| px(v)).unwrap_or(0);
-    let gaps = if cap_slot.and_then(|i| i.gap).is_some() { cgap * 2 } else { 0 };
+    let gaps = if cap_slot.and_then(|i| i.gap).is_some() {
+        cgap * 2
+    } else {
+        0
+    };
     let cap_w = cpad * 2 + side * 3 + gaps;
     let right = (rc.right - th.layout.slots.top.pad(crate::ui::layout::Pad::R, k, m))
         .max(title.left + cap_w);
-    let cap = RECT { left: right - cap_w, top: title.top, right, bottom: title.bottom };
+    let cap = RECT {
+        left: right - cap_w,
+        top: title.top,
+        right,
+        bottom: title.bottom,
+    };
     if cap.right > title.right {
         title.right = cap.right;
     }
@@ -918,13 +1204,21 @@ fn zoom_at(g: &Ed, cv: RECT) -> f64 {
     }
 }
 
-fn img_rect(g: &Ed, cv: RECT) -> RECT {
+fn img_rect(g: &Ed, cv: RECT, client: RECT) -> RECT {
     let z = zoom_at(g, cv);
     let w = (g.iw as f64 * z).round() as i32;
     let h = (g.ih as f64 * z).round() as i32;
-    let x = cv.left + (cv.right - cv.left - w) / 2 + g.pan.0;
+    // 水平按**整窗客户区**居中（client），不按被左栏推后的画布（cv）。这样图片中线和
+    // 查看窗一致，从查看窗切过来不会因编辑窗多一条左栏就往右跳。纵向仍按画布居中。
+    let cx = client.left + (client.right - client.left) / 2;
+    let x = cx - w / 2 + g.pan.0;
     let y = cv.top + (cv.bottom - cv.top - h) / 2 + g.pan.1;
-    RECT { left: x, top: y, right: x + w, bottom: y + h }
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
 }
 
 /// 整张图"盖"进 dst：多出来的那一头居中裁掉，不会被拉扁。
@@ -957,7 +1251,9 @@ fn pop_geom_at(g: &Ed, items: &[Mi], x: i32, y: i32, cl: RECT) -> Vec<(usize, RE
             kw = kw.max(it.key.chars().count() as i32 * (th.font_sm / 2 + 1));
         }
     }
-    let w = ((18.0 * k) as i32 + lw + (14.0 * k) as i32 + kw + (16.0 * k) as i32 + (16.0 * k) as i32).max((150.0 * k) as i32);
+    let w =
+        ((18.0 * k) as i32 + lw + (14.0 * k) as i32 + kw + (16.0 * k) as i32 + (16.0 * k) as i32)
+            .max((150.0 * k) as i32);
     let h = items.len() as i32 * th.row + (4.0 * k) as i32;
     let mut x = x;
     let mut y = y;
@@ -971,7 +1267,15 @@ fn pop_geom_at(g: &Ed, items: &[Mi], x: i32, y: i32, cl: RECT) -> Vec<(usize, RE
     let mut out = Vec::new();
     let mut cy = y + (2.0 * k) as i32;
     for it in items {
-        out.push((it.id, RECT { left: x, top: cy, right: x + w, bottom: cy + th.row }));
+        out.push((
+            it.id,
+            RECT {
+                left: x,
+                top: cy,
+                right: x + w,
+                bottom: cy + th.row,
+            },
+        ));
         cy += th.row;
     }
     out
@@ -995,7 +1299,6 @@ fn pop_geom(g: &Ed, l: &Lay, idx: usize) -> Vec<(usize, RECT)> {
 fn ctx_pop_geom(g: &Ed, l: &Lay) -> Vec<(usize, RECT)> {
     pop_geom_at(g, &g.ctx_items, g.ctx_at.0, g.ctx_at.1, l.client)
 }
-
 
 fn tb_pop_geom(g: &Ed, l: &Lay, id: usize) -> Vec<(usize, RECT)> {
     let k = g.scale;
@@ -1024,7 +1327,15 @@ fn tb_pop_geom(g: &Ed, l: &Lay, id: usize) -> Vec<(usize, RECT)> {
     let mut out = Vec::new();
     let mut cy = y + (2.0 * k) as i32;
     for it in items {
-        out.push((it.id, RECT { left: x, top: cy, right: x + w, bottom: cy + th.row }));
+        out.push((
+            it.id,
+            RECT {
+                left: x,
+                top: cy,
+                right: x + w,
+                bottom: cy + th.row,
+            },
+        ));
         cy += th.row;
     }
     out
@@ -1036,7 +1347,7 @@ fn fmt_val(kind: PK, i: usize, v: f64) -> String {
         PK::Rotate => format!("{v:.0}°"),
         PK::Exposure => {
             if i == 0 {
-                format!("{v:+.1} EV")
+                format!("{v:+.2} EV")
             } else {
                 format!("{v:.2}")
             }
@@ -1053,7 +1364,7 @@ fn fmt_val(kind: PK, i: usize, v: f64) -> String {
         PK::Threshold | PK::Blur => format!("{v:.0}"),
         PK::Sharpen => {
             if i == 0 {
-                format!("{v:.1}")
+                format!("{v:.2}")
             } else {
                 format!("{v:.2}")
             }
@@ -1079,7 +1390,12 @@ unsafe fn dlg_rect_for(g: &Ed, l: &Lay, kind: PK) -> RECT {
     };
     let cx = (l.client.left + l.client.right) / 2;
     let cy = (l.client.top + l.client.bottom) / 2;
-    RECT { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy + h / 2 }
+    RECT {
+        left: cx - w / 2,
+        top: cy - h / 2,
+        right: cx + w / 2,
+        bottom: cy + h / 2,
+    }
 }
 
 unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
@@ -1102,14 +1418,50 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     g.tb_open = None;
     g.ctx_open = false;
     let aspect = g.iw as f64 / g.ih.max(1) as f64;
-    g.dlg = Some(Dlg { kind, rect, vals, focus: usize::MAX, buf: String::new(), keep: true, aspect });
+    g.dlg = Some(Dlg {
+        kind,
+        rect,
+        vals,
+        focus: usize::MAX,
+        buf: String::new(),
+        keep: true,
+        aspect,
+    });
     // 记下这一张：拖滑块时的预览都从它身上算，取消就还回它。
     // 关闭询问那一页没有参数也不预览，没必要为此复制一整张图。
-    g.dlg_base = if kind == PK::Exit || kind == PK::About { None } else { Some(g.img.clone()) };
+    g.dlg_base = if kind == PK::Exit || kind == PK::About {
+        None
+    } else {
+        Some(g.img.clone())
+    };
+    // 参数功能占住底坞那一条：先备一张预览底图。原图 g.img 一丝不动，
+    // 拖滑块只在底图上算、贴屏；确定时才对 dlg_base 原图全量算一遍。
+    // 所有参数一律用整张原图做底图（和锐化同一套）：预览与"确定"应用的效果完全一致，
+    // 滚轮缩放/拖图平移只改显示映射、不重裁重算；只有拖滑块才重算一帧。
+    if kind.docked() {
+        g.dlg_prev = Some(Arc::new(g.img.clone()));
+    } else {
+        g.dlg_prev = None;
+    }
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    // 上一代的预览结果全作废：旧后台线就算算完也贴不上来。
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
+    // 底坞从功能键态起，交给补间推进到参数态（0→1）。
+    g.bar_swap = 0.0;
     g.dlg_drag = None;
+    dlg_frost_drop(g);
     g.row_drag = None;
     // 开新对话框前撤掉上一轮可能还亮着的输入框光标（含残留定时器）
     caret_stop(g);
+    start_vanim(hwnd);
+    // 打开时先把默认值的效果算一帧贴出来：以前靠"视口变化"顺带触发首帧，
+    // 改成全图预览后没了那个触发点，这里主动补一次。Resize/Rotate 本就是松手才算，
+    // 不动它们。
+    if kind.live() {
+        preview_async(hwnd, g);
+    }
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -1210,23 +1562,51 @@ fn render_param(base: &RgbaImage, d: &Dlg) -> Option<RgbaImage> {
 /// 确定：算到"打开框时那张"上，改之前那张进撤销栈，算出来那张换进显示。
 /// 预览画到屏上的那一层在这里整个作废重算，所以拖的过程中怎么中断都不会留下半成品。
 unsafe fn commit_dlg(g: &mut Ed, d: &Dlg) {
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    g.dlg_prev = None;
+    // 换代 + 清回执：确定这一刻起旧预览全作废，后台线就算正在算也贴不上来。
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
     let base = g.dlg_base.take().unwrap_or_else(|| g.img.clone());
     if let Some(img) = render_param(&base, d) {
         push_state(g, base);
         set_img(g, img);
     }
     update_title(g);
+    // 参数条退场：目标由 vanim 现读 dlg（此刻已 None）得出，bar_swap 从 1 退回 0。
+    if g.bar_swap > 0.0 {
+        start_vanim(g.hwnd);
+    }
+}
+
+/// 拖动时烘的那张整屏糊影只在"同一扇浮层、同一块背景"期间有效。
+/// 关框、换框、换图、松手都得作废，GDI 位图当场还给系统。
+unsafe fn dlg_frost_drop(g: &mut Ed) {
+    if let Some(f) = g.dlg_frost.take() {
+        let _ = DeleteObject(HGDIOBJ(f.bmp.0));
+    }
 }
 
 /// 取消 / ✕ / Esc：预览那一层抹掉，图回到打开框时那张
 unsafe fn close_dlg(g: &mut Ed) {
     caret_stop(g);
+    dlg_frost_drop(g);
     g.dlg = None;
     g.dlg_drag = None;
     g.row_drag = None;
+    g.dlg_prev = None;
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    // 换代 + 清回执：取消这一刻起后台预览线正在算的活也作废。
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
     if let Some(base) = g.dlg_base.take() {
         g.img = base;
         refresh_dib(g);
+    }
+    if g.bar_swap > 0.0 {
+        start_vanim(g.hwnd);
     }
 }
 
@@ -1249,7 +1629,12 @@ unsafe fn open_pick(hwnd: HWND, p: crate::pick::Pick, hooks: crate::pick::Hooks)
         g.pick = Some(p);
         g.pick_hooks = Some(hooks);
         g.pick_close = None;
-        let rect = RECT { left: cx - w / 2, top: cy - h / 2, right: cx + w / 2, bottom: cy + h / 2 };
+        let rect = RECT {
+            left: cx - w / 2,
+            top: cy - h / 2,
+            right: cx + w / 2,
+            bottom: cy + h / 2,
+        };
         g.dlg = Some(Dlg {
             kind: PK::Pick,
             rect,
@@ -1264,7 +1649,10 @@ unsafe fn open_pick(hwnd: HWND, p: crate::pick::Pick, hooks: crate::pick::Hooks)
         g.row_drag = None;
         caret_stop(&mut g);
     }
-    place_pick_edits(hwnd);
+    // 只藏建、不露面：壳这一帧画完（WM_PAINT 尾的 EDITS_ARMED 消费点）框才出现，
+    // 不然打开瞬间先冒出一条黑框（同主窗 2026-11-10 报的）。
+    place_pick_edits_opts(hwnd, false);
+    EDITS_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -1272,9 +1660,16 @@ unsafe fn open_pick(hwnd: HWND, p: crate::pick::Pick, hooks: crate::pick::Hooks)
 /// 建/毁/摆全在锁外做：销毁带焦点的 EDIT 会同步发 EN_KILLFOCUS 回 WM_COMMAND，
 /// 那条路还要再拿这把锁。
 unsafe fn place_pick_edits(hwnd: HWND) {
+    place_pick_edits_opts(hwnd, true);
+}
+
+/// `show=false` 只建/摆不露面：选择器刚打开那一趟用，壳还没画上屏。
+unsafe fn place_pick_edits_opts(hwnd: HWND, show: bool) {
     let (want, font, k) = {
         let g = ed().lock().unwrap();
-        let Some(d) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick) else { return };
+        let Some(d) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick) else {
+            return;
+        };
         let Some(p) = g.pick.as_ref() else { return };
         let top = d.rect.top + crate::refwin::glass_strip(&g.th).h;
         let want: Vec<(usize, RECT, String)> = p
@@ -1289,14 +1684,27 @@ unsafe fn place_pick_edits(hwnd: HWND) {
         let mut g = ed().lock().unwrap();
         let Some(p) = g.pick.as_mut() else { return };
         let ids: Vec<usize> = want.iter().map(|(id, _, _)| *id).collect();
-        let stale: Vec<usize> = p.edits.keys().copied().filter(|id| !ids.contains(id)).collect();
-        stale.into_iter().filter_map(|id| p.edits.remove(&id)).collect()
+        let stale: Vec<usize> = p
+            .edits
+            .keys()
+            .copied()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        stale
+            .into_iter()
+            .filter_map(|id| p.edits.remove(&id))
+            .collect()
     };
     for h in stale {
         let _ = DestroyWindow(h);
     }
     for (id, r, text) in &want {
-        let have = ed().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(id).copied());
+        let have = ed()
+            .lock()
+            .unwrap()
+            .pick
+            .as_ref()
+            .and_then(|p| p.edits.get(id).copied());
         let h = match have {
             Some(h) => h,
             None => {
@@ -1307,7 +1715,9 @@ unsafe fn place_pick_edits(hwnd: HWND) {
                     max_len: 0,
                     center: false,
                 };
-                let Some(h) = crate::ui::field::open(hwnd, *r, k, &spec, font) else { continue };
+                let Some(h) = crate::ui::field::open_hidden(hwnd, *r, k, &spec, font) else {
+                    continue;
+                };
                 let kept = {
                     let mut g = ed().lock().unwrap();
                     match g.pick.as_mut() {
@@ -1326,7 +1736,7 @@ unsafe fn place_pick_edits(hwnd: HWND) {
             }
         };
         crate::ui::field::place(h, *r, k);
-        if !IsWindowVisible(h).as_bool() {
+        if show && !IsWindowVisible(h).as_bool() {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         }
     }
@@ -1334,27 +1744,39 @@ unsafe fn place_pick_edits(hwnd: HWND) {
 
 /// 处理一次选择器输入：先把框里的字收进来，再交给 pick，最后把结果写回框。
 /// 所有鼠标/键盘入口都走这一条，输入框和状态不会各说各话。
-unsafe fn pick_do(hwnd: HWND, f: impl FnOnce(&mut crate::pick::Pick, RECT, i32, f64) -> crate::pick::Act) {
+unsafe fn pick_do(
+    hwnd: HWND,
+    f: impl FnOnce(&mut crate::pick::Pick, RECT, i32, f64) -> crate::pick::Act,
+) {
     let (act, texts) = {
         let mut g = ed().lock().unwrap();
-        let Some((rect, top, k)) = g
-            .dlg
-            .as_ref()
-            .filter(|d| d.kind == PK::Pick)
-            .map(|d| (d.rect, d.rect.top + crate::refwin::glass_strip(&g.th).h, g.scale))
-        else {
+        let Some((rect, top, k)) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick).map(|d| {
+            (
+                d.rect,
+                d.rect.top + crate::refwin::glass_strip(&g.th).h,
+                g.scale,
+            )
+        }) else {
             return;
         };
         let Some(p) = g.pick.as_mut() else { return };
         // 顺序不能反：先收用户的字，动作改完状态后再写回框。反了会把刚打的字盖掉。
         let _ = p.sync_from_edits();
         let act = f(p, rect, top, k);
-        let texts: Vec<(usize, String)> =
-            p.edit_rects(rect, top, k).into_iter().map(|(id, _)| (id, p.edit_text(id))).collect();
+        let texts: Vec<(usize, String)> = p
+            .edit_rects(rect, top, k)
+            .into_iter()
+            .map(|(id, _)| (id, p.edit_text(id)))
+            .collect();
         (act, texts)
     };
     for (id, text) in texts {
-        let h = ed().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(&id).copied());
+        let h = ed()
+            .lock()
+            .unwrap()
+            .pick
+            .as_ref()
+            .and_then(|p| p.edits.get(&id).copied());
         if let Some(h) = h {
             let mut buf = [0u16; 512];
             let n = GetWindowTextW(h, &mut buf).max(0) as usize;
@@ -1380,7 +1802,12 @@ unsafe fn pick_after(hwnd: HWND, act: crate::pick::Act) {
             return;
         }
         Act::Live(live) => {
-            let cb = ed().lock().unwrap().pick_hooks.as_ref().and_then(|h| h.live.clone());
+            let cb = ed()
+                .lock()
+                .unwrap()
+                .pick_hooks
+                .as_ref()
+                .and_then(|h| h.live.clone());
             if let Some(cb) = cb {
                 cb(hwnd, live);
             }
@@ -1394,9 +1821,19 @@ unsafe fn pick_after(hwnd: HWND, act: crate::pick::Act) {
     }
     place_pick_edits(hwnd);
     // 新建文件夹那一档要直接进改名：框建好之后把焦点交过去。
-    let focus = ed().lock().unwrap().pick.as_mut().and_then(|p| p.take_focus());
+    let focus = ed()
+        .lock()
+        .unwrap()
+        .pick
+        .as_mut()
+        .and_then(|p| p.take_focus());
     if let Some(id) = focus {
-        let h = ed().lock().unwrap().pick.as_ref().and_then(|p| p.edits.get(&id).copied());
+        let h = ed()
+            .lock()
+            .unwrap()
+            .pick
+            .as_ref()
+            .and_then(|p| p.edits.get(&id).copied());
         if let Some(h) = h {
             let _ = SetFocus(Some(h));
             let _ = SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -1438,8 +1875,11 @@ unsafe fn finalize_pick(hwnd: HWND) {
         if g.pick.is_some() {
             return;
         }
-        let edits: Vec<HWND> =
-            g.pick.take().map(|p| p.edits.into_values().collect()).unwrap_or_default();
+        let edits: Vec<HWND> = g
+            .pick
+            .take()
+            .map(|p| p.edits.into_values().collect())
+            .unwrap_or_default();
         (edits, g.pick_hooks.take(), g.pick_close.take())
     };
     for h in edits {
@@ -1461,18 +1901,110 @@ unsafe fn finalize_pick(hwnd: HWND) {
     }
 }
 
-/// 拖滑块途中把效果叠到显示上：不进撤销栈、不置脏标记，确定那一刻才算真改过
-unsafe fn preview(g: &mut Ed) {
-    let out = match (g.dlg_base.as_ref(), g.dlg.as_ref()) {
-        (Some(base), Some(d)) => render_param(base, d),
-        _ => None,
-    };
-    if let Some(img) = out {
-        g.img = img;
-        refresh_dib(g);
+/// 拖滑块途中把效果叠到显示上：不进撤销栈、不置脏标记，确定那一刻才算真改过。
+/// 实时预览在整张原图上按原分辨率算（预览底图见 open_param），效果与确定后一致；
+/// 算法优化见 edit::blur / edit::sharpen。
+
+// ── 后台预览线 ──────────────────────────────────────────────
+// 拖滑块的实时预览曾是 UI 线程同步全量算（整张深拷贝 + 逐像素滤镜 + 逐像素
+// BGRA + 整窗重画），一帧几十上百毫秒，鼠标事件全堵在后面——拖一下等一下。
+// 现在拆成两段：UI 线程只落一张**覆盖式快照**立刻返回；worker 每轮 take 最新的
+// 快照去算，算完 PostMessage 回来贴帧。拖得再快也不排队，永远只算最新值。
+
+struct PrevSnap {
+    /// 快照所属代数：开新框/关框/确定都换代，旧代的活算完也贴不上来。
+    epoch: u64,
+    base: Arc<RgbaImage>,
+    kind: PK,
+    /// 已按降采样比缩好的参数值
+    vals: [f64; 3],
+}
+
+struct PrevOut {
+    epoch: u64,
+    w: u32,
+    h: u32,
+    /// BGRA
+    px: Vec<u8>,
+}
+
+static PREV_SNAP: Mutex<Option<PrevSnap>> = Mutex::new(None);
+static PREV_OUT: Mutex<Option<PrevOut>> = Mutex::new(None);
+static PREV_RUNNING: AtomicBool = AtomicBool::new(false);
+static PREV_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 后台解码首图的回执：代号 + 结果（Err 是解码失败的提示文本）。
+struct LoadOut {
+    seq: u64,
+    result: Result<RgbaImage, String>,
+}
+static LOAD_OUT: Mutex<Option<LoadOut>> = Mutex::new(None);
+
+/// 预览 worker：消化快照槽直到空。一次只可能有一条在跑（PREV_RUNNING 把门），
+/// 新请求写快照就行，不用再起线程。
+fn prev_worker(hwnd_raw: isize) {
+    loop {
+        let Some(s) = PREV_SNAP.lock().unwrap().take() else {
+            PREV_RUNNING.store(false, Ordering::SeqCst);
+            // 兜底竞态：置空闲与写快照之间又来了活，重新接管（抢赢才继续）。
+            if PREV_SNAP.lock().unwrap().is_some() && !PREV_RUNNING.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            return;
+        };
+        // 换了代的活直接丢：参数框已经关了/换了，算出来也没处贴。
+        if s.epoch != PREV_GEN.load(Ordering::SeqCst) {
+            continue;
+        }
+        let d = Dlg {
+            kind: s.kind,
+            rect: RECT::default(),
+            vals: s.vals,
+            focus: usize::MAX,
+            buf: String::new(),
+            keep: false,
+            aspect: 1.0,
+        };
+        let Some(img) = render_param(&s.base, &d) else {
+            continue;
+        };
+        let (w, h) = (img.width(), img.height());
+        let mut raw = img.into_raw();
+        for px in raw.chunks_exact_mut(4) {
+            px.swap(0, 2); // RGBA → BGRA
+        }
+        *PREV_OUT.lock().unwrap() = Some(PrevOut { epoch: s.epoch, w, h, px: raw });
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+            let _ = PostMessageW(Some(hwnd), WM_EDPREVIEW, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
+/// 把当前参数落一张快照交给后台线。UI 线程在这里只做拷贝引用和几个浮点数，
+/// 立刻返回——鼠标事件不再被算图堵住。
+///
+/// **`g` 必须由调用方传进来**：所有调用点（`slide_to`、`on_mouse_up`）都已经
+/// 持有 `ed()` 那把锁，这里再 `ed().lock()` 就是同线程二次加锁——`std::sync::Mutex`
+/// 不可重入，一锁就永久卡死（曾表现为"拖一下滑块整个窗口死掉"）。
+unsafe fn preview_async(hwnd: HWND, g: &Ed) {
+    let (base, d) = (g.dlg_prev.clone(), g.dlg.clone());
+    let (Some(base), Some(d)) = (base, d) else {
+        return;
+    };
+    // 所有参数底图都是整张原图（k=1），参数原值直接送去算，不再按采样比缩放。
+    *PREV_SNAP.lock().unwrap() = Some(PrevSnap {
+        epoch: PREV_GEN.load(Ordering::SeqCst),
+        base,
+        kind: d.kind,
+        vals: d.vals,
+    });
+    if !PREV_RUNNING.swap(true, Ordering::SeqCst) {
+        let h = hwnd.0 as isize;
+        std::thread::spawn(move || prev_worker(h));
+    }
+}
+/// 颜色类和阈值是逐像素的，与分辨率无关，照原值算。
 unsafe fn update_title(g: &Ed) {
     let name = if g.path.as_os_str().is_empty() {
         "未命名".to_string()
@@ -1483,16 +2015,24 @@ unsafe fn update_title(g: &Ed) {
     let _ = SetWindowTextW(g.hwnd, &HSTRING::from(s));
 }
 
-unsafe fn load_file(g: &mut Ed, path: &Path) -> Result<(), String> {
+/// 起一次后台加载：先在 UI 线程把旧状态清干净、置"加载中"并更新标题，
+/// 再起 worker 解码（RAW 全分辨率显影要 1 秒级），解完 PostMessage 回 UI 线程贴屏。
+/// 窗口不在这里等——调用方先建好窗再调它，所以窗口立刻出现、前台也先提好。
+unsafe fn start_load(hwnd: HWND, path: &Path) {
+    let mut g = ed().lock().unwrap();
     // 换文件前把开着的参数框整个丢掉（不还原）：dlg_base 还指着上一张图，
     // 留着的话 Esc 一还原就把旧图挂在新路径上，再一保存就是张冠李戴。
     g.dlg = None;
     g.dlg_base = None;
     g.dlg_drag = None;
+    dlg_frost_drop(&mut g);
     g.row_drag = None;
-    let img = encode::decode(&path.to_string_lossy(), false)?;
-    g.orig = img.clone();
-    g.img = img;
+    g.dlg_prev = None;
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    // 后台预览线的旧活全作废（旧图算出来的帧不能贴到新文件上）。
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
     g.path = path.to_path_buf();
     g.undo.clear();
     g.redo.clear();
@@ -1501,14 +2041,64 @@ unsafe fn load_file(g: &mut Ed, path: &Path) -> Result<(), String> {
     g.dirty = false;
     g.crop = None;
     g.crop_mode = false;
-    refresh_dib(g);
-    update_title(g);
-    Ok(())
+    g.loading = true;
+    g.load_err = None;
+    g.load_gen = g.load_gen.wrapping_add(1);
+    let mygen = g.load_gen;
+    update_title(&g);
+    drop(g);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+
+    let p = path.to_string_lossy().to_string();
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = encode::decode(&p, false);
+        // 换代了就丢（用户已经切到别的图/关窗），别把旧图贴上来。
+        let fresh = {
+            let g = ed().lock().unwrap();
+            !g.hwnd.0.is_null() && g.load_gen == mygen
+        };
+        *LOAD_OUT.lock().unwrap() = Some(LoadOut { seq: mygen, result });
+        if fresh {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut core::ffi::c_void)), WM_EDLOAD, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+/// WM_EDLOAD：收走后台解码结果贴屏。
+unsafe fn finish_load(hwnd: HWND) {
+    let out = LOAD_OUT.lock().unwrap().take();
+    let Some(out) = out else { return };
+    {
+        let mut g = ed().lock().unwrap();
+        if g.load_gen != out.seq {
+            return; // 过期回执
+        }
+        g.loading = false;
+        match out.result {
+            Ok(img) => {
+                g.orig = img.clone();
+                g.img = img;
+                g.load_err = None;
+                refresh_dib(&mut g);
+                update_title(&g);
+            }
+            Err(e) => {
+                g.load_err = Some(e);
+            }
+        }
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 fn save_ext_ok(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
         Some("jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "tif" | "tiff" | "gif")
     )
 }
@@ -1531,15 +2121,24 @@ unsafe fn save_entry(hwnd: HWND, pick: bool, close_after: bool) {
         }
         return;
     }
-    let init_dir = cur.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let def_name = if cur.as_os_str().is_empty() { String::new() } else { stem(&cur) };
+    let init_dir = cur
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let def_name = if cur.as_os_str().is_empty() {
+        String::new()
+    } else {
+        stem(&cur)
+    };
     let filters = crate::pick::image_filters(&["jpg", "jpeg", "png", "bmp", "tif", "tiff", "gif"]);
     let spec = crate::pick::FileSpec::save("另存为", &init_dir, filters, "jpg", &def_name);
     open_pick(
         hwnd,
         crate::pick::Pick::file(spec),
         crate::pick::Hooks::done(move |hwnd, out| {
-            let crate::pick::Outcome::Paths(v) = out else { return };
+            let crate::pick::Outcome::Paths(v) = out else {
+                return;
+            };
             let Some(p) = v.first() else { return };
             let ok = unsafe {
                 let mut g = ed().lock().unwrap();
@@ -1580,10 +2179,7 @@ unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
 }
 
 unsafe fn open_path(hwnd: HWND, p: &Path) {
-    let mut g = ed().lock().unwrap();
-    let _ = load_file(&mut g, p);
-    drop(g);
-    let _ = InvalidateRect(Some(hwnd), None, false);
+    start_load(hwnd, p);
 }
 
 unsafe fn request_exit(hwnd: HWND) {
@@ -1626,7 +2222,9 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
                 hwnd,
                 crate::pick::Pick::file(spec),
                 crate::pick::Hooks::done(|hwnd, out| {
-                    let crate::pick::Outcome::Paths(v) = out else { return };
+                    let crate::pick::Outcome::Paths(v) = out else {
+                        return;
+                    };
                     let Some(p) = v.first() else { return };
                     unsafe { open_path(hwnd, Path::new(p)) };
                 }),
@@ -1724,12 +2322,22 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             set_img(&mut g, img);
         }
         M_FLIPH | M_FLIPV => {
-            let img = if id == M_FLIPH { edit::flip_h(&g.img) } else { edit::flip_v(&g.img) };
+            let img = if id == M_FLIPH {
+                edit::flip_h(&g.img)
+            } else {
+                edit::flip_v(&g.img)
+            };
             push_undo(&mut g);
             set_img(&mut g, img);
         }
         M_ROT90 | M_ROT180 | M_ROT270 => {
-            let t = if id == M_ROT90 { 1 } else if id == M_ROT180 { 2 } else { 3 };
+            let t = if id == M_ROT90 {
+                1
+            } else if id == M_ROT180 {
+                2
+            } else {
+                3
+            };
             let img = edit::rotate90(&g.img, t);
             push_undo(&mut g);
             set_img(&mut g, img);
@@ -1766,15 +2374,21 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
 }
 
 unsafe fn apply_crop(g: &mut Ed) {
-    let Some((x0, y0, x1, y1)) = g.crop else { return };
+    let Some((x0, y0, x1, y1)) = g.crop else {
+        return;
+    };
     let rc = client(g.hwnd);
     let l = lay(rc, g);
-    let ir = img_rect(g, l.canvas);
+    let ir = img_rect(g, l.canvas, l.client);
     let z = zoom_at(g, l.canvas);
     let cx0 = ((x0.min(x1) - ir.left) as f64 / z).round().max(0.0) as u32;
     let cy0 = ((y0.min(y1) - ir.top) as f64 / z).round().max(0.0) as u32;
-    let cx1 = ((x0.max(x1) - ir.left) as f64 / z).round().clamp(0.0, g.iw as f64) as u32;
-    let cy1 = ((y0.max(y1) - ir.top) as f64 / z).round().clamp(0.0, g.ih as f64) as u32;
+    let cx1 = ((x0.max(x1) - ir.left) as f64 / z)
+        .round()
+        .clamp(0.0, g.iw as f64) as u32;
+    let cy1 = ((y0.max(y1) - ir.top) as f64 / z)
+        .round()
+        .clamp(0.0, g.ih as f64) as u32;
     if cx1.saturating_sub(cx0) < 2 || cy1.saturating_sub(cy0) < 2 {
         return;
     }
@@ -1846,12 +2460,15 @@ unsafe fn paint_pop(hdc: HDC, g: &mut Ed, th: &Theme, rows: &[(usize, RECT)], it
     // `menu::draw_panel` 已经把这几行登进 `g.ui` 了，不再另存一份。
 }
 
-unsafe fn paint(hdc: HDC, hwnd: HWND) {
+unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
     // 空白区贴图按整屏铺，窗口只取景。
     crate::glass::set_origin(hwnd);
     let mut g = ed().lock().unwrap();
     // 命中表每帧重收：先清空，再由这一帧真正画出来的控件重新登记。
     g.ui.clear();
+    // 对话框控件表同样每帧重收：底坞参数条在绘画中段登记，浮层对话框在尾段登记，
+    // 两处共用这一张表，统一在帧首清一次（不能像以前那样在尾段清，会把底坞那批抹掉）。
+    g.dlg_ui.clear();
     // 这一帧的气泡重新记账：没有图标被指着就不该再冒名字。
     g.hover_zoom.clear_tip();
     let rc = client(hwnd);
@@ -1921,32 +2538,62 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     // 左上角字标（Xsee）：和主窗、查看窗同一支 `glass::brand`，起笔内衬与字号同源，
     // 一整段（含右侧组间分隔线）让给它，标题与读数从它右边起排。
     let u = (((g0.bottom - g0.top) as f64) / (44.0 * k)).clamp(0.75, 1.8);
-    let pad_l = th.layout.slots.top.pad(crate::ui::layout::Pad::L, k, (12.0 * u * k).round() as i32);
+    let pad_l =
+        th.layout
+            .slots
+            .top
+            .pad(crate::ui::layout::Pad::L, k, (12.0 * u * k).round() as i32);
     let brand_all = crate::glass::brand_wave(hdc, &th, *g0, pad_l, g.brand_t, g.brand_live);
     g.brand_rect = brand_all.1;
     let brand_all = brand_all.0;
-    let tx0 = g0.left + pad_l + brand_all + (6.0 * k).round() as i32;
     // 右上角三枚窗钮：和主窗一样直接坐在顶条本体上（关闭栏已并进上栏，不再另铺胶囊）。
     // 格子/内衬/缝取 `L.slots.top.item.cap.*`，字形、悬停配色、放大与气泡照主窗那一套。
     g.title_ui.clear();
     let cap_slot = th.layout.slots.top.item("cap");
-    let side = cap_slot.and_then(|i| i.cell).map(|v| (v * k).round() as i32).unwrap_or_else(|| Tokens::new(k).item_side());
-    let cpad = cap_slot.and_then(|i| i.pad).map(|v| (v * k).round() as i32).unwrap_or((6.0 * k).round() as i32);
-    let cgap = cap_slot.and_then(|i| i.gap).map(|v| (v * k).round() as i32).unwrap_or(0);
-    let cap_h = cap_slot.and_then(|i| i.h).map(|v| (v * k).round() as i32).unwrap_or(side);
+    let side = cap_slot
+        .and_then(|i| i.cell)
+        .map(|v| (v * k).round() as i32)
+        .unwrap_or_else(|| Tokens::new(k).item_side());
+    let cpad = cap_slot
+        .and_then(|i| i.pad)
+        .map(|v| (v * k).round() as i32)
+        .unwrap_or((6.0 * k).round() as i32);
+    let cgap = cap_slot
+        .and_then(|i| i.gap)
+        .map(|v| (v * k).round() as i32)
+        .unwrap_or(0);
+    let cap_h = cap_slot
+        .and_then(|i| i.h)
+        .map(|v| (v * k).round() as i32)
+        .unwrap_or(side);
     let cby = l.cap.top + (l.cap.bottom - l.cap.top - cap_h) / 2;
     let gsz = Tokens::new(k).icon_fit(side.min(cap_h));
     let mut bx = l.cap.left + cpad;
     for (id, wlab) in [(T_MIN, "最小化"), (T_MAX, "最大化"), (T_CLOSE, "关闭")] {
-        let r = RECT { left: bx, top: cby, right: bx + side, bottom: cby + cap_h };
-        g.title_ui.add_front(id, crate::ui::control::Role::IconButton, crate::ui::control::Variant::Ghost, r, crate::ui::control::State::default());
+        let r = RECT {
+            left: bx,
+            top: cby,
+            right: bx + side,
+            bottom: cby + cap_h,
+        };
+        g.title_ui.add_front(
+            id,
+            crate::ui::control::Role::IconButton,
+            crate::ui::control::Variant::Ghost,
+            r,
+            crate::ui::control::State::default(),
+        );
         let pt = g.pt;
         let hot = hot_at(&mut g.title_ui, id, pt)
             || g.zoom_pin == crate::iconzoom::key(crate::iconzoom::GRP_TITLE, id as u64);
         // 常态取主墨黑档、悬停取主题色本体，和主窗窗钮同一支 `icon_ink`；不垫底块。
         let ink = icon_ink(
             &s,
-            crate::ui::control::State { hover: hot, ..Default::default() }.fill(),
+            crate::ui::control::State {
+                hover: hot,
+                ..Default::default()
+            }
+            .fill(),
             gp.pane,
         );
         let (gx, gy, gw, gh) = crate::iconzoom::hook(
@@ -1955,7 +2602,11 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             &s,
             crate::iconzoom::GRP_TITLE,
             id as u64,
-            ((r.left + r.right - gsz) / 2, (r.top + r.bottom - gsz) / 2, gsz),
+            (
+                (r.left + r.right - gsz) / 2,
+                (r.top + r.bottom - gsz) / 2,
+                gsz,
+            ),
             wlab,
             gfont,
             k,
@@ -1963,9 +2614,17 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             &room,
             hot,
         );
-        g.hover_zoom.hit_box(crate::iconzoom::key(crate::iconzoom::GRP_TITLE, id as u64), r);
+        g.hover_zoom.hit_box(
+            crate::iconzoom::key(crate::iconzoom::GRP_TITLE, id as u64),
+            r,
+        );
         wbtn_glyph(hdc, id, gx + gw / 2, gy + gh / 2, gw.min(gh), ink);
-        bx = r.right + if cap_slot.and_then(|i| i.gap).is_some() { cgap } else { (2.0 * k).round() as i32 };
+        bx = r.right
+            + if cap_slot.and_then(|i| i.gap).is_some() {
+                cgap
+            } else {
+                (2.0 * k).round() as i32
+            };
     }
     let name = if g.path.as_os_str().is_empty() {
         String::new()
@@ -1981,7 +2640,9 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let padx_r = (10.0 * k).round() as i32;
     let gap = (18.0 * k).round() as i32;
     let dim_allow = (180.0 * k).round() as i32;
-    g.pill_w = pad_l + brand_all + (6.0 * k).round() as i32
+    g.pill_w = pad_l
+        + brand_all
+        + (6.0 * k).round() as i32
         + text_w(hdc, &shown, g.font)
         + gap
         + dim_allow
@@ -1999,7 +2660,12 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let (nr, dr) = if span <= room_w {
         let left = room_l + (room_w - span) / 2;
         (
-            RECT { left, top: g0.top, right: left + name_w, bottom: g0.bottom },
+            RECT {
+                left,
+                top: g0.top,
+                right: left + name_w,
+                bottom: g0.bottom,
+            },
             RECT {
                 left: left + name_w + gap,
                 top: g0.top,
@@ -2015,7 +2681,12 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             bottom: g0.bottom,
         };
         (
-            RECT { left: room_l, top: g0.top, right: (dr.left - gap).max(room_l), bottom: g0.bottom },
+            RECT {
+                left: room_l,
+                top: g0.top,
+                right: (dr.left - gap).max(room_l),
+                bottom: g0.bottom,
+            },
             dr,
         )
     };
@@ -2038,11 +2709,17 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
 
     // 左边那条图标栏就是菜单的入口：八组命令一枚图标一行，静止只给图标，
     // 指针压上去整栏往右展、标签跟着长出来——摆法、尺寸、动画全照主窗口左栏那一套。
-    let t = ease_rail(g.rail_t);
     // 左栏的形式也交给皮肤：浮起档 = 糊影 + 落地影 + 整圈发丝边；通栏档 = 掺一层纱
     // （`sf.opacity`）+ 只描朝内那条右边线。以前这里把"浮胶囊 + 静止全透"写死，
     // 主界面换成通栏它不动。
-    crate::glass::bar_body(hdc, &l.rail, &s, &th.layout.left, k, crate::glass::Sides::RIGHT);
+    crate::glass::bar_body(
+        hdc,
+        &l.rail,
+        &s,
+        &th.layout.left,
+        k,
+        crate::glass::Sides::RIGHT,
+    );
     // 内容底与栏面同一支取色（`of` = 菜单壳那一支：`sf.tint` + `sf.opacity` 的真 alpha）。
     let rail_pane = crate::glass::of(&s, k);
     let face = theme::mix(gp.wall, rail_pane.tint, rail_pane.alpha as f64 / 255.0);
@@ -2055,7 +2732,10 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let hov_spec = crate::ui::paint_gdi::resolve(
         crate::ui::control::Role::ListRow,
         crate::ui::control::Variant::Plain,
-        &crate::ui::control::State { hover: true, ..crate::ui::control::State::default() },
+        &crate::ui::control::State {
+            hover: true,
+            ..crate::ui::control::State::default()
+        },
         &s,
         &tk,
         side,
@@ -2064,7 +2744,10 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let on_spec = crate::ui::paint_gdi::resolve(
         crate::ui::control::Role::ListRow,
         crate::ui::control::Variant::Plain,
-        &crate::ui::control::State { selected: true, ..crate::ui::control::State::default() },
+        &crate::ui::control::State {
+            selected: true,
+            ..crate::ui::control::State::default()
+        },
         &s,
         &tk,
         side,
@@ -2082,7 +2765,12 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let te = ease_css(g.rail_em_t);
     let mut top = l.rail.top + (10.0 * k).round() as i32;
     for (i, (label, _)) in MENUS.iter().enumerate() {
-        let r = RECT { left: x0, top, right: x0 + side, bottom: top + side };
+        let r = RECT {
+            left: x0,
+            top,
+            right: x0 + side,
+            bottom: top + side,
+        };
         if r.bottom > l.rail.bottom - (4.0 * k) as i32 {
             break;
         }
@@ -2094,7 +2782,13 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             bottom: r.bottom,
         };
         let open = g.menu_open == Some(i);
-        g.mb_ui.add_front(i, crate::ui::control::Role::Button, crate::ui::control::Variant::Plain, hit, crate::ui::control::State::default());
+        g.mb_ui.add_front(
+            i,
+            crate::ui::control::Role::Button,
+            crate::ui::control::Variant::Plain,
+            hit,
+            crate::ui::control::State::default(),
+        );
         let pt = g.pt;
         let hov = hot_at(&mut g.mb_ui, i, pt)
             || g.zoom_pin == crate::iconzoom::key(crate::iconzoom::GRP_ERAIL, i as u64);
@@ -2110,7 +2804,13 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             fill(hdc, &hg, on_bg);
             unround(hdc, keep);
         }
-        let col = if open { on_ink } else if hov { hov_ink } else { s.bar(theme::B_LEFT) };
+        let col = if open {
+            on_ink
+        } else if hov {
+            hov_ink
+        } else {
+            s.bar(theme::B_LEFT)
+        };
         // 图标的透明边按它真正压着的那层底色混：悬停不再垫底，仍按栏面。
         let ibg = if open { on_bg } else { rail_pane.tint };
         // 放大走全软件图标共用那一接口。这一列不冒气泡：栏摊开时行内已经有名字了。
@@ -2129,7 +2829,10 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             hov,
         );
         // 命中按整行（图标只占当中那一格，右边那截也要算压着这一枚）。
-        g.hover_zoom.hit_box(crate::iconzoom::key(crate::iconzoom::GRP_ERAIL, i as u64), hit);
+        g.hover_zoom.hit_box(
+            crate::iconzoom::key(crate::iconzoom::GRP_ERAIL, i as u64),
+            hit,
+        );
         icon_box(hdc, MENU_ICONS[i], gx, gy, gw, gh, ibg, col);
         if te > 0.02 {
             let lr = RECT {
@@ -2140,7 +2843,14 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             };
             // 栏里只出正字：括号那枚键名在 118 宽的栏内摆不下，也读不着。
             let lab: &str = label.split('(').next().unwrap_or(*label);
-            txt(hdc, &lr, lab, theme::mix(face, col, te), g.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            txt(
+                hdc,
+                &lr,
+                lab,
+                theme::mix(face, col, te),
+                g.font,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
         }
         top = r.bottom + gapr;
     }
@@ -2183,14 +2893,21 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     };
     // 下栏不再带状态文字：以前右端那一句提示要参与胶囊宽的量算，一有字整条就变长
     // （裁剪、保存、撤销、滚动都会冒一句）。宽度只由工具按钮决定，下栏长短恒定。
-    let room_w =
-        (l.client.right - l.client.left - Tokens::new(k).space(Space::Md) * 2).max((240.0 * k) as i32);
+    let room_w = (l.client.right - l.client.left - Tokens::new(k).space(Space::Md) * 2)
+        .max((240.0 * k) as i32);
     let total = (dpad * 2 + items_w).min(room_w);
     // 底坞长度与主窗同一条来源：直接用 `zone_rects` 算出来的 `dock`（皮肤给了
     // `L.bottom.w` 就通栏，没给才按内容宽居中，`slots.bottom` 覆盖也一并在里面）。
     // 不能在绘制阶段另按 `float()` 再收一次宽度，否则玻璃档下编辑窗会比主窗短一截。
     let bar_r = l.bar;
-    crate::glass::bar_body(hdc, &bar_r, &s, &th.layout.bottom, k, crate::glass::Sides::TOP);
+    crate::glass::bar_body(
+        hdc,
+        &bar_r,
+        &s,
+        &th.layout.bottom,
+        k,
+        crate::glass::Sides::TOP,
+    );
     g.dock_w = total;
     g.tb_ui.clear();
     let dpal = crate::glass::pal(&s);
@@ -2200,7 +2917,10 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let on_spec = crate::ui::paint_gdi::resolve(
         crate::ui::control::Role::DockItem,
         crate::ui::control::Variant::Plain,
-        &crate::ui::control::State { selected: true, ..crate::ui::control::State::default() },
+        &crate::ui::control::State {
+            selected: true,
+            ..crate::ui::control::State::default()
+        },
         &s,
         &tk,
         bh,
@@ -2209,6 +2929,24 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     let on_bg = on_spec.bg.unwrap_or(dpane);
     let rad = Tokens::new(k).radius(bh);
     let nby = bar_r.top + (bar_r.bottom - bar_r.top - bh) / 2;
+    // 参数功能（非模态那九种）开着时，底坞这一条就地换成参数控件；否则照常画功能键。
+    // 两条共用上面 `bar_body` 铺好的同一片玻璃——图在它上面那块净区，一点不盖。
+    let dock_param = g.dlg.as_ref().is_some_and(|d| d.kind.docked());
+    if dock_param {
+        // 切换动画：内容随 bar_swap 从条下缘 12px 处滑入（同 HTML 的 translateY(12px)），
+        // 条本体不动、只内容动。位移小 + 曲线前快后稳，切换干脆不拖。
+        let dy = ((1.0 - ease_css(g.bar_swap)) * (12.0 * k)).round() as i32;
+        let anim_r = RECT {
+            left: bar_r.left,
+            top: bar_r.top + dy,
+            right: bar_r.right,
+            bottom: bar_r.bottom + dy,
+        };
+        let dc = SaveDC(hdc);
+        let _ = IntersectClipRect(hdc, bar_r.left, bar_r.top, bar_r.right, bar_r.bottom);
+        paint_dock_param(hdc, &mut g, &l, s, &th, k, anim_r);
+        let _ = RestoreDC(hdc, dc);
+    } else {
     // 图标组在栏内水平居中：起点 = 栏左缘 + (栏宽 - 内容总宽)/2。
     // 内容宽胶囊（浮起档）本身就是量出来的，取中会退回到它的左内衬。
     let start_max = (bar_r.right - dpad - items_w).max(bar_r.left + dpad);
@@ -2224,8 +2962,19 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             continue;
         }
         let w = wicon(t);
-        let r = RECT { left: tx, top: nby, right: tx + w, bottom: nby + bh };
-        g.tb_ui.add_front(t.id, crate::ui::control::Role::Button, crate::ui::control::Variant::Plain, r, crate::ui::control::State::default());
+        let r = RECT {
+            left: tx,
+            top: nby,
+            right: tx + w,
+            bottom: nby + bh,
+        };
+        g.tb_ui.add_front(
+            t.id,
+            crate::ui::control::Role::Button,
+            crate::ui::control::Variant::Plain,
+            r,
+            crate::ui::control::State::default(),
+        );
         let pt = g.pt;
         let hot = hot_at(&mut g.tb_ui, t.id, pt)
             || g.zoom_pin == crate::iconzoom::key(crate::iconzoom::GRP_ETOOL, t.id as u64);
@@ -2236,11 +2985,22 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             unround(hdc, keep);
         }
         // 文字仍按原档；图标走三态入口：常态黑档、悬停主题色、激活按那块实底取白档。
-        let ink = if hot { s.acc } else if on { on_spec.text } else { s.bar(theme::B_BOTTOM) };
+        let ink = if hot {
+            s.acc
+        } else if on {
+            on_spec.text
+        } else {
+            s.bar(theme::B_BOTTOM)
+        };
         let bgc = if on { on_bg } else { dpane };
         let iic = icon_ink(
             &s,
-            crate::ui::control::State { hover: hot, selected: on, ..Default::default() }.fill(),
+            crate::ui::control::State {
+                hover: hot,
+                selected: on,
+                ..Default::default()
+            }
+            .fill(),
             bgc,
         );
         // 放大 + 头顶那枚名字气泡全部交给 iconzoom：这里只报静止方块在哪、这一枚叫
@@ -2260,26 +3020,85 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
             hot,
         );
         // 命中按整枚钮：图标只占当中那一格，压在字标签那侧的空白也算指着它。
-        g.hover_zoom.hit_box(crate::iconzoom::key(crate::iconzoom::GRP_ETOOL, t.id as u64), r);
+        g.hover_zoom.hit_box(
+            crate::iconzoom::key(crate::iconzoom::GRP_ETOOL, t.id as u64),
+            r,
+        );
         icon_box(hdc, t.icon, gx, gy, gw, gh, bgc, iic);
         if caret_id(t) {
-            let cr = RECT { left: r.left + bp + disz, top: r.top, right: r.right - (2.0 * k) as i32, bottom: r.bottom };
-            txt(hdc, &cr, "▾", theme::mix(bgc, ink, 0.5), g.font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            let cr = RECT {
+                left: r.left + bp + disz,
+                top: r.top,
+                right: r.right - (2.0 * k) as i32,
+                bottom: r.bottom,
+            };
+            txt(
+                hdc,
+                &cr,
+                "▾",
+                theme::mix(bgc, ink, 0.5),
+                g.font_sm,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+            );
         }
         tx = r.right + dgp;
     }
+    } // end else: 功能键那一态
     // 画布最后画（弹层之前）：图压在顶条/左栏/底坞的落影之上，上栏那道影子不会再把
     // 图片上沿蒙暗。图与裁切框仍裁在画布净区里，三块栏子的本体一点都不会被盖住；
     // 菜单弹层、对话框、气泡在它之后，仍压在最上面。
     let dc = SaveDC(hdc);
-    let _ = IntersectClipRect(hdc, l.canvas.left, l.canvas.top, l.canvas.right, l.canvas.bottom);
-    let ir = img_rect(&g, l.canvas);
+    let _ = IntersectClipRect(
+        hdc,
+        l.canvas.left,
+        l.canvas.top,
+        l.canvas.right,
+        l.canvas.bottom,
+    );
+    // 首图还在后台解码：画布留空等图，不画"加载中"提示。
+    // （RAW 显影和机内预览效果不一致，不能拿预览过渡，否则图会跳一下；解完 finish_load 重画。）
+    if g.loading {
+        let _ = RestoreDC(hdc, dc);
+        return;
+    }
+    // 解码失败才显示错误，避免纯空白让人困惑。
+    if let Some(e) = g.load_err.as_deref() {
+        let tr = RECT {
+            left: l.canvas.left,
+            top: l.canvas.top,
+            right: l.canvas.right,
+            bottom: l.canvas.bottom,
+        };
+        txt(
+            hdc,
+            &tr,
+            e,
+            s.ink_dim,
+            g.font,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
+        let _ = RestoreDC(hdc, dc);
+        return;
+    }
+    let ir = img_rect(&g, l.canvas, l.client);
+    // 半径类预览底图是整张原图（open_param 里定的），滚轮缩放/拖图平移只改显示映射，
+    // 不需要重裁重算——所以这里不再按视口触发预览。预览只在拖滑块（slide_to）时重算。
+    // 实时预览时贴的是预览缓冲（同宽高比，显示矩形照原尺寸算正好），否则贴原图。
+    let (src_w, src_h, src_ptr) = if g.prev_wh.0 > 0 && !g.prev_bgra.is_empty() {
+        (
+            g.prev_wh.0,
+            g.prev_wh.1,
+            g.prev_bgra.as_ptr() as *const core::ffi::c_void,
+        )
+    } else {
+        (g.iw, g.ih, g.bgra.as_ptr() as *const core::ffi::c_void)
+    };
     if g.iw > 1 || g.ih > 1 || g.img.as_raw().len() > 4 {
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: g.iw as i32,
-                biHeight: -(g.ih as i32),
+                biWidth: src_w as i32,
+                biHeight: -(src_h as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -2289,43 +3108,89 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
         };
         // 整张图源原样铺到 ir 那一块，超出画布的部分交给上面设好的裁剪区切。
         // 别先裁源行号再按裁过的源高铺进画布：那样纵向等于"贴下边对齐"，
-        // 图往下挪、画出来的内容反而往上走。
-        if ir.right > l.canvas.left && ir.left < l.canvas.right
-            && ir.bottom > l.canvas.top && ir.top < l.canvas.bottom
+        // 图往下挪、画出来的内容反而往上走。目标与源必须**同比例各裁一块**。
+        if ir.right > l.canvas.left
+            && ir.left < l.canvas.right
+            && ir.bottom > l.canvas.top
+            && ir.top < l.canvas.bottom
         {
-            let (sx, sy, sw, sh) = cover_crop(g.iw, g.ih, &ir);
-            let _ = SetStretchBltMode(hdc, HALFTONE);
-            let _ = StretchDIBits(
-                hdc,
-                ir.left,
-                ir.top,
-                ir.right - ir.left,
-                ir.bottom - ir.top,
-                sx,
-                sy,
-                sw,
-                sh,
-                Some(g.bgra.as_ptr() as *const core::ffi::c_void),
-                &bi,
-                DIB_RGB_COLORS,
-                SRCCOPY,
-            );
+            let (sx, sy, sw, sh) = cover_crop(src_w, src_h, &ir);
+            // 只贴和脏区相交的那一块：拖动浮层时每帧只脏标题条附近几十像素，
+            // 整张图重缩一遍就是"按住标题栏拖动发涩"的来源；裁过之后一帧只缩一个角。
+            let clip = RECT {
+                left: ir.left.max(l.canvas.left).max(dirty.left),
+                top: ir.top.max(l.canvas.top).max(dirty.top),
+                right: ir.right.min(l.canvas.right).min(dirty.right),
+                bottom: ir.bottom.min(l.canvas.bottom).min(dirty.bottom),
+            };
+            if clip.right > clip.left && clip.bottom > clip.top {
+                let (dw, dh) = (
+                    (ir.right - ir.left).max(1) as f64,
+                    (ir.bottom - ir.top).max(1) as f64,
+                );
+                let (fx, fy) = (sw as f64 / dw, sh as f64 / dh);
+                let qx = sx + ((clip.left - ir.left) as f64 * fx).round() as i32;
+                let qy = sy + ((clip.top - ir.top) as f64 * fy).round() as i32;
+                let qw = ((clip.right - clip.left) as f64 * fx).round().max(1.0) as i32;
+                let qh = ((clip.bottom - clip.top) as f64 * fy).round().max(1.0) as i32;
+                let _ = SetStretchBltMode(hdc, HALFTONE);
+                let _ = StretchDIBits(
+                    hdc,
+                    clip.left,
+                    clip.top,
+                    clip.right - clip.left,
+                    clip.bottom - clip.top,
+                    qx,
+                    qy,
+                    qw,
+                    qh,
+                    Some(src_ptr),
+                    &bi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
         }
     }
     frame(hdc, &ir, s.line);
 
     // 裁切框
     if let Some((cx0, cy0, cx1, cy1)) = g.crop {
-        let r = RECT { left: cx0.min(cx1), top: cy0.min(cy1), right: cx0.max(cx1), bottom: cy0.max(cy1) };
+        let r = RECT {
+            left: cx0.min(cx1),
+            top: cy0.min(cy1),
+            right: cx0.max(cx1),
+            bottom: cy0.max(cy1),
+        };
         // 框外压暗：原图还在，只是蒙暗一层，跟框内一比就分得出来
         let sh = theme::mix(s.canvas, 0x000000, 0.80); // 门禁放行：裁剪时压暗的是那张照片本身，不是界面底，按定案归磨玻璃那一档
         // 裁切框跟正文同一支笔；压暗之后对比不足时按现有对比度逻辑归位（`ink_on`）。
         let crop_ink = s.ink_on(sh);
         let parts = [
-            RECT { left: l.canvas.left, top: l.canvas.top, right: l.canvas.right, bottom: r.top },
-            RECT { left: l.canvas.left, top: r.bottom, right: l.canvas.right, bottom: l.canvas.bottom },
-            RECT { left: l.canvas.left, top: r.top, right: r.left, bottom: r.bottom },
-            RECT { left: r.right, top: r.top, right: l.canvas.right, bottom: r.bottom },
+            RECT {
+                left: l.canvas.left,
+                top: l.canvas.top,
+                right: l.canvas.right,
+                bottom: r.top,
+            },
+            RECT {
+                left: l.canvas.left,
+                top: r.bottom,
+                right: l.canvas.right,
+                bottom: l.canvas.bottom,
+            },
+            RECT {
+                left: l.canvas.left,
+                top: r.top,
+                right: r.left,
+                bottom: r.bottom,
+            },
+            RECT {
+                left: r.right,
+                top: r.top,
+                right: l.canvas.right,
+                bottom: r.bottom,
+            },
         ];
         for q in parts {
             if q.right > q.left && q.bottom > q.top {
@@ -2369,160 +3234,785 @@ unsafe fn paint(hdc: HDC, hwnd: HWND) {
     }
 
     // 参数对话框
-    g.dlg_ui.clear();
-    if let Some((kind, dr, vals, focus, buf, keep)) = g.dlg.as_ref().map(|d| (d.kind, d.rect, d.vals, d.focus, d.buf.clone(), d.keep)) {
+    // 和主窗口那套一样：拖动浮层时磨砂从**拖动前烘好的整屏糊影**取。首帧整窗
+    // 重画，离屏缓冲上正是还没盖对话框的完整背景，趁这一刻烘一张；之后的脏区
+    // 帧只按浮层当前位置取块，不再从只画了一条的缓冲里现抓底——那正是"色块
+    // 跟着窗口走"的根因（主窗口早先踩过同一坑，方法搬过来）。
+    if g.dlg_drag.is_some() && g.dlg.is_some() && g.dlg_frost.is_none() {
+        let blur = crate::ui::dialog::shell_pane(&s, k).blur;
+        g.dlg_frost = crate::glass::frost_bake(hdc, &rc, blur);
+    }
+    // 只有模态框（退出询问/文件选择器/关于）还画浮层；调参数那九种已就地落在底坞，
+    // 这里跳过，免得同一份 dlg 在图和底坞之上又浮出一扇窗。
+    if let Some((kind, dr, vals, focus, buf, keep)) = g
+        .dlg
+        .as_ref()
+        .filter(|d| !d.kind.docked())
+        .map(|d| (d.kind, d.rect, d.vals, d.focus, d.buf.clone(), d.keep))
+    {
         // 浮层：照主窗口的对话框（他 2026-11-03 定）——圆角里现算高斯磨玻璃，本体不铺
         // 色纱（加深变浅都不做，深浅就是底下那层糊影），边框走 `glass::border` 那一档。
         // 整枚浮层（落影 + 圆角裁 + 磨砂或实底 + 内容 + 描边）走 `ui::dialog::shell`，
         // 和主窗口对话框、下拉/右键菜单同一个入口、同一档圆角与边色，
         // 磨砂开关（皮肤 `menu.frost`）也一起认——以前这里硬走玻璃，关不掉。
-        crate::ui::dialog::shell(hdc, &Tokens::new(k), &s, dr, |hdc| {
-        // 标题条、✕ 那颗的尺寸与悬停：直接取主窗口对话框那一份（`refwin::glass_strip`）。
-        let st = crate::refwin::glass_strip(&th);
-        let tb = RECT { left: dr.left, top: dr.top, right: dr.right, bottom: dr.top + st.h };
-        crate::glass::blend(hdc, &tb, st.bar, 210);
-        hline(hdc, tb.left, tb.right, tb.bottom - 1, st.edge);
-        let txr = RECT { left: dr.left + (12.0 * k) as i32, top: tb.top, right: tb.right - (st.bw + st.pad + (6.0 * k) as i32), bottom: tb.bottom };
-        let title = if kind == PK::Pick {
-            g.pick.as_ref().map(|p| p.title()).unwrap_or_default()
-        } else {
-            kind.title().to_string()
-        };
-        txt(hdc, &txr, &title, st.ink, g.font_b, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        let ty = tb.top + (tb.bottom - tb.top - st.bh) / 2;
-        let xr = RECT { left: tb.right - st.pad - st.bw, top: ty, right: tb.right - st.pad, bottom: ty + st.bh };
-        g.dlg_ui.add_front(D_CLOSE, crate::ui::control::Role::IconButton, crate::ui::control::Variant::Ghost, xr, crate::ui::control::State::default());
-        let pt = g.pt;
-        let xhot = hot_at(&mut g.dlg_ui, D_CLOSE, pt);
-        // 图标悬停只换 ✕ 的颜色，不垫底块、不加环。
-        if bands(&th) {
-            xmark(hdc, (xr.left + xr.right) / 2, (xr.top + xr.bottom) / 2, (5.0 * k) as i32, if xhot { st.fg } else { st.dim });
-        } else {
-            glyph(hdc, g.font_sm, &xr, "✕", if xhot { st.fg } else { st.dim });
-        }
-        // 整条标题都登记成可拖（✕ 先登记的，命中轮得到它）
-        g.dlg_ui.add_front(D_TITLEBAR, crate::ui::control::Role::Button, crate::ui::control::Variant::Plain, tb, crate::ui::control::State::default());
-
-        if kind == PK::Pick {
-            // 内容、按钮、行、滑块全归选择器自己画；壳、标题条、✕ 还是上面这一套。
-            let mut pk = g.pick.take();
-            if let Some(p) = pk.as_mut() {
-                let (f1, f2, pt) = (g.font, g.font_b, g.pt);
-                p.paint(hdc, dr, tb.bottom, &s, k, f1, f2, pt, &mut g.dlg_ui);
+        // 拖动帧把烘好的糊影交给壳；`shell_ex` 只换"面"的来源，影/内容/边同一支。
+        // 从 g 里 take 出来再借，免得和下面那片 `&mut g` 的绘制代码抢借用。
+        let dlg_frost = g.dlg_frost.take();
+        crate::ui::dialog::shell_ex(hdc, &Tokens::new(k), &s, dr, dlg_frost.as_ref(), |hdc| {
+            // 标题条、✕ 那颗的尺寸与悬停：直接取主窗口对话框那一份（`refwin::glass_strip`）。
+            let st = crate::refwin::glass_strip(&th);
+            let tb = RECT {
+                left: dr.left,
+                top: dr.top,
+                right: dr.right,
+                bottom: dr.top + st.h,
+            };
+            crate::glass::blend(hdc, &tb, st.bar, 210);
+            hline(hdc, tb.left, tb.right, tb.bottom - 1, st.edge);
+            let txr = RECT {
+                left: dr.left + (12.0 * k) as i32,
+                top: tb.top,
+                right: tb.right - (st.bw + st.pad + (6.0 * k) as i32),
+                bottom: tb.bottom,
+            };
+            let title = if kind == PK::Pick {
+                g.pick.as_ref().map(|p| p.title()).unwrap_or_default()
+            } else {
+                kind.title().to_string()
+            };
+            txt(
+                hdc,
+                &txr,
+                &title,
+                st.ink,
+                g.font_b,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            let ty = tb.top + (tb.bottom - tb.top - st.bh) / 2;
+            let xr = RECT {
+                left: tb.right - st.pad - st.bw,
+                top: ty,
+                right: tb.right - st.pad,
+                bottom: ty + st.bh,
+            };
+            // 小窗标题栏中间那枚 Xsee 字标：纯静态、不登记命中（他 2026-11-10 定：只有主窗、
+            // 查看窗、编辑窗顶条的 logo 有互动，其余窗一律不响应）。夹在标题字和 ✕ 之间的
+            // 空白里居中；两边让不出 12 设计像素就不画，绝不压字。
+            {
+                let tw = text_w(hdc, &title, g.font_b);
+                let bw = crate::glass::brand_small_w(hdc, &th, tb.bottom - tb.top);
+                let left = tb.left + (tb.right - tb.left - bw) / 2;
+                let gap = (12.0 * k) as i32;
+                if left >= txr.left + tw + gap && left + bw <= xr.left - gap {
+                    let bar = RECT {
+                        left,
+                        top: tb.top,
+                        right: left + bw,
+                        bottom: tb.bottom,
+                    };
+                    crate::glass::brand_small(hdc, &th, bar, 0);
+                }
             }
-            g.pick = pk;
-        } else if kind == PK::About {
-            // 一段说明 + 一个确定：原来走原生消息框，现在和别的页同一套皮肤壳。
-            let ver = env!("CARGO_PKG_VERSION");
-            let body = format!(
-                "Xsee 图片编辑器 · 版本 {ver}\n\
+            g.dlg_ui.add_front(
+                D_CLOSE,
+                crate::ui::control::Role::IconButton,
+                crate::ui::control::Variant::Ghost,
+                xr,
+                crate::ui::control::State::default(),
+            );
+            let pt = g.pt;
+            let xhot = hot_at(&mut g.dlg_ui, D_CLOSE, pt);
+            // 图标悬停只换 ✕ 的颜色，不垫底块、不加环。
+            if bands(&th) {
+                xmark(
+                    hdc,
+                    (xr.left + xr.right) / 2,
+                    (xr.top + xr.bottom) / 2,
+                    (5.0 * k) as i32,
+                    if xhot { st.fg } else { st.dim },
+                );
+            } else {
+                glyph(hdc, g.font_sm, &xr, "✕", if xhot { st.fg } else { st.dim });
+            }
+            // 整条标题都登记成可拖（✕ 先登记的，命中轮得到它）
+            g.dlg_ui.add_front(
+                D_TITLEBAR,
+                crate::ui::control::Role::Button,
+                crate::ui::control::Variant::Plain,
+                tb,
+                crate::ui::control::State::default(),
+            );
+
+            if kind == PK::Pick {
+                // 内容、按钮、行、滑块全归选择器自己画；壳、标题条、✕ 还是上面这一套。
+                let mut pk = g.pick.take();
+                if let Some(p) = pk.as_mut() {
+                    let (f1, f2, pt) = (g.font, g.font_b, g.pt);
+                    p.paint(hdc, dr, tb.bottom, &s, k, f1, f2, pt, &mut g.dlg_ui);
+                }
+                g.pick = pk;
+            } else if kind == PK::About {
+                // 一段说明 + 一个确定：原来走原生消息框，现在和别的页同一套皮肤壳。
+                let ver = env!("CARGO_PKG_VERSION");
+                let body = format!(
+                    "Xsee 图片编辑器 · 版本 {ver}\n\
                  窗口全部自绘，配色跟着皮肤走。\n\
                  \n\
                  调整大小、旋转、翻转、裁剪；曝光、色调/饱和度、颜色均衡、阈值；\n\
                  模糊、锐化、消除斑点。\n\
                  \n\
                  Ctrl+S 保存，Ctrl+Shift+S 另存为，Ctrl+O 打开另一张图。"
-            );
-            let bh = Tokens::new(k).ctrl_h();
-            txt(
-                hdc,
-                &RECT {
-                    left: dr.left + (18.0 * k) as i32,
-                    top: tb.bottom + (14.0 * k) as i32,
-                    right: dr.right - (18.0 * k) as i32,
-                    bottom: dr.bottom - (14.0 * k) as i32 - bh - (10.0 * k) as i32,
-                },
-                &body,
-                s.ink,
-                g.font,
-                DT_LEFT | DT_WORDBREAK,
-            );
-            let by = dr.bottom - (14.0 * k) as i32 - bh;
-            let bw = (74.0 * k) as i32;
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw, top: by, right: dr.right - (16.0 * k) as i32, bottom: by + bh }, D_OK, "确定");
-        } else if kind == PK::Exit {
-            txt(hdc, &RECT { left: dr.left + (18.0 * k) as i32, top: tb.bottom + (14.0 * k) as i32, right: dr.right - (18.0 * k) as i32, bottom: tb.bottom + (60.0 * k) as i32 }, "图像已经修改，关闭前要保存吗？", s.ink, g.font, DT_LEFT | DT_WORDBREAK);
-            let bw = (86.0 * k) as i32;
-            let bh = Tokens::new(k).ctrl_h();
-            let by = dr.bottom - (16.0 * k) as i32 - bh;
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw * 3 - (16.0 * k) as i32, top: by, right: dr.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32, bottom: by + bh }, D_SAVE, "保存");
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32, top: by, right: dr.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32, bottom: by + bh }, D_DISCARD, "不保存");
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw, top: by, right: dr.right - (16.0 * k) as i32, bottom: by + bh }, D_STAY, "取消");
-        } else if kind == PK::Resize {
-            let mut y = tb.bottom + (12.0 * k) as i32;
-            let field_w = (140.0 * k) as i32;
-            let fh = Tokens::new(k).field_h();
-            for (i, label) in ["宽度(W)", "高度(H)"].iter().enumerate() {
-                let lr = RECT { left: dr.left + (18.0 * k) as i32, top: y, right: dr.left + (128.0 * k) as i32, bottom: y + fh };
-                txt(hdc, &lr, label, s.ink, g.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                let fr = RECT { left: dr.left + (134.0 * k) as i32, top: y, right: dr.left + (134.0 * k) as i32 + field_w, bottom: y + fh };
-                let st = crate::ui::control::State { focus: focus == i, ..Default::default() };
-                crate::ui::field::paint(hdc, &Tokens::new(k), &s, &fr, &st);
-                let shown = if focus == i { buf.clone() } else { format!("{:.0}", vals[i]) };
-                txt(hdc, &fr, &shown, s.ink, g.font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-                // 焦点落在这一框时画一个闪烁竖条当输入光标（软件模拟，因为框是手绘的、不是原生 EDIT）
-                if focus == i && g.caret_on {
-                    let tw = text_w(hdc, &shown, g.font_sm);
-                    let cx = fr.left + (fr.right - fr.left + tw) / 2;
-                    let cw = (2.0 * k).max(1.0) as i32;
-                    let cr = RECT {
-                        left: cx,
-                        top: fr.top + (5.0 * k) as i32,
-                        right: cx + cw,
-                        bottom: fr.bottom - (5.0 * k) as i32,
+                );
+                let bh = Tokens::new(k).ctrl_h();
+                txt(
+                    hdc,
+                    &RECT {
+                        left: dr.left + (18.0 * k) as i32,
+                        top: tb.bottom + (14.0 * k) as i32,
+                        right: dr.right - (18.0 * k) as i32,
+                        bottom: dr.bottom - (14.0 * k) as i32 - bh - (10.0 * k) as i32,
+                    },
+                    &body,
+                    s.ink,
+                    g.font,
+                    DT_LEFT | DT_WORDBREAK,
+                );
+                let by = dr.bottom - (14.0 * k) as i32 - bh;
+                let bw = (74.0 * k) as i32;
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: dr.right - (16.0 * k) as i32 - bw,
+                        top: by,
+                        right: dr.right - (16.0 * k) as i32,
+                        bottom: by + bh,
+                    },
+                    D_OK,
+                    "确定",
+                );
+            } else if kind == PK::Exit {
+                txt(
+                    hdc,
+                    &RECT {
+                        left: dr.left + (18.0 * k) as i32,
+                        top: tb.bottom + (14.0 * k) as i32,
+                        right: dr.right - (18.0 * k) as i32,
+                        bottom: tb.bottom + (60.0 * k) as i32,
+                    },
+                    "图像已经修改，关闭前要保存吗？",
+                    s.ink,
+                    g.font,
+                    DT_LEFT | DT_WORDBREAK,
+                );
+                let bw = (86.0 * k) as i32;
+                let bh = Tokens::new(k).ctrl_h();
+                let by = dr.bottom - (16.0 * k) as i32 - bh;
+                // 两枚按钮等宽、间距统一：左「不保存」、右「保存」，右对齐到边距。
+                let bgap = (8.0 * k) as i32;
+                let br = dr.right - (16.0 * k) as i32; // 最右按钮的右缘
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: br - bw * 2 - bgap,
+                        top: by,
+                        right: br - bw - bgap,
+                        bottom: by + bh,
+                    },
+                    D_DISCARD,
+                    "不保存",
+                );
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: br - bw,
+                        top: by,
+                        right: br,
+                        bottom: by + bh,
+                    },
+                    D_SAVE,
+                    "保存",
+                );
+            } else if kind == PK::Resize {
+                let mut y = tb.bottom + (12.0 * k) as i32;
+                let field_w = (140.0 * k) as i32;
+                let fh = Tokens::new(k).field_h();
+                for (i, label) in ["宽度(W)", "高度(H)"].iter().enumerate() {
+                    let lr = RECT {
+                        left: dr.left + (18.0 * k) as i32,
+                        top: y,
+                        right: dr.left + (128.0 * k) as i32,
+                        bottom: y + fh,
                     };
-                    fill(hdc, &cr, s.ink);
+                    txt(
+                        hdc,
+                        &lr,
+                        label,
+                        s.ink,
+                        g.font,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    let fr = RECT {
+                        left: dr.left + (134.0 * k) as i32,
+                        top: y,
+                        right: dr.left + (134.0 * k) as i32 + field_w,
+                        bottom: y + fh,
+                    };
+                    let st = crate::ui::control::State {
+                        focus: focus == i,
+                        ..Default::default()
+                    };
+                    crate::ui::field::paint(hdc, &Tokens::new(k), &s, &fr, &st);
+                    let shown = if focus == i {
+                        buf.clone()
+                    } else {
+                        format!("{:.0}", vals[i])
+                    };
+                    txt(
+                        hdc,
+                        &fr,
+                        &shown,
+                        s.ink,
+                        g.font_sm,
+                        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    // 焦点落在这一框时画一个闪烁竖条当输入光标（软件模拟，因为框是手绘的、不是原生 EDIT）
+                    if focus == i && g.caret_on {
+                        let tw = text_w(hdc, &shown, g.font_sm);
+                        let cx = fr.left + (fr.right - fr.left + tw) / 2;
+                        let cw = (2.0 * k).max(1.0) as i32;
+                        let cr = RECT {
+                            left: cx,
+                            top: fr.top + (5.0 * k) as i32,
+                            right: cx + cw,
+                            bottom: fr.bottom - (5.0 * k) as i32,
+                        };
+                        fill(hdc, &cr, s.ink);
+                    }
+                    g.dlg_ui.add_front(
+                        if i == 0 { D_FW } else { D_FH },
+                        crate::ui::control::Role::Input,
+                        crate::ui::control::Variant::Plain,
+                        fr,
+                        crate::ui::control::State::default(),
+                    );
+                    txt(
+                        hdc,
+                        &RECT {
+                            left: fr.right + (8.0 * k) as i32,
+                            top: y,
+                            right: fr.right + (50.0 * k) as i32,
+                            bottom: fr.bottom,
+                        },
+                        "像素",
+                        s.bar(theme::B_EDITOR),
+                        g.font_sm,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    y += (34.0 * k) as i32;
                 }
-                g.dlg_ui.add_front(if i == 0 { D_FW } else { D_FH }, crate::ui::control::Role::Input, crate::ui::control::Variant::Plain, fr, crate::ui::control::State::default());
-                txt(hdc, &RECT { left: fr.right + (8.0 * k) as i32, top: y, right: fr.right + (50.0 * k) as i32, bottom: fr.bottom }, "像素", s.bar(theme::B_EDITOR), g.font_sm, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                y += (34.0 * k) as i32;
+                let cb = RECT {
+                    left: dr.left + (18.0 * k) as i32,
+                    top: y + (4.0 * k) as i32,
+                    right: dr.left + (36.0 * k) as i32,
+                    bottom: y + (22.0 * k) as i32,
+                };
+                fill(hdc, &cb, s.canvas);
+                frame(hdc, &cb, s.line);
+                if keep {
+                    fill(hdc, &cb, s.acc);
+                    glyph(hdc, g.font_sm, &cb, "✓", s.accent(AccentRole::OnAccent));
+                }
+                txt(
+                    hdc,
+                    &RECT {
+                        left: cb.right + (8.0 * k) as i32,
+                        top: y,
+                        right: dr.right - (18.0 * k) as i32,
+                        bottom: y + (26.0 * k) as i32,
+                    },
+                    "保持纵横比(M)",
+                    s.ink,
+                    g.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                g.dlg_ui.add_front(
+                    D_KEEP,
+                    crate::ui::control::Role::Checkbox,
+                    crate::ui::control::Variant::Plain,
+                    RECT {
+                        left: cb.left - (4.0 * k) as i32,
+                        top: y,
+                        right: dr.left + (140.0 * k) as i32,
+                        bottom: y + (26.0 * k) as i32,
+                    },
+                    crate::ui::control::State::default(),
+                );
+                let bh = Tokens::new(k).ctrl_h();
+                let by = dr.bottom - (14.0 * k) as i32 - bh;
+                let bw = (74.0 * k) as i32;
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: dr.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32,
+                        top: by,
+                        right: dr.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32,
+                        bottom: by + bh,
+                    },
+                    D_OK,
+                    "确定",
+                );
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: dr.right - (16.0 * k) as i32 - bw,
+                        top: by,
+                        right: dr.right - (16.0 * k) as i32,
+                        bottom: by + bh,
+                    },
+                    D_CANCEL,
+                    "取消",
+                );
+            } else {
+                let labels = kind.labels();
+                let ranges = kind.ranges();
+                let mut y = tb.bottom + (12.0 * k) as i32;
+                for (i, label) in labels.iter().enumerate() {
+                    let (lo, hi) = ranges.get(i).copied().unwrap_or((0.0, 100.0));
+                    let row = RECT {
+                        left: dr.left + (18.0 * k) as i32,
+                        top: y,
+                        right: dr.right - (18.0 * k) as i32,
+                        bottom: y + (26.0 * k) as i32,
+                    };
+                    let lr = RECT {
+                        left: row.left,
+                        top: row.top,
+                        right: row.left + (86.0 * k) as i32,
+                        bottom: row.bottom,
+                    };
+                    txt(
+                        hdc,
+                        &lr,
+                        label,
+                        s.ink,
+                        g.font,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    let vr = RECT {
+                        left: row.right - (60.0 * k) as i32,
+                        top: row.top,
+                        right: row.right,
+                        bottom: row.bottom,
+                    };
+                    let tr = RECT {
+                        left: lr.right + (10.0 * k) as i32,
+                        top: row.top,
+                        right: vr.left - (10.0 * k) as i32,
+                        bottom: row.bottom,
+                    };
+                    dlg_slider(hdc, s, k, &tr, vals[i], lo, hi);
+                    // 命中登记轨道那一段的横向范围、整行高（不是 6 像素的细轨道）：
+                    // 横向必须和画出来的轨道一模一样，不然头的位置和他拖出来的值对不上。
+                    g.dlg_ui.add_front(
+                        D_SLIDER + i,
+                        crate::ui::control::Role::Slider,
+                        crate::ui::control::Variant::Plain,
+                        RECT {
+                            left: tr.left,
+                            top: row.top,
+                            right: tr.right,
+                            bottom: row.bottom,
+                        },
+                        crate::ui::control::State::default(),
+                    );
+                    txt(
+                        hdc,
+                        &vr,
+                        &fmt_val(kind, i, vals[i]),
+                        s.ink,
+                        g.font_sm,
+                        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                    );
+                    y += (34.0 * k) as i32;
+                }
+                let bh = Tokens::new(k).ctrl_h();
+                let by = dr.bottom - (14.0 * k) as i32 - bh;
+                let bw = (74.0 * k) as i32;
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: dr.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32,
+                        top: by,
+                        right: dr.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32,
+                        bottom: by + bh,
+                    },
+                    D_OK,
+                    "确定",
+                );
+                dlg_btn(
+                    hdc,
+                    &mut g,
+                    s,
+                    RECT {
+                        left: dr.right - (16.0 * k) as i32 - bw,
+                        top: by,
+                        right: dr.right - (16.0 * k) as i32,
+                        bottom: by + bh,
+                    },
+                    D_CANCEL,
+                    "取消",
+                );
             }
-            let cb = RECT { left: dr.left + (18.0 * k) as i32, top: y + (4.0 * k) as i32, right: dr.left + (36.0 * k) as i32, bottom: y + (22.0 * k) as i32 };
-            fill(hdc, &cb, s.canvas);
-            frame(hdc, &cb, s.line);
-            if keep {
-                fill(hdc, &cb, s.acc);
-                glyph(hdc, g.font_sm, &cb, "✓", s.accent(AccentRole::OnAccent));
-            }
-            txt(hdc, &RECT { left: cb.right + (8.0 * k) as i32, top: y, right: dr.right - (18.0 * k) as i32, bottom: y + (26.0 * k) as i32 }, "保持纵横比(M)", s.ink, g.font_sm, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            g.dlg_ui.add_front(D_KEEP, crate::ui::control::Role::Checkbox, crate::ui::control::Variant::Plain, RECT { left: cb.left - (4.0 * k) as i32, top: y, right: dr.left + (140.0 * k) as i32, bottom: y + (26.0 * k) as i32 }, crate::ui::control::State::default());
-            let bh = Tokens::new(k).ctrl_h();
-            let by = dr.bottom - (14.0 * k) as i32 - bh;
-            let bw = (74.0 * k) as i32;
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32, top: by, right: dr.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32, bottom: by + bh }, D_OK, "确定");
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw, top: by, right: dr.right - (16.0 * k) as i32, bottom: by + bh }, D_CANCEL, "取消");
-        } else {
-            let labels = kind.labels();
-            let ranges = kind.ranges();
-            let mut y = tb.bottom + (12.0 * k) as i32;
-            for (i, label) in labels.iter().enumerate() {
-                let (lo, hi) = ranges.get(i).copied().unwrap_or((0.0, 100.0));
-                let row = RECT { left: dr.left + (18.0 * k) as i32, top: y, right: dr.right - (18.0 * k) as i32, bottom: y + (26.0 * k) as i32 };
-                let lr = RECT { left: row.left, top: row.top, right: row.left + (86.0 * k) as i32, bottom: row.bottom };
-                txt(hdc, &lr, label, s.ink, g.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                let vr = RECT { left: row.right - (60.0 * k) as i32, top: row.top, right: row.right, bottom: row.bottom };
-                let tr = RECT { left: lr.right + (10.0 * k) as i32, top: row.top, right: vr.left - (10.0 * k) as i32, bottom: row.bottom };
-                dlg_slider(hdc, s, k, &tr, vals[i], lo, hi);
-                // 命中登记轨道那一段的横向范围、整行高（不是 6 像素的细轨道）：
-                // 横向必须和画出来的轨道一模一样，不然头的位置和他拖出来的值对不上。
-                g.dlg_ui.add_front(D_SLIDER + i, crate::ui::control::Role::Slider, crate::ui::control::Variant::Plain, RECT { left: tr.left, top: row.top, right: tr.right, bottom: row.bottom }, crate::ui::control::State::default());
-                txt(hdc, &vr, &fmt_val(kind, i, vals[i]), s.ink, g.font_sm, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-                y += (34.0 * k) as i32;
-            }
-            let bh = Tokens::new(k).ctrl_h();
-            let by = dr.bottom - (14.0 * k) as i32 - bh;
-            let bw = (74.0 * k) as i32;
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32, top: by, right: dr.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32, bottom: by + bh }, D_OK, "确定");
-            dlg_btn(hdc, &mut g, s, RECT { left: dr.right - (16.0 * k) as i32 - bw, top: by, right: dr.right - (16.0 * k) as i32, bottom: by + bh }, D_CANCEL, "取消");
-        }
         });
+        g.dlg_frost = dlg_frost;
     }
     // 名字气泡最后画：工具条的气泡要压在栏、画布、对话框之上（那几处都已画完）。
     g.hover_zoom.draw_tip(hdc);
     let _ = hwnd;
 }
 
-/// 框里的一根滑块：一条细轨道 + 从左边铺到头的那一截 + 一枚压在轨道正中的小圆头。
+/// 底坞的「参数条」那一态：就画在 `bar` 这同一条矩形里，替代功能键。
+/// 布局从左到右：功能名 | ← 返回 | 参数单元×N | 取消 确定。四块之间各一道竖分割线，
+/// 线落在块间距正中、两侧各留「底坞图标间距」，到线等距。全部控件登记到
+/// `g.dlg_ui`，命中/拖动沿用对话框那一套 id（D_BACK / D_SLIDER+i / D_OK / D_CANCEL …）。
+/// 这一条压在墙上、不采样图，所以实时预览刷图时它不必跟着重算磨砂。
+unsafe fn paint_dock_param(
+    hdc: HDC,
+    g: &mut Ed,
+    l: &Lay,
+    s: theme::Skin,
+    th: &Theme,
+    k: f64,
+    bar_r: RECT,
+) {
+    let tk = Tokens::new(k);
+    let Some(d) = g.dlg.as_ref() else { return };
+    let (kind, vals, focus, buf, keep) = (d.kind, d.vals, d.focus, d.buf.clone(), d.keep);
+    let dim = theme::mix(s.ink, s.canvas, 0.45);
+    let bh = tk.ctrl_h().min(bar_r.bottom - bar_r.top - (6.0 * k).round() as i32);
+    let by = bar_r.top + (bar_r.bottom - bar_r.top - bh) / 2;
+    let pad = (10.0 * k).round() as i32;
+    // 全条只有一种空隙 U：两物件之间就是 U；若中间夹一条分隔线，线也算一个物件，
+    // 于是「物件 A — U — 线(1px) — U — 物件 B」。按钮之间、滑块之间没有线，直接 U。
+    // U 取底坞图标到分隔条的目测距离量级（盒子内衬≈11 + 线旁空≈5）。
+    let u = (16.0 * k).round().max(1.0) as i32;
+    let sepw = 1i32; // 分隔线自身占的宽度
+    // 返回按钮盒子与底坞工具键同一档：item_side 方形，图标边长只由 g.icon 决定，
+    // 和外面那排工具图标一样大、同样受皮肤「图标尺寸」设置控制。
+    let back_side = tk.item_side();
+    let back_y = bar_r.top + (bar_r.bottom - bar_r.top - back_side) / 2;
+    let disz = tk.icon_fit(back_side);
+    // 图标在盒子四周留白，可见图标边缘比盒边缩进 back_inner。要让可见边缘到分隔线
+    // 仍是 h，盒子就得多吃进 back_inner——这就是"把图标空量算进去"。
+    let back_inner = (back_side - disz) / 2;
+
+    // 整条内容（功能名 | ← 返回 | 参数 | 取消/确定）当成**一组居中**摆放。
+    // 功能名按文字实际宽度取，右边不再留空。
+    let name_w = text_w(hdc, kind.title(), g.font_b).max((20.0 * k).round() as i32);
+    let btn_w = (62.0 * k).round() as i32;
+
+    // 参数段宽度：滑块类按 HTML 的固定单元（150 宽 + 20 间距）；
+    // 「调整大小」是两个「标签 + 输入框」再加一枚保持比例勾选，宽度同样写死。
+    let labels = kind.labels();
+    let ranges = kind.ranges();
+    let n = labels.len().max(1);
+    let unit_w = (150.0 * k).round() as i32;
+    let ugap = u; // 滑块到滑块的间距 = 统一间距 u
+    let field_w = (90.0 * k).round() as i32;
+    let lab_w = (16.0 * k).round() as i32;
+    let keep_txt_w = (72.0 * k).round() as i32;
+    let want_w = if kind == PK::Resize {
+        2 * (lab_w + (4.0 * k) as i32 + field_w) + u + lab_w + keep_txt_w
+    } else {
+        unit_w * n as i32 + ugap * (n as i32 - 1)
+    };
+    let bar_w = bar_r.right - bar_r.left;
+    // 从左到右的空隙：名→线 u、线→图标 u、图标→线 u、线→参数 u、参数→线 u、
+    // 线→按钮 u、两按钮之间 u（无线）：共 7 段 u + 3 条线。每处目测都是同一个 u。
+    let fixed_w = name_w + disz + btn_w * 2 + u * 7 + sepw * 3;
+    // 窗口窄到放不下才收参数段，保底每个单元 40 设计像素还点得着。
+    let params_w = want_w.min((bar_w - pad * 2 - fixed_w).max((40.0 * k) as i32));
+    let total = fixed_w + params_w;
+    let mut x = bar_r.left + ((bar_w - total) / 2).max(pad);
+
+    // 功能名：放在最左（返回图标的左边），按文字实际宽度，右边紧贴空当。
+    let nr = RECT { left: x, top: by, right: x + name_w, bottom: by + bh };
+    txt(
+        hdc, &nr, kind.title(), s.ink, g.font_b, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+    );
+    // 名 → u → 线 → u → 返回图标可见边；盒子再往外扩 back_inner（把图标空量算进去）。
+    let sep1_x = nr.right + u;
+    let back_vis_l = sep1_x + sepw + u;
+    let bx = back_vis_l - back_inner;
+
+    // ← 返回：和取消同义（丢弃预览、退回工具键）。画法与底坞工具键**完全同一套**：
+    // 盒子取 item_side 方形、图标边长只由 g.icon 决定，和外面那排工具图标一样大。
+    // 指示状态走 `iconzoom`（悬停放大 + 头顶名字），图标走同一支矢量笔。
+    let back = RECT { left: bx, top: back_y, right: bx + back_side, bottom: back_y + back_side };
+    // **先登记、再问悬停**，顺序和底坞工具键完全一致（`add_front` → `hot_at`）。
+    // 反过来的话 `hot_at` 在这一帧的空表里找不到它，hover 永远落不上，
+    // 图标颜色就永远停在常态——这就是"返回按钮不变色"的根子。
+    g.dlg_ui.add_front(
+        D_BACK,
+        crate::ui::control::Role::IconButton,
+        crate::ui::control::Variant::Ghost,
+        back,
+        crate::ui::control::State::default(),
+    );
+    {
+        let bhot = hot_at(&mut g.dlg_ui, D_BACK, g.pt)
+            || g.zoom_pin == crate::iconzoom::key(crate::iconzoom::GRP_ETOOL, D_BACK as u64);
+        let dpane = crate::glass::pal(&s).pane;
+        let iic = icon_ink(
+            &s,
+            crate::ui::control::State {
+                hover: bhot,
+                ..Default::default()
+            }
+            .fill(),
+            dpane,
+        );
+        let (gx, gy, gw, gh) = crate::iconzoom::hook(
+            &mut g.hover_zoom,
+            hdc,
+            &s,
+            crate::iconzoom::GRP_ETOOL,
+            D_BACK as u64,
+            (
+                back.left + (back_side - disz) / 2,
+                back_y + (back_side - disz) / 2,
+                disz,
+            ),
+            "返回",
+            g.bar_font,
+            k,
+            crate::iconzoom::Side::Above,
+            &l.client,
+            bhot,
+        );
+        g.hover_zoom
+            .hit_box(crate::iconzoom::key(crate::iconzoom::GRP_ETOOL, D_BACK as u64), back);
+        icon_box(hdc, 21, gx, gy, gw, gh, dpane, iic);
+    }
+    // 图标可见右边 → u → 线 → u → 参数段左缘。
+    let sep2_x = back_vis_l + disz + u;
+    x = sep2_x + sepw + u;
+
+    // 参数段就占 `params_w` 这一截，右边紧接「取消 / 确定」——中间不再拉长。
+    let params_x = x;
+    let params_right = params_x + params_w;
+
+    if kind == PK::Resize {
+        // 调整大小：两个输入框 + 保持纵横比，横排在这一条里（宽度固定，见上面 want_w）。
+        for (i, label) in ["宽", "高"].iter().enumerate() {
+            let lr = RECT { left: x, top: by, right: x + lab_w, bottom: by + bh };
+            txt(hdc, &lr, label, dim, g.font_sm, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            let fr = RECT {
+                left: lr.right + (4.0 * k).round() as i32,
+                top: by,
+                right: lr.right + (4.0 * k).round() as i32 + field_w,
+                bottom: by + bh,
+            };
+            let st = crate::ui::control::State { focus: focus == i, ..Default::default() };
+            crate::ui::field::paint(hdc, &tk, &s, &fr, &st);
+            let shown = if focus == i { buf.clone() } else { format!("{:.0}", vals[i]) };
+            txt(hdc, &fr, &shown, s.ink, g.font_sm, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            if focus == i && g.caret_on {
+                let tw = text_w(hdc, &shown, g.font_sm);
+                let cx = fr.left + (fr.right - fr.left + tw) / 2;
+                let cr = RECT {
+                    left: cx,
+                    top: fr.top + (5.0 * k) as i32,
+                    right: cx + (2.0 * k).max(1.0) as i32,
+                    bottom: fr.bottom - (5.0 * k) as i32,
+                };
+                fill(hdc, &cr, s.ink);
+            }
+            g.dlg_ui.add_front(
+                if i == 0 { D_FW } else { D_FH },
+                crate::ui::control::Role::Input,
+                crate::ui::control::Variant::Plain,
+                fr,
+                crate::ui::control::State::default(),
+            );
+            x = fr.right + u;
+        }
+        // 保持纵横比勾选。
+        let cb = RECT {
+            left: x,
+            top: by + (bh - (16.0 * k) as i32) / 2,
+            right: x + (16.0 * k) as i32,
+            bottom: by + (bh + (16.0 * k) as i32) / 2,
+        };
+        fill(hdc, &cb, s.canvas);
+        frame(hdc, &cb, s.line);
+        if keep {
+            fill(hdc, &cb, s.acc);
+            glyph(
+                hdc,
+                g.font_sm,
+                &cb,
+                "✓",
+                s.accent(crate::ui::palette::AccentRole::OnAccent),
+            );
+        }
+        let kl = RECT {
+            left: cb.left,
+            top: by,
+            right: (cb.left + lab_w + keep_txt_w).min(params_right),
+            bottom: by + bh,
+        };
+        txt(hdc, &kl, " 保持比例", s.ink, g.font_sm, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        g.dlg_ui.add_front(
+            D_KEEP,
+            crate::ui::control::Role::Checkbox,
+            crate::ui::control::Variant::Plain,
+            kl,
+            crate::ui::control::State::default(),
+        );
+    } else {
+        // 滑块参数：每个单元固定 150 设计像素、间距 20（宽度见上面 want_w）。
+        // 只有窗口窄到放不下才会小于这个值，那时按剩余宽度等比缩单元、间距减半。
+        let (uw, ug) = if params_w >= want_w {
+            (unit_w, ugap)
+        } else {
+            let half = (ugap / 2).max((4.0 * k) as i32);
+            let w = ((params_w - half * (n as i32 - 1)) / n as i32).max((40.0 * k) as i32);
+            (w, half)
+        };
+        let used = uw * n as i32 + ug * (n as i32 - 1);
+        let group_x = params_x + (params_w - used).max(0) / 2;
+        let lab_h = (14.0 * k).round() as i32;
+        let row_gap = (7.0 * k).round() as i32;
+        let track_h = (5.0 * k).round().max(3.0) as i32;
+        let val_w = (44.0 * k).round() as i32;
+        for (i, label) in labels.iter().enumerate() {
+            let cx0 = group_x + (uw + ug) * i as i32;
+            let cx1 = cx0 + uw;
+            let (lo, hi) = ranges.get(i).copied().unwrap_or((0.0, 100.0));
+            // 上排：标签（左，次文色）+ 数值（右，正文色），HTML .urow
+            txt(
+                hdc,
+                &RECT { left: cx0, top: by, right: cx1 - val_w, bottom: by + lab_h },
+                label, s.ink_dim, g.font_sm, DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            txt(
+                hdc,
+                &RECT { left: cx1 - val_w, top: by, right: cx1, bottom: by + lab_h },
+                &fmt_val(kind, i, vals[i]), s.ink, g.font_sm, DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
+            // 下排：5px 轨道（HTML .utrack），上排下缘再让 7px。
+            let ty = by + lab_h + row_gap;
+            let tr = RECT { left: cx0, top: ty, right: cx1, bottom: ty + track_h };
+            dock_slider(hdc, s, k, &tr, vals[i], lo, hi);
+            // 命中矩形左右和轨道一致（slider_at 按它算取值），整行高都好按。
+            g.dlg_ui.add_front(
+                D_SLIDER + i,
+                crate::ui::control::Role::Slider,
+                crate::ui::control::Variant::Plain,
+                RECT { left: cx0, top: by, right: cx1, bottom: by + bh },
+                crate::ui::control::State::default(),
+            );
+        }
+    }
+
+    // 三道竖分割线：**直接复用底坞工具键那一套**——同一个 `vline`、
+    // 同一支取色 `pal.tint(pane, 0.14)`、同一段高度（上下各缩 4 设计像素）。
+    // 线也是个物件：两侧各留一个完整的 u（线本身 1px），所以可见边到线 = u。
+    let dpal = crate::glass::pal(&s);
+    let sep_line = dpal.tint(dpal.pane, 0.14);
+    let sy0 = bar_r.top + (4.0 * k) as i32;
+    let sy1 = bar_r.bottom - (4.0 * k) as i32;
+    vline(hdc, sep1_x, sy0, sy1, sep_line);   // 功能名 ↔ 返回
+    vline(hdc, sep2_x, sy0, sy1, sep_line);   // 返回 ↔ 参数
+    let sep3_x = params_right + u;
+    vline(hdc, sep3_x, sy0, sy1, sep_line);   // 参数 ↔ 按钮
+
+    // 取消 / 确定：参数 → u → 线 → u → 按钮，两按钮之间直接空 u。
+    let ax = sep3_x + sepw + u;
+    let cancel = RECT { left: ax, top: by, right: ax + btn_w, bottom: by + bh };
+    let ok = RECT {
+        left: cancel.right + u,
+        top: by,
+        right: cancel.right + u + btn_w,
+        bottom: by + bh,
+    };
+    dlg_btn(hdc, g, s, cancel, D_CANCEL, "取消");
+    dlg_btn(hdc, g, s, ok, D_OK, "确定");
+    let _ = (l, th);
+}
+
+/// 底坞参数条上的滑块——照 `design/edit_bottom_panel_options.html` 的 .utrack 画：
+/// 轨道 = field 实底 + line 描边 + 4px 圆角；走过段 = 主题色；圆头 = 正文色面 +
+/// 主题色 2px 描边。和软件通用滑条（`dlg_slider`）是两套，别互相替换：
+/// 通用那支走的是 hair 边 / 胶囊头，和设计稿的细轨圆头不是一个样子。
+/// 配色全走皮肤槽，换肤跟随。
+unsafe fn dock_slider(hdc: HDC, s: theme::Skin, k: f64, r: &RECT, v: f64, lo: f64, hi: f64) {
+    let field = if s.field != 0 { s.field } else { s.canvas };
+    let edge = if s.line_ctl != 0 { s.line_ctl } else { s.line };
+    let rad = (4.0 * k).round().max(1.0) as i32;
+    let frac = crate::ui::kit::slider_frac(v, lo, hi);
+    let tw = r.right - r.left;
+    let head_x = r.left + ((tw.saturating_sub(1)) as f64 * frac).round() as i32;
+
+    // 轨道 = field 实底 + 1px 边，**两样都走覆盖率光栅器**（`fill_round` /
+    // `stroke_round`，和玻璃、按钮同一支）。以前这里用 `ring` + GDI `Ellipse`：
+    // 细轨上套两圈边太厚，圆头是硬边圆弧，一圈阶梯——"锯齿"就是这么来的。
+    glass::fill_round(hdc, r, rad, rad, field, 255);
+    glass::stroke_round(hdc, r, rad, edge, 1, 255);
+    // 走过段：裁在描边内圈里（内缩 1px、圆角同步减 1），端头才不会戳出轨道边。
+    if head_x > r.left + 1 {
+        let fr = RECT {
+            left: r.left + 1,
+            top: r.top + 1,
+            right: head_x.min(r.right - 1),
+            bottom: r.bottom - 1,
+        };
+        if fr.right > fr.left && fr.bottom > fr.top {
+            let ir = (rad - 1).max(0);
+            glass::fill_round(hdc, &fr, ir, ir, s.acc, 255);
+        }
+    }
+    // 圆头：直径 13 设计像素，正文色面 + 主题色 2px 描边（HTML .utrack b）。
+    // 画法也走覆盖率：先铺主题色整圆，再嵌一枚内缩的正文色圆当"面"，
+    // 两枚圆一起反走样，缩放看也顺——不再用 GDI 的 `Ellipse` 画硬边圈。
+    let d = (13.0 * k).round().max(5.0) as i32;
+    let pen_w = ((2.0 * k).round() as i32).max(1);
+    let cx = head_x;
+    let cy = (r.top + r.bottom) / 2;
+    let er = RECT {
+        left: cx - d / 2,
+        top: cy - d / 2,
+        right: cx - d / 2 + d,
+        bottom: cy - d / 2 + d,
+    };
+    let orr = d / 2;
+    glass::fill_round(hdc, &er, orr, orr, s.acc, 255);
+    let ir = RECT {
+        left: er.left + pen_w,
+        top: er.top + pen_w,
+        right: er.right - pen_w,
+        bottom: er.bottom - pen_w,
+    };
+    if ir.right > ir.left && ir.bottom > ir.top {
+        let irc = ((ir.right - ir.left) / 2).max(0);
+        glass::fill_round(hdc, &ir, irc, irc, s.ink, 255);
+    }
+}
+
+/// 框里的一根滑块（浮层对话框用）：一条细轨道 + 从左边铺到头的那一截 + 一枚胶囊头。
 /// 值按 lo..hi 归一化，头压在轨道两端就是那两个极值。
 unsafe fn dlg_slider(hdc: HDC, s: theme::Skin, k: f64, r: &RECT, v: f64, lo: f64, hi: f64) {
     // 滑条唯一实现：与主窗对话框、转换页同一套轨道/胶囊头/走过段。
@@ -2534,7 +4024,8 @@ unsafe fn dlg_btn(hdc: HDC, g: &mut Ed, s: theme::Skin, r: RECT, id: usize, labe
     let tk = Tokens::new(g.scale);
     let (r, st, variant) =
         crate::ui::kit::action_button(hdc, &tk, &s, r, label, true, g.font_b, s.popup, g.pt);
-    g.dlg_ui.add_front(id, crate::ui::control::Role::Button, variant, r, st);
+    g.dlg_ui
+        .add_front(id, crate::ui::control::Role::Button, variant, r, st);
 }
 
 unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
@@ -2572,7 +4063,8 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         do_command(hwnd, M_ABOUT);
         return;
     }
-    // 对话框优先
+    // 对话框优先。参数框（docked）的控件只在底坞那一条，点在画布上不该被它吞掉：
+    // 这里命中控件照旧处理，没命中就放到下面的画布分支，调参数时也能按住图拖着看。
     if g.dlg.is_some() {
         let hit = g.dlg_ui.id_at(x, y);
         if let Some(id) = hit {
@@ -2622,10 +4114,14 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             let _ = InvalidateRect(Some(hwnd), None, false);
             return;
         }
-        drop(g);
-        finalize_pick(hwnd);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        return;
+        // 只有真·模态框（退出询问/选择器/关于）才吞掉框外的按下；
+        // 参数框是 docked 的，落空就让画布接着收，拖图平移照常走。
+        if g.dlg.as_ref().is_some_and(|d| !d.kind.docked()) {
+            drop(g);
+            finalize_pick(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            return;
+        }
     }
     // 工具条下拉（旋转/翻转选方向）
     if g.tb_open.is_some() {
@@ -2674,7 +4170,14 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             }
             T_MAX => {
                 drop(g);
-                let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                let _ = ShowWindow(
+                    hwnd,
+                    if IsZoomed(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
             }
             T_CLOSE => {
                 drop(g);
@@ -2732,8 +4235,14 @@ fn clamp_pan(g: &mut Ed, canvas: RECT) {
     let ih = (g.ih as f64 * z) as i32;
     let cw = canvas.right - canvas.left;
     let ch = canvas.bottom - canvas.top;
-    g.pan.0 = g.pan.0.clamp(-((iw - cw) / 2).max(0), ((iw - cw) / 2).max(0));
-    g.pan.1 = g.pan.1.clamp(-((ih - ch) / 2).max(0), ((ih - ch) / 2).max(0));
+    g.pan.0 = g
+        .pan
+        .0
+        .clamp(-((iw - cw) / 2).max(0), ((iw - cw) / 2).max(0));
+    g.pan.1 = g
+        .pan
+        .1
+        .clamp(-((ih - ch) / 2).max(0), ((ih - ch) / 2).max(0));
 }
 
 fn sync_resize(d: &mut Dlg, edited: usize) {
@@ -2752,14 +4261,18 @@ fn slider_at(g: &Ed, i: usize) -> Option<f64> {
     let d = g.dlg.as_ref()?;
     let (lo, hi) = d.kind.ranges().get(i).copied()?;
     let st = d.kind.steps().get(i).copied().unwrap_or(1.0);
-    let r = g.dlg_ui.find(D_SLIDER + i).map(|k| g.dlg_ui.controls[k].rect)?;
+    let r = g
+        .dlg_ui
+        .find(D_SLIDER + i)
+        .map(|k| g.dlg_ui.controls[k].rect)?;
     let t = ((g.pt.0 - r.left) as f64 / (r.right - r.left).max(1) as f64).clamp(0.0, 1.0);
     let raw = lo + t * (hi - lo);
     Some(((raw / st).round() * st).clamp(lo.min(hi), lo.max(hi)))
 }
 
-/// 把第 i 行按鼠标位置落值。逐像素那几页顺手把效果算到屏上给他看，重活留到松手那一下。
-unsafe fn slide_to(g: &mut Ed, i: usize) {
+/// 把第 i 行按鼠标位置落值。预览走后台线：这里只落值和快照，立刻返回，
+/// 算图在 worker，算完自己贴屏——拖一路都是跟手的。
+unsafe fn slide_to(hwnd: HWND, g: &mut Ed, i: usize) {
     let live = g.dlg.as_ref().map(|d| d.kind.live()).unwrap_or(false);
     let Some(v) = slider_at(g, i) else { return };
     {
@@ -2771,7 +4284,7 @@ unsafe fn slide_to(g: &mut Ed, i: usize) {
         d.focus = usize::MAX;
     }
     if live {
-        preview(g);
+        preview_async(hwnd, g);
     }
 }
 
@@ -2792,12 +4305,13 @@ unsafe fn caret_stop(g: &mut Ed) {
 
 unsafe fn handle_dlg(hwnd: HWND, g: &mut Ed, id: usize) {
     match id {
-        D_CLOSE | D_CANCEL | D_STAY => {
+        D_CLOSE | D_CANCEL | D_STAY | D_BACK => {
             close_dlg(g);
             caret_stop(g);
         }
         D_OK => {
             g.dlg_drag = None;
+            dlg_frost_drop(g);
             g.row_drag = None;
             if let Some(d) = g.dlg.take() {
                 if d.kind == PK::About {
@@ -2809,7 +4323,7 @@ unsafe fn handle_dlg(hwnd: HWND, g: &mut Ed, id: usize) {
             caret_stop(g);
         }
         id if (D_SLIDER..=D_SLIDER + 2).contains(&id) => {
-            slide_to(g, id - D_SLIDER);
+            slide_to(hwnd, g, id - D_SLIDER);
         }
         D_FW | D_FH => {
             if let Some(d) = g.dlg.as_mut() {
@@ -2853,8 +4367,15 @@ fn start_vanim(hwnd: HWND) {
     let tag = VAN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let hwnd = HWND(h as *mut core::ffi::c_void);
+        // 切底坞那一拍的 dt 必须按**真实经过时间**算：这一拍末尾会整窗重画，
+        // 大图（降采样预览）重画一趟远不止 16ms，写死 0.016 会把 0.12s 的
+        // 切换拖成近一秒。钳在 [16ms,50ms]，既不因卡一拍跳过动画，也不被拖长。
+        let mut last = std::time::Instant::now();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(16));
+            let now = std::time::Instant::now();
+            let swap_dt = (now - last).as_secs_f64().clamp(0.016, 0.05);
+            last = now;
             if VAN_GEN.load(Ordering::SeqCst) != tag {
                 return;
             }
@@ -2868,6 +4389,11 @@ fn start_vanim(hwnd: HWND) {
                 // 一次解引用再按字段借：&mut 透过 MutexGuard 每次都是重借整个 guard，
                 // 四行并排写会被判成"同一对象借两次"。
                 let e = &mut *g;
+                // 拖着浮层时整条补间节拍冻结：这一拍只推进时间会让条/栏每 16ms 整窗
+                // 重画一次，和拖动抢帧，看着就是一跳一跳的。松手后节拍自然会接着走。
+                if e.dlg_drag.is_some() {
+                    continue;
+                }
                 for (slot, on, dur) in [
                     (&mut e.bar_t, in_bar, crate::anim::MOTION),
                     (&mut e.rail_t, in_rail, MOTION),
@@ -2878,6 +4404,14 @@ fn start_vanim(hwnd: HWND) {
                         *slot = nt;
                         alive = true;
                     }
+                }
+                // 底坞「功能键 ↔ 参数条」切换：目标由当前是否开着 docked 参数决定。
+                // 时长 0.12s（比原先 0.24 快一倍），dt 用真实经过时间，卡帧也按时走完。
+                let swap_on = e.dlg.as_ref().is_some_and(|d| d.kind.docked());
+                let nt = step_t(e.bar_swap, swap_on, swap_dt, 0.12);
+                if nt != e.bar_swap {
+                    e.bar_swap = nt;
+                    alive = true;
                 }
                 // 字标波浪：固定时长的单向时间线，一拍 16ms 往前推。推完这一拍画回
                 // 静止态并摘掉记号；指针还压着也不再重播（稿子里只跳一轮）。
@@ -2915,12 +4449,13 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     g.pt = (x, y);
     // 选择器浮层：悬停高亮和拉框都只认它自己那张命中表，底下画布一并不跟。
     if g.dlg_drag.is_none() {
-        if let Some((rect, top, k)) = g
-            .dlg
-            .as_ref()
-            .filter(|d| d.kind == PK::Pick)
-            .map(|d| (d.rect, d.rect.top + crate::refwin::glass_strip(&g.th).h, g.scale))
-        {
+        if let Some((rect, top, k)) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick).map(|d| {
+            (
+                d.rect,
+                d.rect.top + crate::refwin::glass_strip(&g.th).h,
+                g.scale,
+            )
+        }) {
             let redraw = match g.pick.as_mut() {
                 Some(p) if p.dragging() => {
                     let _ = p.drag_move(rect, top, k, x, y);
@@ -2943,8 +4478,13 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         start_vanim(hwnd);
     }
     let mut dirty = old != g.pt;
+    // 拖着浮层这一帧要刷的那一块：旧框 ∪ 新框，四周再放一圈影子。整窗不碰——
+    // 拖动发涩就是每一下都回整窗重画（大图要重缩、壳要重算磨砂）。
+    let mut panel: Option<RECT> = None;
     if let Some((sx, sy, px, py)) = g.drag_pan {
-        g.pan = (px + x - sx, py + y - sy);
+        // 上下按用户实际手感反向：鼠标往上（y 减小）图跟着往上（pan.1 增大）。
+        // 左右保持原样。
+        g.pan = (px + x - sx, py - (y - sy));
         let l = lay(client(hwnd), &g);
         clamp_pan(&mut g, l.canvas);
         dirty = true;
@@ -2952,24 +4492,43 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     if let Some((ox, oy)) = g.dlg_drag {
         let rc = client(hwnd);
         let keep = (90.0 * g.scale) as i32;
+        // 影外扩和主窗 `browse.rs::shadow_off` 同一条规矩：影位图最外 8 物理像素
+        // 线性收 0，但 AlphaBlend 的半像素落点可能让最后一点灰纱压在脏区边上——
+        // 边界上少刷一像素，旧影就沿那条边留一道直角线（看着就是一圈方块）。
+        // 多兜 4 设计像素，代价可忽略。
+        let reach = crate::glass::shadow_reach(g.scale) + (4.0 * g.scale).round() as i32;
         if let Some(d) = g.dlg.as_mut() {
             let (w, h) = (d.rect.right - d.rect.left, d.rect.bottom - d.rect.top);
             // 至少留一小截在客户区里，别一路拖到找不回来
             let nx = (x - ox).clamp(rc.left - w + keep, rc.right - keep);
             let ny = (y - oy).clamp(rc.top, rc.bottom - keep);
-            d.rect = RECT { left: nx, top: ny, right: nx + w, bottom: ny + h };
+            // 顶到边上还在推：位置一动没动，这种移动一笔都不许画。
+            if nx != d.rect.left || ny != d.rect.top {
+                panel = Some(RECT {
+                    left: d.rect.left.min(nx) - reach,
+                    top: d.rect.top.min(ny) - reach,
+                    right: d.rect.right.max(nx + w) + reach,
+                    bottom: d.rect.bottom.max(ny + h) + reach,
+                });
+                d.rect = RECT {
+                    left: nx,
+                    top: ny,
+                    right: nx + w,
+                    bottom: ny + h,
+                };
+            }
         }
-        dirty = true;
+        dirty = panel.is_none();
     }
     // 选择器那几格是真子窗口：框一挪就得跟着挪（不挪会留在旧位置上）。
     if g.dlg_drag.is_some() && g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick) {
         drop(g);
         place_pick_edits(hwnd);
-        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = InvalidateRect(Some(hwnd), panel.as_ref().map(|r| r as *const RECT), false);
         return;
     }
     if let Some(i) = g.row_drag {
-        slide_to(&mut g, i);
+        slide_to(hwnd, &mut g, i);
         dirty = true;
     }
     if let Some((sx, sy)) = g.crop_seed {
@@ -3019,10 +4578,13 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     }
     // 跟手的几档（磁吸/倾斜/橡皮筋）：指针在同一枚上挪动也要重画，图标才跟得住；
     // 橡皮筋按住拖动时悬停目标可能已经滑出命中区，手里揪着的那枚也算。
-    if crate::iconzoom::tracks_pt()
-        && (zk != crate::iconzoom::NONE || g.hover_zoom.dragging())
-    {
+    if crate::iconzoom::tracks_pt() && (zk != crate::iconzoom::NONE || g.hover_zoom.dragging()) {
         dirty = true;
+    }
+    // 拖动浮层这一帧只刷浮层走过的那条带：其它层（地面、大图、三块栏）都还在原地。
+    if let Some(r) = panel {
+        let _ = InvalidateRect(Some(hwnd), Some(&r as *const RECT), false);
+        return;
     }
     if dirty {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3052,14 +4614,21 @@ unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
         let _ = ReleaseCapture();
     }
     if g.dlg_drag.take().is_some() {
+        // 松手这一帧起回到"现抓底"那套：糊影作废，整窗重画把磨砂还原。
+        dlg_frost_drop(&mut g);
         let _ = ReleaseCapture();
+        // 拖动期间冻结的补间这一下接着走：指针已经从标题条上下来，条要回位。
+        start_vanim(hwnd);
+        // 松手补一整帧：拖的那几帧只刷了浮层走过的带子，浮层落定这一下再整扇对一遍，
+        // 顺手把离屏缓冲里带外那块也重新画齐（下一帧若只动一小块才不会有旧像素）。
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
     if g.row_drag.take().is_some() {
         let _ = ReleaseCapture();
-        // 模糊/锐化/旋转这几页拖的一路不算，松手这一下算一次给他看
+        // 松手把最终值补一帧预览（走后台线，不堵消息循环）
         let live = g.dlg.as_ref().map(|d| d.kind.live()).unwrap_or(true);
         if !live {
-            preview(&mut g);
+            preview_async(hwnd, &g);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
@@ -3077,11 +4646,19 @@ unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
 unsafe fn on_mouse_double(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
     // 选择器里的双击：文件夹进去、文件直接接受。
-    if let Some(rect) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick).map(|d| d.rect) {
+    if let Some(rect) = g
+        .dlg
+        .as_ref()
+        .filter(|d| d.kind == PK::Pick)
+        .map(|d| d.rect)
+    {
         if over(&rect, x, y) {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            let hit = g.dlg_ui.id_at(x, y).filter(|id| *id >= crate::pick::ID_BASE);
+            let hit = g
+                .dlg_ui
+                .id_at(x, y)
+                .filter(|id| *id >= crate::pick::ID_BASE);
             drop(g);
             if let Some(id) = hit {
                 pick_do(hwnd, move |p, rect, top, k| {
@@ -3094,7 +4671,12 @@ unsafe fn on_mouse_double(hwnd: HWND, x: i32, y: i32) {
     let l = lay(client(hwnd), &g);
     let inside = g.crop.map(|(x0, y0, x1, y1)| {
         over(
-            &RECT { left: x0.min(x1), top: y0.min(y1), right: x0.max(x1), bottom: y0.max(y1) },
+            &RECT {
+                left: x0.min(x1),
+                top: y0.min(y1),
+                right: x0.max(x1),
+                bottom: y0.max(y1),
+            },
             x,
             y,
         )
@@ -3142,7 +4724,11 @@ unsafe fn on_mouse_right(hwnd: HWND, x: i32, y: i32) {
 
 unsafe fn on_char(hwnd: HWND, ch: u32) {
     let mut g = ed().lock().unwrap();
-    let editing = g.dlg.as_ref().map(|d| d.kind == PK::Resize && d.focus <= 1).unwrap_or(false);
+    let editing = g
+        .dlg
+        .as_ref()
+        .map(|d| d.kind == PK::Resize && d.focus <= 1)
+        .unwrap_or(false);
     if !editing {
         return;
     }
@@ -3188,11 +4774,16 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
     // Esc 一还原就把旧图挂在新路径上；Ctrl+S 会把没提交的预览态写盘。
     let (dlg_open, picking) = {
         let g = ed().lock().unwrap();
-        (g.dlg.is_some(), g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick))
+        (
+            g.dlg.is_some(),
+            g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick),
+        )
     };
     // 选择器：Esc/Enter/方向键/退格/F2 都归它自己判（在框里打字走原生 EDIT，不经过这里）。
     if picking {
-        pick_do(hwnd, move |p, rect, top, k| p.key(rect, top, k, vk, ctrl, shift));
+        pick_do(hwnd, move |p, rect, top, k| {
+            p.key(rect, top, k, vk, ctrl, shift)
+        });
         return;
     }
     if dlg_open && !matches!(vk, 0x1B | 0x0D) {
@@ -3264,21 +4855,30 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
 unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
     let mut g = ed().lock().unwrap();
     // 选择器浮层是模态的：滚轮落在里面交给自己那几条列表，落在外面也不滚背后的图。
-    if let Some((rect, top, k)) = g
-        .dlg
-        .as_ref()
-        .filter(|d| d.kind == PK::Pick)
-        .map(|d| (d.rect, d.rect.top + crate::refwin::glass_strip(&g.th).h, g.scale))
-    {
-        let changed = over(&rect, x, y) && g.pick.as_mut().is_some_and(|p| p.wheel(rect, top, k, delta));
+    if let Some((rect, top, k)) = g.dlg.as_ref().filter(|d| d.kind == PK::Pick).map(|d| {
+        (
+            d.rect,
+            d.rect.top + crate::refwin::glass_strip(&g.th).h,
+            g.scale,
+        )
+    }) {
+        let changed = over(&rect, x, y)
+            && g.pick
+                .as_mut()
+                .is_some_and(|p| p.wheel(rect, top, k, delta));
         drop(g);
         if changed {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         return;
     }
-    // 光标压在浮着的对话框上时，滚轮不该去动背后的图
-    if g.dlg.as_ref().map(|d| over(&d.rect, x, y)).unwrap_or(false) {
+    // 真·模态浮层（退出询问/关于）上滚轮不该动背后的图。
+    // 参数框是 docked 的，d.rect 只是浮层壳预留的居中幻影矩形，真正的控件在底坞那条；
+    // 拿它挡滚轮会把画布中央一起挡掉，锐化/曝光开着就没法缩放了——这里只挡模态那几扇。
+    if g.dlg
+        .as_ref()
+        .is_some_and(|d| !d.kind.docked() && over(&d.rect, x, y))
+    {
         return;
     }
     let l = lay(client(hwnd), &g);
@@ -3287,14 +4887,15 @@ unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
     }
     let z = zoom_at(&g, l.canvas);
     let nz = (z * if delta > 0 { 1.25 } else { 0.8 }).clamp(0.02, 32.0);
-    let ir = img_rect(&g, l.canvas);
+    let ir = img_rect(&g, l.canvas, l.client);
     let ix = (x - ir.left) as f64 / z;
     let iy = (y - ir.top) as f64 / z;
     g.fit = false;
     g.zoom = nz;
     let w = (g.iw as f64 * nz).round() as i32;
     let h = (g.ih as f64 * nz).round() as i32;
-    let centered_x = l.canvas.left + (l.canvas.right - l.canvas.left - w) / 2;
+    // 与 img_rect 同一口径：水平按整窗客户区居中，纵向按画布。
+    let centered_x = l.client.left + (l.client.right - l.client.left) / 2 - w / 2;
     let centered_y = l.canvas.top + (l.canvas.bottom - l.canvas.top - h) / 2;
     g.pan.0 = x - (ix * nz).round() as i32 - centered_x;
     g.pan.1 = y - (iy * nz).round() as i32 - centered_y;
@@ -3328,7 +4929,10 @@ unsafe fn hit_test(g: &Ed, hwnd: HWND, sx: i32, sy: i32) -> LRESULT {
         let on_pop = (g.menu_open.is_some() || g.tb_open.is_some() || g.ctx_open)
             && g.ui.hit(x, y).is_some();
         let on_dlg = g.dlg.as_ref().is_some_and(|d| over(&d.rect, x, y));
-        if on_pop || on_dlg || g.title_ui.hit(x, y).is_some() {
+        // 字标也得放行：HTCAPTION 那一片的移动会变成 WM_NCMOUSEMOVE，悬停波浪和
+        // 点击弹关于都走不到（主窗 `WM_NCHITTEST` 里同一条）。对话框开着时照旧归标题栏。
+        let on_brand = g.dlg.is_none() && over(&g.brand_rect, x, y);
+        if on_pop || on_dlg || on_brand || g.title_ui.hit(x, y).is_some() {
             return LRESULT(HTCLIENT as isize);
         }
         return LRESULT(HTCAPTION as isize);
@@ -3354,7 +4958,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             g.font_sm = mk_font(g.th.font_sm, sb, &face);
             g.font_b = mk_font(g.th.font, sb, &face);
             g.font_num = mk_font(g.th.font_sm, sb, "Consolas");
-            g.bar_font = mk_font((g.th.zf[theme::Z_BAR].0 - 1).max(8), g.th.zf[theme::Z_BAR].1, &face);
+            g.bar_font = mk_font(
+                (g.th.zf[theme::Z_BAR].0 - 1).max(8),
+                g.th.zf[theme::Z_BAR].1,
+                &face,
+            );
             drop(g);
             update_title(&ed().lock().unwrap());
             LRESULT(0)
@@ -3378,10 +4986,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             g.font_sm = mk_font(g.th.font_sm, sb, &face);
             g.font_b = mk_font(g.th.font, sb, &face);
             g.font_num = mk_font(g.th.font_sm, sb, "Consolas");
-            g.bar_font = mk_font((g.th.zf[theme::Z_BAR].0 - 1).max(8), g.th.zf[theme::Z_BAR].1, &face);
+            g.bar_font = mk_font(
+                (g.th.zf[theme::Z_BAR].0 - 1).max(8),
+                g.th.zf[theme::Z_BAR].1,
+                &face,
+            );
             drop(g);
             let pr = &*(lp.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, None, pr.left, pr.top, pr.right - pr.left, pr.bottom - pr.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                pr.left,
+                pr.top,
+                pr.right - pr.left,
+                pr.bottom - pr.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             // 换档后字号变了：选择器那几格照新档重摆一遍。
             place_pick_edits(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3391,15 +5011,66 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let rc = client(hwnd);
+            // 这一帧真要重画的就是这一块（拖浮层时是浮层走过的那条带）。
+            // 上屏那一笔本来就裁在它里面，可**离屏缓冲没有裁**：`BeginPaint` 给的裁剪区
+            // 挂在窗口 DC 上，`CreateCompatibleDC` 新建的那张面是另一只 DC，一点裁剪都没有。
+            // 于是整扇窗每帧照样从头画一遍，"只刷一条带"等于白刷——他 2026-11-10 报的
+            // "还是一样"就是这。拖动帧要真的省下来，必须把裁剪区切到离屏这张面上，
+            // 上屏也只贴这一块。
+            let dirty = RECT {
+                left: ps.rcPaint.left.max(rc.left),
+                top: ps.rcPaint.top.max(rc.top),
+                right: ps.rcPaint.right.min(rc.right),
+                bottom: ps.rcPaint.bottom.min(rc.bottom),
+            };
+            // 拖动浮层的首帧必须整窗画：糊影要从"还没盖对话框的完整背景"烘，
+            // 只刷那一条带的话离屏缓冲别处是空的，烘出来就是一块跟手的色板。
+            // 主窗口在同一处烘 `App.dlg_frost`，这里照搬。
+            let frost_first = {
+                let e = ed().lock().unwrap();
+                e.dlg_drag.is_some() && e.dlg.is_some() && e.dlg_frost.is_none()
+            };
+            let full = frost_first
+                || dirty.right <= dirty.left
+                || dirty.bottom <= dirty.top
+                || (dirty.left <= rc.left
+                    && dirty.top <= rc.top
+                    && dirty.right >= rc.right
+                    && dirty.bottom >= rc.bottom);
             let mem = CreateCompatibleDC(Some(hdc));
-            let bmp = CreateCompatibleBitmap(hdc, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+            let bmp = CreateCompatibleBitmap(
+                hdc,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+            );
             let old = SelectObject(mem, HGDIOBJ(bmp.0));
-            paint(mem, hwnd);
-            let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+            let keep = if full { 0 } else { SaveDC(mem) };
+            if keep != 0 {
+                let _ = IntersectClipRect(mem, dirty.left, dirty.top, dirty.right, dirty.bottom);
+            }
+            paint(mem, hwnd, if full { rc } else { dirty });
+            if keep != 0 {
+                let _ = RestoreDC(mem, keep);
+            }
+            let (bx, by, bw, bh) = if full {
+                (0, 0, rc.right, rc.bottom)
+            } else {
+                (
+                    dirty.left,
+                    dirty.top,
+                    dirty.right - dirty.left,
+                    dirty.bottom - dirty.top,
+                )
+            };
+            let _ = BitBlt(hdc, bx, by, bw, bh, Some(mem), bx, by, SRCCOPY);
             SelectObject(mem, old);
             let _ = DeleteObject(HGDIOBJ(bmp.0));
             let _ = DeleteDC(mem);
             let _ = EndPaint(hwnd, &ps);
+            // 刚打开的选择器：壳这一帧已经上屏，原生输入框现在才露面（EDITS_ARMED）。
+            if EDITS_ARMED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                place_pick_edits(hwnd);
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -3457,7 +5128,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
-            let pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+            let pt = POINT {
+                x: (lp.0 & 0xffff) as i16 as i32,
+                y: ((lp.0 >> 16) & 0xffff) as i16 as i32,
+            };
             let mut c = pt;
             let _ = ScreenToClient(hwnd, &mut c);
             on_wheel(hwnd, c.x, c.y, delta);
@@ -3474,12 +5148,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_char(hwnd, wp.0 as u32);
             LRESULT(0)
         }
+        WM_EDPREVIEW => {
+            // 后台预览线算完一帧：收走结果贴屏。换代/关框的旧结果直接丢。
+            let out = PREV_OUT.lock().unwrap().take();
+            if let Some(o) = out {
+                let fresh = o.epoch == PREV_GEN.load(Ordering::SeqCst);
+                if fresh {
+                    let mut g = ed().lock().unwrap();
+                    if g.dlg.is_some() {
+                        g.prev_bgra = o.px;
+                        g.prev_wh = (o.w, o.h);
+                        drop(g);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EDLOAD => {
+            finish_load(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             // 输入框光标的闪烁：TID_CARET 这个定时器只服务于调整大小的两个输入框。
             if wp.0 as usize == TID_CARET {
                 let active = {
                     let g = ed().lock().unwrap();
-                    g.dlg.as_ref().map(|d| d.kind == PK::Resize && d.focus <= 1).unwrap_or(false)
+                    g.dlg
+                        .as_ref()
+                        .map(|d| d.kind == PK::Resize && d.focus <= 1)
+                        .unwrap_or(false)
                 };
                 if active {
                     let mut g = ed().lock().unwrap();
@@ -3559,7 +5257,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp.0 as *mut MINMAXINFO);
             let k = ed().lock().unwrap().scale;
-            mm.ptMinTrackSize = POINT { x: (680.0 * k) as i32, y: (480.0 * k) as i32 };
+            mm.ptMinTrackSize = POINT {
+                x: (680.0 * k) as i32,
+                y: (480.0 * k) as i32,
+            };
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -3600,16 +5301,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// 初始化全局 Ed：皮肤、密度、回传目标、载入首图。hwnd 在 WM_CREATE 里才落定。
-fn init_ed(path: &str, skin: &str, density: &str, notify: isize) {
+fn init_ed(_path: &str, skin: &str, density: &str, notify: isize) {
     let mut g = ed().lock().unwrap();
     g.hwnd = HWND::default();
     g.skin = skin.to_string();
     g.density = density.to_string();
     g.look = Look::load(&g.skin);
     g.notify = if notify == 0 { None } else { Some(notify) };
-    if !path.is_empty() {
-        let _ = unsafe { load_file(&mut g, Path::new(path)) };
-    }
+    // 不在这里解码：先建窗、提前台，再由 open_with 起后台加载（见 start_load）。
 }
 
 /// 注册编辑窗类。整进程只注册一次。
@@ -3693,9 +5392,19 @@ unsafe fn create_ed_window(host: HWND, frame: Option<RECT>) -> Option<HWND> {
         return None;
     };
     let dark = windows::core::BOOL::from(true);
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const core::ffi::c_void, std::mem::size_of::<windows::core::BOOL>() as u32);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const _ as *const core::ffi::c_void,
+        std::mem::size_of::<windows::core::BOOL>() as u32,
+    );
     let nc = DWMNCRP_DISABLED;
-    let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &nc as *const _ as *const core::ffi::c_void, std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_NCRENDERING_POLICY,
+        &nc as *const _ as *const core::ffi::c_void,
+        std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
+    );
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = UpdateWindow(hwnd);
     Some(hwnd)
@@ -3703,7 +5412,13 @@ unsafe fn create_ed_window(host: HWND, frame: Option<RECT>) -> Option<HWND> {
 
 /// 整合模式：在主进程内、由主消息循环驱动地打开编辑器窗口。不跑自己的消息循环。
 /// `host` 是主窗口句柄，编辑器保存后通过 WM_COPYDATA 回传它（已在主程序里登记为 WM_EDIT_SAVED）。
-pub unsafe fn open_with(host: HWND, path: &str, skin: &str, density: &str, frame: Option<RECT>) -> bool {
+pub unsafe fn open_with(
+    host: HWND,
+    path: &str,
+    skin: &str,
+    density: &str,
+    frame: Option<RECT>,
+) -> bool {
     STANDALONE.store(false, Ordering::SeqCst);
     // 已经开了一扇编辑窗：把新图灌进去、提到最前，不另开（Ed 是单例）。
     let existing = {
@@ -3723,14 +5438,37 @@ pub unsafe fn open_with(host: HWND, path: &str, skin: &str, density: &str, frame
         return true;
     }
     init_ed(path, skin, density, host.0 as isize);
-    create_ed_window(host, frame).is_some()
+    let Some(h) = create_ed_window(host, frame) else {
+        return false;
+    };
+    // 新窗也要提到最前（原来只有"已开窗"那支做了，首次打开总在宿主后面）。
+    let _ = ShowWindow(h, SW_SHOW);
+    let _ = SetForegroundWindow(h);
+    let _ = BringWindowToTop(h);
+    // 窗口已经在前台了，再起后台解码：画布先显示"加载中"，解完贴屏。
+    if !path.is_empty() {
+        start_load(h, Path::new(path));
+    }
+    true
 }
 
 /// 独立 exe 入口：建窗后自己跑消息循环，关窗即退出进程。
-pub unsafe fn run_standalone(path: &str, skin: &str, density: &str, notify: isize, frame: Option<RECT>) {
+pub unsafe fn run_standalone(
+    path: &str,
+    skin: &str,
+    density: &str,
+    notify: isize,
+    frame: Option<RECT>,
+) {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     STANDALONE.store(true, Ordering::SeqCst);
-    if open_with(HWND(notify as *mut core::ffi::c_void), path, skin, density, frame) {
+    if open_with(
+        HWND(notify as *mut core::ffi::c_void),
+        path,
+        skin,
+        density,
+        frame,
+    ) {
         let mut msg = MSG::default();
         loop {
             let r = GetMessageW(&mut msg, None, 0, 0);

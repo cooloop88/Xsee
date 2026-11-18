@@ -9,8 +9,8 @@
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DrawTextW, HFONT, HDC, HGDIOBJ, SetBkMode, SetTextColor,
-    SelectObject, TRANSPARENT,
+    DT_VCENTER, DT_WORDBREAK, DrawTextW, HDC, HFONT, HGDIOBJ, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 
 use crate::glass;
@@ -128,13 +128,21 @@ pub fn resolve(
 ) -> PaintSpec {
     let face = has_face(role);
     let mut spec = PaintSpec {
-        bg: if face { Some(skin.surface(Surface::Raised)) } else { None },
+        bg: if face {
+            Some(skin.surface(Surface::Raised))
+        } else {
+            None
+        },
         border: None,
         radius: tk.radius(h),
         text: skin.text(TextRole::Primary),
         icon: Some(icon_ink(skin, Fill::Normal, on)),
         dy: 0,
-        ring: if st.ring() { Some(skin.state(StateRole::Focus)) } else { None },
+        ring: if st.ring() {
+            Some(skin.state(StateRole::Focus))
+        } else {
+            None
+        },
         icon_scale: 1.0,
     };
 
@@ -183,7 +191,11 @@ pub fn resolve(
 
     match st.fill() {
         Fill::Disabled => {
-            spec.bg = if face { Some(skin.surface(Surface::Pane)) } else { None };
+            spec.bg = if face {
+                Some(skin.surface(Surface::Pane))
+            } else {
+                None
+            };
             spec.text = skin.text(TextRole::Disabled);
             spec.icon = Some(icon_ink(skin, Fill::Disabled, on));
             spec.ring = None;
@@ -310,7 +322,14 @@ pub unsafe fn paint(hdc: HDC, r: &RECT, spec: &PaintSpec, label: Option<&str>, f
         let mut rr = *r;
         rr.top += spec.dy;
         rr.bottom += spec.dy;
-        text(hdc, &rr, s, spec.text, font, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        text(
+            hdc,
+            &rr,
+            s,
+            spec.text,
+            font,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+        );
     }
 }
 
@@ -338,8 +357,18 @@ pub unsafe fn measure(hdc: HDC, s: &str, font: HFONT) -> (i32, i32) {
     }
     SelectObject(hdc, HGDIOBJ(font.0));
     let mut u: Vec<u16> = s.encode_utf16().collect();
-    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    let _ = DrawTextW(hdc, &mut u, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let _ = DrawTextW(
+        hdc,
+        &mut u,
+        &mut r,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
     (r.right - r.left, r.bottom - r.top)
 }
 
@@ -352,7 +381,12 @@ pub unsafe fn measure_wrap(hdc: HDC, s: &str, font: HFONT, box_w: i32) -> (i32, 
     }
     SelectObject(hdc, HGDIOBJ(font.0));
     let mut u: Vec<u16> = s.encode_utf16().collect();
-    let mut r = RECT { left: 0, top: 0, right: box_w, bottom: 4000 };
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: box_w,
+        bottom: 4000,
+    };
     let _ = DrawTextW(
         hdc,
         &mut u,
@@ -410,7 +444,11 @@ mod tests {
             on,
         );
         assert_eq!(s.dy, 1);
-        assert_eq!(s.bg, Some(skin.accent(AccentRole::Deep)), "按下 = 主题色加深一档");
+        assert_eq!(
+            s.bg,
+            Some(skin.accent(AccentRole::Deep)),
+            "按下 = 主题色加深一档"
+        );
         assert_eq!(s.icon_scale, 0.97);
     }
 
@@ -419,12 +457,36 @@ mod tests {
         let skin = glass_skin();
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
-        let normal = resolve(Role::Button, Variant::Secondary, &State::default(), &skin, &tk, 28, on);
-        let hot = resolve(Role::Button, Variant::Secondary, &st(|v| v.hover = true), &skin, &tk, 28, on);
+        let normal = resolve(
+            Role::Button,
+            Variant::Secondary,
+            &State::default(),
+            &skin,
+            &tk,
+            28,
+            on,
+        );
+        let hot = resolve(
+            Role::Button,
+            Variant::Secondary,
+            &st(|v| v.hover = true),
+            &skin,
+            &tk,
+            28,
+            on,
+        );
         // 常态就是主题色底；悬停在同一块底上提亮一档，按下加深一档。
         assert_eq!(normal.bg, Some(skin.accent(AccentRole::Base)));
-        assert_eq!(hot.bg, Some(skin.tint_on(skin.accent(AccentRole::Base), 0.08)), "悬停提亮一档");
-        assert_eq!(hot.text, skin.ink_on(skin.tint_on(skin.accent(AccentRole::Base), 0.08)), "字跟着底挑墨");
+        assert_eq!(
+            hot.bg,
+            Some(skin.tint_on(skin.accent(AccentRole::Base), 0.08)),
+            "悬停提亮一档"
+        );
+        assert_eq!(
+            hot.text,
+            skin.ink_on(skin.tint_on(skin.accent(AccentRole::Base), 0.08)),
+            "字跟着底挑墨"
+        );
         let down = resolve(
             Role::Button,
             Variant::Secondary,
@@ -461,10 +523,22 @@ mod tests {
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
         for role in [Role::MenuRow, Role::ListRow, Role::Tab] {
-            let s = resolve(role, Variant::Plain, &st(|v| v.hover = true), &skin, &tk, 30, on);
+            let s = resolve(
+                role,
+                Variant::Plain,
+                &st(|v| v.hover = true),
+                &skin,
+                &tk,
+                30,
+                on,
+            );
             // 悬停一律不铺底：行的反馈只剩字/图标换主题色。
             assert_eq!(s.bg, None, "{role:?} 悬停不许铺底");
-            assert_eq!(s.text, skin.accent(AccentRole::Base), "{role:?} 悬停字换主题色");
+            assert_eq!(
+                s.text,
+                skin.accent(AccentRole::Base),
+                "{role:?} 悬停字换主题色"
+            );
         }
     }
 
@@ -478,7 +552,11 @@ mod tests {
         for v in [Variant::Plain, Variant::Secondary, Variant::Primary] {
             let s = resolve(Role::Button, v, &State::default(), &skin, &tk, 30, on);
             assert_eq!(s.bg, want, "{v:?} 按钮只有主题色底");
-            assert_eq!(s.text, skin.accent(AccentRole::OnAccent), "{v:?} 字取该底上的反色");
+            assert_eq!(
+                s.text,
+                skin.accent(AccentRole::OnAccent),
+                "{v:?} 字取该底上的反色"
+            );
         }
     }
 
@@ -487,7 +565,15 @@ mod tests {
         let skin = glass_skin();
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
-        let s = resolve(Role::IconButton, Variant::Ghost, &State::default(), &skin, &tk, 28, on);
+        let s = resolve(
+            Role::IconButton,
+            Variant::Ghost,
+            &State::default(),
+            &skin,
+            &tk,
+            28,
+            on,
+        );
         assert_eq!(s.bg, None, "纯图标钮常态什么都不画");
         assert_eq!(s.icon, Some(icon_ink(&skin, Fill::Normal, on)));
     }
@@ -498,7 +584,15 @@ mod tests {
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
         for role in [Role::Overlay, Role::Progress, Role::Splitter] {
-            let s = resolve(role, Variant::Plain, &st(|v| v.hover = true), &skin, &tk, 8, on);
+            let s = resolve(
+                role,
+                Variant::Plain,
+                &st(|v| v.hover = true),
+                &skin,
+                &tk,
+                8,
+                on,
+            );
             assert_eq!(s.bg, None, "{role:?} 不该有状态底");
         }
     }
@@ -508,8 +602,20 @@ mod tests {
         let skin = glass_skin();
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
-        let s = resolve(Role::Button, Variant::Secondary, &st(|v| v.focus = true), &skin, &tk, 28, on);
-        assert_eq!(s.ring, Some(skin.state(StateRole::Focus)), "环色来自角色，不是写死的一支亮色");
+        let s = resolve(
+            Role::Button,
+            Variant::Secondary,
+            &st(|v| v.focus = true),
+            &skin,
+            &tk,
+            28,
+            on,
+        );
+        assert_eq!(
+            s.ring,
+            Some(skin.state(StateRole::Focus)),
+            "环色来自角色，不是写死的一支亮色"
+        );
     }
 
     #[test]
@@ -517,9 +623,25 @@ mod tests {
         let skin = glass_skin();
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
-        let s = resolve(Role::Button, Variant::Secondary, &State::default(), &skin, &tk, 30, on);
+        let s = resolve(
+            Role::Button,
+            Variant::Secondary,
+            &State::default(),
+            &skin,
+            &tk,
+            30,
+            on,
+        );
         assert_eq!(s.radius, 10);
-        let tiny = resolve(Role::Checkbox, Variant::Plain, &State::default(), &skin, &tk, 13, on);
+        let tiny = resolve(
+            Role::Checkbox,
+            Variant::Plain,
+            &State::default(),
+            &skin,
+            &tk,
+            13,
+            on,
+        );
         assert_eq!(tiny.radius, 6, "小控件按半高钳制");
     }
 
@@ -530,9 +652,25 @@ mod tests {
         let on = skin.surface(Surface::Pane);
         // 旧窗口里手写的那一档：`mix(pane, acc, 0.42)`。
         let handwritten = theme::mix(on, skin.accent(AccentRole::Base), 0.42);
-        let hov = resolve(Role::ListRow, Variant::Plain, &st(|v| v.hover = true), &skin, &tk, 30, on);
+        let hov = resolve(
+            Role::ListRow,
+            Variant::Plain,
+            &st(|v| v.hover = true),
+            &skin,
+            &tk,
+            30,
+            on,
+        );
         assert!(hov.bg.is_none(), "悬停不铺底");
-        let sel = resolve(Role::ListRow, Variant::Plain, &st(|v| v.selected = true), &skin, &tk, 30, on);
+        let sel = resolve(
+            Role::ListRow,
+            Variant::Plain,
+            &st(|v| v.selected = true),
+            &skin,
+            &tk,
+            30,
+            on,
+        );
         assert!(sel.bg.is_some(), "选中底要由 resolve 给出");
         assert_ne!(sel.bg, Some(handwritten), "选中底不许再回到手写的 42% 主色");
         assert_eq!(sel.text, skin.ink_on(skin.state(StateRole::Selected)));

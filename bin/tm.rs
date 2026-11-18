@@ -24,20 +24,26 @@ fn main() {
         lanes = a[1].parse().unwrap_or(1).max(1);
         a.drain(0..2);
     }
-    let (bw, bh, files) = if a.len() >= 2
-        && a[0].parse::<u32>().is_ok()
-        && a[1].parse::<u32>().is_ok()
-    {
-        (a[0].parse().unwrap(), a[1].parse().unwrap(), a[2..].to_vec())
-    } else {
-        (256, 256, a.clone())
-    };
+    let (bw, bh, files) =
+        if a.len() >= 2 && a[0].parse::<u32>().is_ok() && a[1].parse::<u32>().is_ok() {
+            (
+                a[0].parse().unwrap(),
+                a[1].parse().unwrap(),
+                a[2..].to_vec(),
+            )
+        } else {
+            (256, 256, a.clone())
+        };
     // 参数里以 @ 开头的那个当成清单文件，一行一个路径；用来绕过命令行长度限制。
     let mut list: Vec<String> = Vec::new();
     for f in &files {
         if let Some(p) = f.strip_prefix('@') {
             if let Ok(txt) = std::fs::read_to_string(p) {
-                list.extend(txt.lines().filter(|l| !l.trim().is_empty()).map(|s| s.to_string()));
+                list.extend(
+                    txt.lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|s| s.to_string()),
+                );
             }
         } else {
             list.push(f.clone());

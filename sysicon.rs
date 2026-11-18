@@ -10,12 +10,11 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, HALFTONE, HBITMAP, HDC, HGDIOBJ, SelectObject,
-    SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, HALFTONE, HBITMAP, HDC, HGDIOBJ,
+    SelectObject, SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
@@ -24,6 +23,7 @@ use windows::Win32::UI::Shell::{
     SHIL_EXTRALARGE, SHIL_LARGE, SHIL_SMALL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DestroyIcon, DrawIconEx, HICON};
+use windows::core::PCWSTR;
 
 use crate::theme::cref;
 
@@ -167,7 +167,12 @@ unsafe fn build(hdc: HDC, h: HICON, side: i32, bg: u32) -> Option<Tile> {
     }
     let old = SelectObject(mem, HGDIOBJ(bmp.0));
     let br = CreateSolidBrush(cref(bg));
-    let r = RECT { left: 0, top: 0, right: side, bottom: side };
+    let r = RECT {
+        left: 0,
+        top: 0,
+        right: side,
+        bottom: side,
+    };
     FillRect(mem, &r, br);
     let _ = DeleteObject(HGDIOBJ(br.0));
     // 60 这一档要把 48 撑大，半色调比最近邻少一圈锯齿；HUGE 调色板时代的老图标

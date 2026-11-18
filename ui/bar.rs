@@ -9,14 +9,14 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{DT_SINGLELINE, DT_VCENTER, HFONT, HDC};
+use windows::Win32::Graphics::Gdi::{DT_SINGLELINE, DT_VCENTER, HDC, HFONT};
 
 use crate::glass;
 use crate::glyphs::{self, Glyph};
 use crate::theme::Skin;
 use crate::ui::control::{Fill, Role, State, Ui, Variant};
-use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, Surface, TextRole, icon_ink};
 use crate::ui::paint_gdi;
+use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, Surface, TextRole, icon_ink};
 use crate::ui::tokens::{Space, Tokens};
 
 /// 一排里的一项。`label` 在 `show_label = true` 时是画在旁边的字，否则只当悬停气泡的名字。
@@ -36,7 +36,11 @@ pub struct Item<'a> {
 /// 悬停态只由调用方给的一个坐标决定，不在这里自己判 `over()`——
 /// "同一状态多种实现"就是这么来的。当前项**不是**选中态，`fill()` 必须是常态。
 pub fn state_for(it: &Item, hover: bool) -> State {
-    State { hover: hover && !it.disabled, disabled: it.disabled, ..State::default() }
+    State {
+        hover: hover && !it.disabled,
+        disabled: it.disabled,
+        ..State::default()
+    }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool {
@@ -52,7 +56,12 @@ pub fn bubble_rect(item: RECT, text_w: i32, text_h: i32, tk: &Tokens) -> RECT {
     let cx = (item.left + item.right) / 2;
     let left = (cx - w / 2).max(tk.space(Space::Xs));
     let top = item.top - h - tk.space(Space::Xs);
-    RECT { left, top, right: left + w, bottom: top + h }
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
 }
 
 /// 画一排。`pt` 是指针位置（窗口坐标），`held` 是正被按住的那一项的 id。
@@ -125,7 +134,14 @@ pub unsafe fn draw_items(
                 right: r.right - tk.space(Space::Xs),
                 bottom: r.bottom + spec.dy,
             };
-            paint_gdi::text(hdc, &tr, it.label, spec.text, font, DT_SINGLELINE | DT_VCENTER);
+            paint_gdi::text(
+                hdc,
+                &tr,
+                it.label,
+                spec.text,
+                font,
+                DT_SINGLELINE | DT_VCENTER,
+            );
         } else if st.hover && !it.label.is_empty() {
             bubble(hdc, tk, skin, r, it.label, font);
         }
@@ -154,7 +170,14 @@ unsafe fn bubble(hdc: HDC, tk: &Tokens, skin: &Skin, item: RECT, label: &str, fo
         right: b.right - tk.space(Space::Sm),
         bottom: b.bottom,
     };
-    paint_gdi::text(hdc, &tr, label, skin.text(TextRole::Primary), font, DT_SINGLELINE | DT_VCENTER);
+    paint_gdi::text(
+        hdc,
+        &tr,
+        label,
+        skin.text(TextRole::Primary),
+        font,
+        DT_SINGLELINE | DT_VCENTER,
+    );
 }
 
 #[cfg(test)]
@@ -166,7 +189,12 @@ mod tests {
     fn item(current: bool, disabled: bool) -> Item<'static> {
         Item {
             id: 7,
-            rect: RECT { left: 0, top: 0, right: 20, bottom: 20 },
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 20,
+                bottom: 20,
+            },
             role: Role::ToolbarItem,
             icon: None,
             label: "预览",
@@ -197,10 +225,18 @@ mod tests {
     #[test]
     fn bubble_sits_above_and_stays_on_screen() {
         let tk = Tokens::new(1.0);
-        let r = RECT { left: 0, top: 100, right: 24, bottom: 124 };
+        let r = RECT {
+            left: 0,
+            top: 100,
+            right: 24,
+            bottom: 124,
+        };
         let b = bubble_rect(r, 40, 14, &tk);
         assert!(b.bottom <= r.top, "气泡要在项上方，不挡图标");
-        assert!(b.left >= tk.space(Space::Xs), "贴左边的那一项，气泡不许画出窗口");
+        assert!(
+            b.left >= tk.space(Space::Xs),
+            "贴左边的那一项，气泡不许画出窗口"
+        );
     }
 
     #[test]
@@ -208,7 +244,15 @@ mod tests {
         let skin = glass_skin();
         let tk = Tokens::new(1.0);
         let on = skin.surface(Surface::Pane);
-        let spec = paint_gdi::resolve(Role::ToolbarItem, Variant::Plain, &State::default(), &skin, &tk, 24, on);
+        let spec = paint_gdi::resolve(
+            Role::ToolbarItem,
+            Variant::Plain,
+            &State::default(),
+            &skin,
+            &tk,
+            24,
+            on,
+        );
         assert_eq!(spec.bg, None);
     }
 }

@@ -1,25 +1,25 @@
-//! 文件格式牌：竖版圆角牌 + 大写 X + 下方的格式名。
+//! 文件格式图标：折角文件页 + 格式缩写（2026-11-12 定案 D 版，19 种格式全量）。
 //!
 //! 浏览窗口的列表/详细两档、以及资源管理器里的文件图标都从这一套绘制里出图，
-//! 牌面的形状和颜色只有一份。系统图标的牌占得更满，字号跟着放大，格式名在
-//! 48 像素的中图标视图里也读得清；列表档图标只有二十来像素，只留格式名并把牌压扁；
-//! 图标档和资源管理器同一版式，X 下面那行格式名保留（他 2026-11-08 拍板）。
+//! 图形只有一份：Lucide `file` 的折角页轮廓（和工具栏、菜单同一支描边器），
+//! 页身下半压一行该格式的缩写。旧牌那三样（10% 彩色底、1.5u 粗描边、双笔叠色
+//! 的大 X）全部撤掉，界面里不再有四层叠加。
+//! 列表档只有二十来像素，折角页会糊成团，这一档只留缩写居中。
+//! 颜色仍由调用方按 `pick()` 给，19 种格式各一支色，未收敛到主题色。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{RECT, SIZE};
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateFontW,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteObject, FW_BOLD,
-    FW_EXTRABOLD, GGO_METRICS, GLYPHMETRICS, GetGlyphOutlineW, GetTextExtentPoint32W, HDC, HFONT,
-    HGDIOBJ, MAT2, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode,
-    SetDIBitsToDevice, SetTextAlign, SetTextColor, TA_BASELINE, TA_LEFT, TEXT_ALIGN_OPTIONS,
-    TextOutW, TRANSPARENT, FIXED,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DeleteObject, FIXED,
+    GGO_METRICS, GLYPHMETRICS, GetGlyphOutlineW, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, MAT2,
+    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextAlign, SetTextColor, TA_BASELINE, TA_LEFT,
+    TEXT_ALIGN_OPTIONS, TRANSPARENT, TextOutW,
 };
+use windows::core::PCWSTR;
 
-use crate::theme::{cref, lum, mix};
+use crate::theme::{cref, lum};
 
 pub struct Fmt {
     pub label: &'static str,
@@ -31,27 +31,103 @@ pub struct Fmt {
 
 /// 顺序就是资源号 101.. 的顺序，改顺序会让已经设好的系统图标认错格式。
 pub const FMTS: [Fmt; 19] = [
-    Fmt { label: "JPG", ink: 0xc2762c, lit: 0xd9924d },
-    Fmt { label: "PNG", ink: 0x2e8b74, lit: 0x3fae99 },
-    Fmt { label: "PSD", ink: 0x5566b8, lit: 0x7a8bda },
-    Fmt { label: "GIF", ink: 0xa5568f, lit: 0xc77fb3 },
-    Fmt { label: "BMP", ink: 0x3f7fa8, lit: 0x6aa3c8 },
-    Fmt { label: "TIF", ink: 0x6f7d86, lit: 0x9aa8b1 },
-    Fmt { label: "WEBP", ink: 0x1f8a99, lit: 0x49b0bf },
-    Fmt { label: "HEIC", ink: 0x7a68a8, lit: 0xa494d0 },
-    Fmt { label: "ICO", ink: 0xb35c4e, lit: 0xd88a7d },
-    Fmt { label: "RAW", ink: 0x6b7355, lit: 0x98a07c },
+    Fmt {
+        label: "JPG",
+        ink: 0xc2762c,
+        lit: 0xd9924d,
+    },
+    Fmt {
+        label: "PNG",
+        ink: 0x2e8b74,
+        lit: 0x3fae99,
+    },
+    Fmt {
+        label: "PSD",
+        ink: 0x5566b8,
+        lit: 0x7a8bda,
+    },
+    Fmt {
+        label: "GIF",
+        ink: 0xa5568f,
+        lit: 0xc77fb3,
+    },
+    Fmt {
+        label: "BMP",
+        ink: 0x3f7fa8,
+        lit: 0x6aa3c8,
+    },
+    Fmt {
+        label: "TIF",
+        ink: 0x6f7d86,
+        lit: 0x9aa8b1,
+    },
+    Fmt {
+        label: "WEBP",
+        ink: 0x1f8a99,
+        lit: 0x49b0bf,
+    },
+    Fmt {
+        label: "HEIC",
+        ink: 0x7a68a8,
+        lit: 0xa494d0,
+    },
+    Fmt {
+        label: "ICO",
+        ink: 0xb35c4e,
+        lit: 0xd88a7d,
+    },
+    Fmt {
+        label: "RAW",
+        ink: 0x6b7355,
+        lit: 0x98a07c,
+    },
     // 10.. 起是 image 库默认解码器段的格式。只准往后追加——顺序就是资源号 101..，
     // 动了前面的号，已经注册过的系统图标会认错格式。
-    Fmt { label: "AVIF", ink: 0xa85a7a, lit: 0xc9809e },
-    Fmt { label: "TGA", ink: 0x7a8a4e, lit: 0x9db070 },
-    Fmt { label: "DDS", ink: 0x5088a8, lit: 0x74aad0 },
-    Fmt { label: "QOI", ink: 0x9a6a2e, lit: 0xbd8d55 },
-    Fmt { label: "EXR", ink: 0x4e8ac0, lit: 0x74a9d8 },
-    Fmt { label: "HDR", ink: 0x8a5a30, lit: 0xad7f55 },
-    Fmt { label: "FF", ink: 0x666f80, lit: 0x8a94aa },
-    Fmt { label: "PNM", ink: 0x7d5f96, lit: 0x9f83b8 },
-    Fmt { label: "JXR", ink: 0x8a6a9a, lit: 0xad8ec0 },
+    Fmt {
+        label: "AVIF",
+        ink: 0xa85a7a,
+        lit: 0xc9809e,
+    },
+    Fmt {
+        label: "TGA",
+        ink: 0x7a8a4e,
+        lit: 0x9db070,
+    },
+    Fmt {
+        label: "DDS",
+        ink: 0x5088a8,
+        lit: 0x74aad0,
+    },
+    Fmt {
+        label: "QOI",
+        ink: 0x9a6a2e,
+        lit: 0xbd8d55,
+    },
+    Fmt {
+        label: "EXR",
+        ink: 0x4e8ac0,
+        lit: 0x74a9d8,
+    },
+    Fmt {
+        label: "HDR",
+        ink: 0x8a5a30,
+        lit: 0xad7f55,
+    },
+    Fmt {
+        label: "FF",
+        ink: 0x666f80,
+        lit: 0x8a94aa,
+    },
+    Fmt {
+        label: "PNM",
+        ink: 0x7d5f96,
+        lit: 0x9f83b8,
+    },
+    Fmt {
+        label: "JXR",
+        ink: 0x8a6a9a,
+        lit: 0xad8ec0,
+    },
 ];
 
 /// 扩展名 → 格式牌。RAW 家族共用一个牌，具体后缀不另起颜色。
@@ -68,7 +144,7 @@ pub fn index(ext: &str) -> Option<usize> {
         "ico" => 8,
         "nef" | "cr2" | "cr3" | "arw" | "rw2" | "dng" | "orf" | "raf" | "pef" | "srw" | "x3f"
         | "3fr" | "fff" | "iiq" | "crw" | "nrw" | "rwl" | "mrw" | "kdc" | "k25" | "dcr" | "erf"
-        | "mos" | "srf" | "sr2" | "raw" => 9,
+        | "mos" | "srf" | "sr2" | "raw" | "gpr" => 9,
         "avif" => 10,
         "tga" => 11,
         "dds" => 12,
@@ -84,261 +160,70 @@ pub fn index(ext: &str) -> Option<usize> {
 
 /// 按底色挑标准色还是亮一档。
 pub fn pick(idx: usize, bg: u32) -> u32 {
-    if lum(bg) < 0.18 { FMTS[idx].lit } else { FMTS[idx].ink }
+    if lum(bg) < 0.18 {
+        FMTS[idx].lit
+    } else {
+        FMTS[idx].ink
+    }
 }
 
-/// 一套版式，坐标都在 24 的网格里。
-struct Geo {
-    left: f64,
-    top: f64,
-    right: f64,
-    bottom: f64,
-    rad: f64,
-    /// X 的宽度，按软件图标那枚的宽高比往下排。
-    x_w: f64,
-    name_em: f64,
-    /// X 的墨迹顶、格式名的墨迹底。
-    x_top: f64,
-    name_bot: f64,
-    has_x: bool,
-    /// 格式名超出牌内可用宽度时按比例缩字号。
-    fit: bool,
+/// Lucide `file` 的路径，原样取自 `resources/skins/图标/02-lucide.icons`
+/// 的 `[n=file]`（ISC + MIT，已登记在 THIRD-PARTY.md）。软件默认图标档
+/// 就是这一套，格式图标借它的骨架，笔画端点、圆角、视觉重量才和工具栏、菜单同源。
+/// 坐标在 24 网格里：页身 x=4..20、y=2..22，右上角折角占 14..20 / 2..8。
+const LUCIDE_FILE: &str = "M 6 22 A 2 2 0 0 1 4 20 V 4 A 2 2 0 0 1 6 2 H 14 A 2.4 2.4 0 0 1 15.7 2.71 L 19.29 6.29 A 2.4 2.4 0 0 1 20 8 V 20 A 2 2 0 0 1 18 22 z M 14 2 V 7 A 1 1 0 0 0 15 8 H 20";
+
+/// 画一枚格式图标。`bg` 沿用旧签名由调用方传入，但 D 版式不铺底、不预混，
+/// 图形之外一个像素都不碰（缓存层用哨兵色抠底）。
+pub unsafe fn draw(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, _bg: u32) {
+    paint(hdc, x, y, sz, idx, ink, false);
 }
 
-/// 窗口里的定稿版式。
-const GEO_UI: Geo = Geo {
-    left: 3.2,
-    top: 2.4,
-    right: 20.8,
-    bottom: 21.6,
-    rad: 8.0,
-    x_w: 13.5,
-    name_em: 4.5,
-    x_top: 4.35,
-    name_bot: 19.44,
-    has_x: true,
-    fit: false,
-};
-
-/// 浏览窗口的列表档：行内图标只有二十来像素，X 会把格式名挤到看不清；
-/// 这一档只留格式名居中，牌也压扁一截，行与行之间不再贴在一起。
-const GEO_LIST: Geo = Geo {
-    left: 3.2,
-    top: 4.2,
-    right: 20.8,
-    bottom: 19.8,
-    rad: 5.5,
-    x_w: 0.0,
-    name_em: 9.0,
-    x_top: 0.0,
-    name_bot: 0.0,
-    has_x: false,
-    fit: true,
-};
-
-/// 系统图标的版式：构图和窗口里一样（牌 + X + 格式名），但牌放大到接近满格，
-/// 字号跟着抬一档。资源管理器里同一格中，它和其他满格图标一样大。
-/// `rad: 2.0`（24 网格）= 图标档只倒一点点圆角，不套皮肤圆角。
-const GEO_ICON: Geo = Geo {
-    left: 1.6,
-    top: 1.2,
-    right: 22.4,
-    bottom: 22.8,
-    rad: 2.0,
-    x_w: 14.8,
-    name_em: 6.6,
-    x_top: 3.15,
-    name_bot: 20.9,
-    has_x: true,
-    fit: true,
-};
-
-/// 画一枚格式牌。`bg` 只用来把牌面的 10% 填色预混成实色，
-/// 牌外一个像素都不碰（缓存层用哨兵色抠底）。
-pub unsafe fn draw(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32) {
-    paint(hdc, x, y, sz, idx, ink, bg, &GEO_UI);
+/// 资源管理器里的格式图标：9 档尺寸同一构图，只按尺寸缩放笔宽与字号。
+pub unsafe fn draw_icon(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, _bg: u32) {
+    paint(hdc, x, y, sz, idx, ink, false);
 }
 
-/// 资源管理器里的格式图标。牌比窗口里那版占得满，不再分尺寸换构图。
-pub unsafe fn draw_icon(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32) {
-    paint(hdc, x, y, sz, idx, ink, bg, &GEO_ICON);
+/// 列表档的行内图标只有二十来像素：折角页会糊，这一档只留缩写。
+pub unsafe fn draw_list(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, _bg: u32) {
+    paint(hdc, x, y, sz, idx, ink, true);
 }
 
-/// 列表档的格式牌：没有 X，只有居中放大的格式名。
-pub unsafe fn draw_list(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32) {
-    paint(hdc, x, y, sz, idx, ink, bg, &GEO_LIST);
-}
-
-unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, bg: u32, g: &Geo) {
+/// 三个入口共用的一支笔：24 网格里画折角页，页身下半写缩写。
+/// 全部只用一支颜色，字色不取 `bg`——图标缓存拿 `bg` 当透明键，
+/// 同色的字会被整块抠掉。
+unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, small: bool) {
     let u = sz as f64 / 24.0;
-    let left = x + (g.left * u).round() as i32;
-    let top = y + (g.top * u).round() as i32;
-    // RoundRect 的右/下是开区间，补一格才和网格里的牌面对齐。
-    let right = x + (g.right * u).round() as i32 + 1;
-    let bottom = y + (g.bottom * u).round() as i32 + 1;
-    // 格式牌是内容标记，不跟皮肤圆角走：角半径只由本档版式（`g.rad`，24 网格）决定。
-    // `g.rad = 0` 的档（图标档）按直角出，绝不保底 2px，图标保持自身方牌形状。
-    let rad = if g.rad <= 0.0 { 0 } else { (g.rad * u).round().max(2.0) as i32 };
-    // 牌面走覆盖率蒙版：以前 `RoundRect` 的几何笔在四角是二值边界，小图标上尤其明显。
-    let plate = RECT { left, top, right, bottom };
-    let fill_c = mix(ink, bg, 0.90);
-    let w = (1.5 * u).round().max(1.0) as i32;
-    crate::glass::fill_round(hdc, &plate, rad, rad, fill_c, 255);
-    crate::glass::stroke_round(hdc, &plate, rad, ink, w, 255);
-
-    if g.has_x {
-        // 牌上的 X 直接照软件图标里那枚抠下来，只换颜色：形状、宽高比、
-        // 两笔的深浅和交叉处的叠色都原样保留。
-        stamp_x(hdc, x, y, u, ink, bg, g);
-    }
-
     let label = FMTS[idx].label;
-    let maxw = if g.fit {
-        // 有 X 的档左右各留 1.8，只有名字的档留 1.0，名字再大也不碰边框。
-        let pad = if g.has_x { 3.6 } else { 2.0 };
-        (((g.right - g.left) - pad) * u).round() as i32
+    if !small {
+        // 1.6 是 24 网格里的笔宽，stroke_svg 会按 u 一起缩放。
+        crate::glyphs::stroke_svg(hdc, x, y, u, ink, 1.6, LUCIDE_FILE);
+    }
+    // em24 = 字号（24 网格），pad = 左右留白，cy = 缩写墨迹中心高度。
+    // 有页的档把字压到 15.4，正好落在折角下方；纯字标档回到整格中心。
+    let (em24, pad, cy) = if small {
+        (9.0, 0.0, 12.0)
     } else {
-        0
+        (6.2, 2.0, 15.4)
     };
-    let fnm = if g.fit {
-        fit_font(hdc, cell(g.name_em / 24.0 * sz as f64), label, maxw)
-    } else {
-        font(cell(g.name_em / 24.0 * sz as f64), FW_BOLD.0 as i32)
+    let maxw = ((17.2 - 2.0 * pad) * u).round().max(1.0) as i32;
+    let fnm = fit_font(hdc, cell(em24 / 24.0 * sz as f64), label, maxw);
+    if fnm.is_invalid() {
+        return;
+    }
+    let center = y + (cy * u).round() as i32;
+    let base = match ink_box(hdc, fnm, label) {
+        Some((t, b)) => center + (t + b) / 2,
+        None => center,
     };
-    if !fnm.is_invalid() {
-        let center = y + (12.0 * u).round() as i32;
-        let base = match ink_box(hdc, fnm, label) {
-            Some((t, b)) => {
-                if g.has_x {
-                    y + (g.name_bot * u).round() as i32 - b
-                } else {
-                    center + (t + b) / 2
-                }
-            }
-            None => {
-                if g.has_x {
-                    y + (g.name_bot * u).round() as i32
-                } else {
-                    center
-                }
-            }
-        };
-        put(hdc, fnm, label, x, sz, base, ink);
-    }
+    put(hdc, fnm, label, x, sz, base, ink);
 }
 
-/// 软件图标那枚 X 原样采下来的蒙版，宽高 220×186。每像素两个字节：
-/// 覆盖度、深浅（0 = 亮笔，255 = 暗笔）。
-static XMASK: &[u8] = include_bytes!("resources/xmask.bin");
-const XMASK_W: i32 = 220;
-const XMASK_H: i32 = 186;
-
-/// 蒙版双线性取样，返回（覆盖度，深浅）。深浅按覆盖度加权，边缘不串色。
-fn mask_at(mx: f64, my: f64) -> (f64, f64) {
-    let fx = mx.clamp(0.0, (XMASK_W - 1) as f64);
-    let fy = my.clamp(0.0, (XMASK_H - 1) as f64);
-    let x0 = fx.floor() as i32;
-    let y0 = fy.floor() as i32;
-    let x1 = (x0 + 1).min(XMASK_W - 1);
-    let y1 = (y0 + 1).min(XMASK_H - 1);
-    let tx = fx - x0 as f64;
-    let ty = fy - y0 as f64;
-    let mut cov = 0.0;
-    let mut tone = 0.0;
-    for (yy, wy) in [(y0, 1.0 - ty), (y1, ty)] {
-        for (xx, wx) in [(x0, 1.0 - tx), (x1, tx)] {
-            let i = ((yy * XMASK_W + xx) * 2) as usize;
-            let c = XMASK[i] as f64 / 255.0;
-            let w = wx * wy;
-            cov += c * w;
-            tone += c * (XMASK[i + 1] as f64 / 255.0) * w;
-        }
-    }
-    (cov, if cov > 1e-6 { tone / cov } else { 0.5 })
-}
-
-fn split3(c: u32) -> (i32, i32, i32) {
-    (((c >> 16) & 255) as i32, ((c >> 8) & 255) as i32, (c & 255) as i32)
-}
-
-/// 直线插值。蒙版每一格的颜色都靠它混出来，走线性空间才不会把过渡压暗。
-fn lerp(a: u32, b: u32, t: f64) -> u32 {
-    let (ar, ag, ab) = split3(a);
-    let (br, bg, bb) = split3(b);
-    let m = |p: i32, q: i32| (p as f64 + (q - p) as f64 * t).round().clamp(0.0, 255.0) as u32;
-    (m(ar, br) << 16) | (m(ag, bg) << 8) | m(ab, bb)
-}
-
-/// 把 X 按目标尺寸重采样成一块 32 位点阵直接贴上去。缩小时按盒式平均取样，
-/// 48 像素的牌上边才不锯齿；牌底是实色，边缘可以直接混进底色，不用再描一遍。
-unsafe fn stamp_x(hdc: HDC, x: i32, y: i32, u: f64, ink: u32, bg: u32, g: &Geo) {
-    let w = (g.x_w * u).round().max(2.0) as i32;
-    let h = ((w as f64) * XMASK_H as f64 / XMASK_W as f64).round().max(2.0) as i32;
-    let x0 = x + (12.0 * u).round() as i32 - w / 2;
-    let y0 = y + (g.x_top * u).round() as i32;
-    let sx = XMASK_W as f64 / w as f64;
-    let sy = XMASK_H as f64 / h as f64;
-    let steps = sx.max(sy).ceil().clamp(1.0, 10.0) as i32;
-    let plate = mix(ink, bg, 0.90);
-    // 亮笔就是格式的标准色，暗笔压到六成，深浅比照软件图标那两笔。
-    let dark = lerp(ink, 0, 0.40);
-    let mut buf = vec![0u32; (w * h) as usize];
-    for dy in 0..h {
-        for dx in 0..w {
-            let mut cov = 0.0;
-            let mut tone = 0.0;
-            for j in 0..steps {
-                for i in 0..steps {
-                    let mx = (dx as f64 + (i as f64 + 0.5) / steps as f64) * sx;
-                    let my = (dy as f64 + (j as f64 + 0.5) / steps as f64) * sy;
-                    let (c, t) = mask_at(mx, my);
-                    cov += c;
-                    tone += c * t;
-                }
-            }
-            let n = (steps * steps) as f64;
-            cov /= n;
-            let t = if cov > 1e-6 { tone / (cov * n) } else { 0.5 };
-            buf[(dy * w + dx) as usize] = lerp(plate, lerp(ink, dark, t), cov);
-        }
-    }
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let _ = SetDIBitsToDevice(
-        hdc,
-        x0,
-        y0,
-        w as u32,
-        h as u32,
-        0,
-        0,
-        0,
-        h as u32,
-        buf.as_ptr() as *const core::ffi::c_void,
-        &bmi,
-        DIB_RGB_COLORS,
-    );
-}
-
-/// 字号直接就是 lfHeight：GDI 这个值量出来就是字形的 em 大小，
-/// 早先按 ascent+descent 乘 1.33 会把整块放大三成。
-fn cell(em: f64) -> i32 {
-    (em.round() as i32).max(5)
-}
-
-/// 名字放不下时按宽度缩一档；16 像素档的四个字母要靠这步留住牌内。
+/// 缩写按页内可用宽度缩字号；字重 600 比旧牌的 800 轻一档，WEBP / AVIF
+/// 这类四个字母也碰不到页边，小尺寸不糊。
 unsafe fn fit_font(hdc: HDC, em: i32, s: &str, maxw: i32) -> HFONT {
-    let f = font(em, FW_EXTRABOLD.0 as i32);
+    const WEIGHT: i32 = 600;
+    let f = font(em, WEIGHT);
     if maxw <= 0 || f.is_invalid() {
         return f;
     }
@@ -347,7 +232,13 @@ unsafe fn fit_font(hdc: HDC, em: i32, s: &str, maxw: i32) -> HFONT {
         return f;
     }
     let n = (em as f64 * maxw as f64 / w as f64).floor() as i32;
-    font(n.max(4), FW_EXTRABOLD.0 as i32)
+    font(n.max(4), WEIGHT)
+}
+
+/// 字号直接就是 lfHeight：GDI 这个值量出来就是字形的 em 大小，
+/// 早先按 ascent+descent 乘 1.33 会把整块放大三成。
+fn cell(em: f64) -> i32 {
+    (em.round() as i32).max(5)
 }
 
 thread_local! {

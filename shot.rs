@@ -11,12 +11,9 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,6 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, PCWSTR};
 
 use crate::View;
 
@@ -479,10 +477,7 @@ unsafe fn windows(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<RECT> {
         vw,
         vh,
     };
-    let _ = EnumWindows(
-        Some(win_cb),
-        LPARAM(&mut c as *mut WinCtx as isize),
-    );
+    let _ = EnumWindows(Some(win_cb), LPARAM(&mut c as *mut WinCtx as isize));
     c.v
 }
 
@@ -756,7 +751,14 @@ unsafe fn label(hdc: HDC, s: &Shot, r: RECT, text: &str) {
         right: bg.right - pad,
         bottom: bg.bottom - pad,
     };
-    crate::ui::paint_gdi::text(hdc, &t, text, 0xff_ffff, s.font, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    crate::ui::paint_gdi::text(
+        hdc,
+        &t,
+        text,
+        0xff_ffff,
+        s.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
 }
 
 /// 顶部那条操作提示
@@ -783,7 +785,14 @@ unsafe fn hint(hdc: HDC, s: &Shot) {
         right: bg.right - pad,
         bottom: bg.bottom - pad,
     };
-    crate::ui::paint_gdi::text(hdc, &t, msg, 0xff_ffff, s.font, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    crate::ui::paint_gdi::text(
+        hdc,
+        &t,
+        msg,
+        0xff_ffff,
+        s.font,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
 }
 
 fn w(s: &str) -> Vec<u16> {

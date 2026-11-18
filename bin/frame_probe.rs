@@ -9,7 +9,7 @@
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, HGDIOBJ, SelectObject,
 };
 use xsee_host::frame::{self, Style};
@@ -24,7 +24,11 @@ const LEFT: f64 = 24.0;
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "frame_probe.png".into());
-    let k: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0f64).max(0.25);
+    let k: f64 = args
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0f64)
+        .max(0.25);
     // 布局尺寸乘完要取整：210×2=420 是整数，非整数缩放（1.25/1.5）走 round，
     // 和 `ui::tokens` 那套"逻辑尺寸 × k 再取整"的口径一致。
     // 第四个参数可以改面板高度（CSS px），用来验高面板上 D 的渐变铺多深。
@@ -61,7 +65,12 @@ fn main() {
 
         for (st, y) in [(Style::C, 24.0), (Style::D, 24.0 + ph_css + 24.0)] {
             let top = px(y);
-            let r = RECT { left, top, right: left + pw, bottom: top + ph };
+            let r = RECT {
+                left,
+                top,
+                right: left + pw,
+                bottom: top + ph,
+            };
             frame::paint(mem, &r, rad, st);
         }
 
@@ -84,8 +93,9 @@ fn main() {
         let _ = DeleteObject(HGDIOBJ(dib.0));
         let _ = DeleteDC(mem);
 
-        let img = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w as u32, h as u32, rgba)
-            .expect("buffer");
+        let img =
+            image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w as u32, h as u32, rgba)
+                .expect("buffer");
         img.save(&out).expect("save png");
         println!("wrote {out}  {w}x{h}  scale={k}");
     }

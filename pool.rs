@@ -16,8 +16,8 @@ use windows::Win32::System::Ioctl::{
     STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
 };
 
-use crate::job;
 use crate::Thumb;
+use crate::job;
 
 /// 读盘闸门。机械盘上几路同时读会互相打断寻道——README 里"并发加到 8 只换来约 2×"
 /// 就是这个。令牌数按盘自己报的寻道代价给：要寻道的给 3，不寻道的给到 8（等于不限）。
@@ -60,7 +60,10 @@ fn io_gate(path: &str) -> &'static Sem {
                 Some(false) => 8,
                 None => 8,
             });
-        Sem { free: Mutex::new(n.max(1)), cv: Condvar::new() }
+        Sem {
+            free: Mutex::new(n.max(1)),
+            cv: Condvar::new(),
+        }
     })
 }
 
@@ -221,7 +224,11 @@ impl Pool {
             })
             .collect();
         drop(done_tx);
-        Pool { q, done, workers: handles }
+        Pool {
+            q,
+            done,
+            workers: handles,
+        }
     }
 
     pub fn submit(&self, idxs: &[usize]) {
@@ -304,7 +311,10 @@ mod tests {
     /// 闸门的并发上限是真上限：12 条线程抢一个 3 的闸，同时在里的最多只能有 3 个。
     #[test]
     fn 信号量不会放过超过上限的并发() {
-        let sem = Sem { free: Mutex::new(3), cv: Condvar::new() };
+        let sem = Sem {
+            free: Mutex::new(3),
+            cv: Condvar::new(),
+        };
         let now = AtomicUsize::new(0);
         let hi = AtomicUsize::new(0);
         std::thread::scope(|sp| {
@@ -319,7 +329,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(hi.load(Ordering::SeqCst), 3, "同时在里的数量应当正好贴着上限");
+        assert_eq!(
+            hi.load(Ordering::SeqCst),
+            3,
+            "同时在里的数量应当正好贴着上限"
+        );
     }
 
     /// 撤回只摘还在队里的那些，并回报摘掉了谁——界面拿这个名单把它们从"已排队"里
@@ -327,7 +341,7 @@ mod tests {
     #[test]
     fn 撤回只摘还在队里的() {
         let paths: Vec<String> = (0..6).map(|i| format!("样本{i}")).collect();
-        let p = Pool::start(paths, 181, 125, 0, false, false, false);
+        let p = Pool::start(paths, crate::THUMB_TIER.0, crate::THUMB_TIER.1, 0, false, false, false);
         p.submit(&(0..6).collect::<Vec<_>>());
         assert_eq!(p.pending(), 6);
         let back = p.revoke(|i| i < 4);

@@ -1,8 +1,8 @@
 /// 缩放插值模式对比：同一张图、同一个目标框，五种模式各量两遍取快的。
 use std::time::Instant;
 
-use xsee_host::job;
 use windows::Win32::Graphics::Imaging::*;
+use xsee_host::job;
 
 const MODES: [(&str, WICBitmapInterpolationMode); 5] = [
     ("最近邻", WICBitmapInterpolationModeNearestNeighbor),
@@ -35,8 +35,16 @@ fn main() {
     println!("目标框 {}x{}，每种模式两遍取快的", bw, bh);
     println!("{:<8} {:<10}{}", "文件", "原图", "五种插值模式的耗时");
     for path in &files {
-        let name = path.rsplit('\\').next().unwrap_or(path).split_once("__").map(|(a, _)| a.to_string()).unwrap_or_default();
-        let Ok((nw, nh)) = job::open_size(path) else { continue };
+        let name = path
+            .rsplit('\\')
+            .next()
+            .unwrap_or(path)
+            .split_once("__")
+            .map(|(a, _)| a.to_string())
+            .unwrap_or_default();
+        let Ok((nw, nh)) = job::open_size(path) else {
+            continue;
+        };
         let mut row = Vec::new();
         for (label, mode) in MODES {
             let mut best = f64::MAX;

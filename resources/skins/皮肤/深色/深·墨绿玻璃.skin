@@ -36,12 +36,12 @@ g.space_xxl=26
 g.space_xxxl=32
 
 sf.opacity=0.14
-sf.blur_sigma=44
+sf.blur_sigma=8
 sf.blur_radius=34
 sf.tint=0xe2e9e6
 sf.shadow_alpha=0.9
 sf.shadow_blur=44
-sf.shadow_dy=22
+sf.shadow_dy=6
 sf.hi=0.45
 sf.stroke_w=2
 sf.frame=1
@@ -202,3 +202,4 @@ sf.blank_img=
 # ── 本次新写出的键（原文件里没有）──
 ink4.white=0xe2e9e6
 ink4.gray=0x708176
+

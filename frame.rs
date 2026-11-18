@@ -42,7 +42,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
     HGDIOBJ, SelectObject,
 };
@@ -103,7 +103,10 @@ mod tests {
         assert_eq!(style_of(1), Some(Style::C));
         // 老皮肤不带 `sf.frame`：缺省 1，观感仍是 C。
         assert_eq!(crate::theme::Visual::default().frame(), 1);
-        assert_eq!(style_of(crate::theme::Visual::default().frame()), Some(Style::C));
+        assert_eq!(
+            style_of(crate::theme::Visual::default().frame()),
+            Some(Style::C)
+        );
     }
 }
 
@@ -188,12 +191,24 @@ struct RR {
 
 impl RR {
     fn new(r: &RECT, rad: f64) -> RR {
-        RR { l: r.left as f64, t: r.top as f64, r: r.right as f64, b: r.bottom as f64, rad }
+        RR {
+            l: r.left as f64,
+            t: r.top as f64,
+            r: r.right as f64,
+            b: r.bottom as f64,
+            rad,
+        }
     }
 
     /// 长胖 d：四边外扩，圆角半径同步 +d —— CSS 的 box-shadow spread 就是这个语义。
     fn grow(&self, d: f64) -> RR {
-        RR { l: self.l - d, t: self.t - d, r: self.r + d, b: self.b + d, rad: self.rad + d }
+        RR {
+            l: self.l - d,
+            t: self.t - d,
+            r: self.r + d,
+            b: self.b + d,
+            rad: self.rad + d,
+        }
     }
 
     /// 内缩 d：inset 的 spread 走这条。
@@ -203,7 +218,11 @@ impl RR {
 
     /// 整体下移 dy：`inset 0 1px 0` 里那个"洞"就是它。
     fn down(&self, dy: f64) -> RR {
-        RR { t: self.t + dy, b: self.b + dy, ..*self }
+        RR {
+            t: self.t + dy,
+            b: self.b + dy,
+            ..*self
+        }
     }
 
     /// 有符号距离，负在里面、0 在边上。
@@ -404,7 +423,14 @@ unsafe fn tpl(h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u32) -> Opt
         return Some(t);
     }
     let f = bake(cap * 2 + 1, h, rad, st, k, grad, edge)?;
-    let t = Tpl { bmp: f.bmp, bits: f.bits, w: f.w, h: f.h, m: f.m, cap };
+    let t = Tpl {
+        bmp: f.bmp,
+        bits: f.bits,
+        w: f.w,
+        h: f.h,
+        m: f.m,
+        cap,
+    };
     TPLS.with(|m| {
         let mut t2 = m.borrow_mut();
         if t2.len() > 24 {
@@ -419,7 +445,15 @@ unsafe fn tpl(h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u32) -> Opt
 
 /// 按目标宽度用模板拼一张完整的边框位图：左 cap 列原样抄、中间用那 1 列横铺、
 /// 右 cap 列抄模板右侧。展开动画里宽度每帧都变，这一步只是行复制，不再跑 SDF。
-unsafe fn stamp(w: i32, h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u32) -> Option<Frame> {
+unsafe fn stamp(
+    w: i32,
+    h: i32,
+    rad: i32,
+    st: Style,
+    k: f64,
+    grad: bool,
+    edge: u32,
+) -> Option<Frame> {
     let t = tpl(h, rad, st, k, grad, edge)?;
     let cap = t.cap;
     // 窄到两角都放不下就退回整块烘，免得拼出来两角重叠。
@@ -466,7 +500,13 @@ unsafe fn stamp(w: i32, h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u
             cap_u,
         );
     }
-    Some(Frame { bmp: dib, w: ew, h: eh, m: t.m, bits: dst })
+    Some(Frame {
+        bmp: dib,
+        w: ew,
+        h: eh,
+        m: t.m,
+        bits: dst,
+    })
 }
 
 /// 画边框。坐标口径和 `glass::pane()` 一样（面板矩形 + 圆角半径，都是物理像素），
@@ -541,7 +581,11 @@ unsafe fn paint_ex(hdc: HDC, r: &RECT, rad: i32, st: Style, grad_on: bool, edge:
     // D 的渐变按面板高度的 18% 往下铺，比圆角深得多（400px 高的面板就是 72px）。
     // 顶带必须整段盖住它：原来上下都按圆角深度切，渐变在带底以下就被丢了，
     // 会在带底留下一道 alpha 10 → 0 的横向硬边。
-    let grad = if st == Style::D && grad_on { (h as f64 * D_STOP).ceil() as i32 } else { 0 };
+    let grad = if st == Style::D && grad_on {
+        (h as f64 * D_STOP).ceil() as i32
+    } else {
+        0
+    };
     let cap_bot = (m + rad + line + 2).min(bh);
     let cap_top = (m + grad + line + 2).max(cap_bot).min(bh);
     let side = (m + line + 2).min(bw / 2);
@@ -565,7 +609,19 @@ unsafe fn paint_ex(hdc: HDC, r: &RECT, rad: i32, st: Style, grad_on: bool, edge:
     // 左、右两条只补中间那段，别和上下两条重叠（重叠会叠两次，弧上就发黑）
     let mid = bh - cap_top - cap_bot;
     if mid > 0 {
-        let _ = AlphaBlend(hdc, x0, y0 + cap_top, side, mid, src, 0, cap_top, side, mid, bf);
+        let _ = AlphaBlend(
+            hdc,
+            x0,
+            y0 + cap_top,
+            side,
+            mid,
+            src,
+            0,
+            cap_top,
+            side,
+            mid,
+            bf,
+        );
         let _ = AlphaBlend(
             hdc,
             x0 + bw - side,
@@ -585,7 +641,15 @@ unsafe fn paint_ex(hdc: HDC, r: &RECT, rad: i32, st: Style, grad_on: bool, edge:
 }
 
 /// 烘一张 (w+2m)×(h+2m) 的预乘位图：面板矩形外扩外描的宽度，正好装下那一圈。
-unsafe fn bake(w: i32, h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u32) -> Option<Frame> {
+unsafe fn bake(
+    w: i32,
+    h: i32,
+    rad: i32,
+    st: Style,
+    k: f64,
+    grad: bool,
+    edge: u32,
+) -> Option<Frame> {
     // 外描占 `1px × 倍率` 那么多物理像素，缓冲往外让 ceil 个整像素（1.25x + ×2 = 2.5 → 让 3）。
     let line = k * line_mul();
     let m = line.ceil().max(1.0) as i32;
@@ -617,7 +681,12 @@ unsafe fn bake(w: i32, h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u3
     let buf = std::slice::from_raw_parts_mut(bits as *mut u32, (ew * eh) as usize);
 
     // 缓冲左上角对应"面板左上角再往外 m"，所以面板矩形整体 +m 后再画。
-    let body = RECT { left: m, top: m, right: w + m, bottom: h + m };
+    let body = RECT {
+        left: m,
+        top: m,
+        right: w + m,
+        bottom: h + m,
+    };
     let shape = RR::new(&body, rad as f64);
 
     match st {
@@ -651,7 +720,11 @@ unsafe fn bake(w: i32, h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u3
                     0.0,
                     &Shape::Whole(shape),
                     0xffffff,
-                    Tone::Grad { top: body.top as f64, len, a0: (D_GRAD * 255.0).round() },
+                    Tone::Grad {
+                        top: body.top as f64,
+                        len,
+                        a0: (D_GRAD * 255.0).round(),
+                    },
                 );
             }
             // inset 0 1px 0 rgba(255,255,255,.10) —— 也按倍率加粗，和 C 一样是 2px。
@@ -659,5 +732,11 @@ unsafe fn bake(w: i32, h: i32, rad: i32, st: Style, k: f64, grad: bool, edge: u3
             fill(buf, ew, eh, 0.0, 0.0, &top, 0xffffff, Tone::Solid(D_TOP));
         }
     }
-    Some(Frame { bmp: dib, w: ew, h: eh, m, bits: bits as *mut u32 })
+    Some(Frame {
+        bmp: dib,
+        w: ew,
+        h: eh,
+        m,
+        bits: bits as *mut u32,
+    })
 }

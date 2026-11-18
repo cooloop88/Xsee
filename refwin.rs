@@ -20,15 +20,16 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::ui::menu;
-use crate::ui::palette::{SkinRoles, StateRole, TextRole};
 use crate::ui::paint_px::{
-    block, close as close_px, cut_corners, opaque, put, restore_corners, ring,
-    save_corners, titlebar, titlebar_metrics, titlebar_text, veil as veil_px, CloseColors,
+    CloseColors, block, close as close_px, cut_corners, opaque, put, restore_corners, ring,
+    save_corners, titlebar, titlebar_metrics, titlebar_text, veil as veil_px,
 };
+use crate::ui::palette::{SkinRoles, StateRole, TextRole};
 use crate::ui::tokens::Tokens;
-use crate::{appicon, job, View};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use crate::{View, appicon, job};
+use windows::Win32::Foundation::{
+    COLORREF, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
@@ -46,6 +47,7 @@ use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
 
 const CLASS: &str = "XseeRefWnd";
 /// 后台那张解码回来了
@@ -85,7 +87,8 @@ const STEP: f64 = 1.1;
 const SCALE_MIN: f64 = 0.02;
 const SCALE_MAX: f64 = 40.0;
 /// 解码缓冲的上限。超过它先等比压到这一档，不然几张大图就把内存吃穿。
-const MAX_PIX: u64 = 16_000_000;
+/// 摘下来的悬浮图（`floatwin`）往原图里现取档时也顶到这一条：两边同一个内存口径。
+pub(crate) const MAX_PIX: u64 = 16_000_000;
 /// 一张图刚摆进画布时最多占掉视口的这一成，剩下的留白给他拖
 const OCCUPY: f64 = 0.7;
 /// 排图的边距
@@ -126,7 +129,11 @@ impl Face {
             line: th.skin.line,
             ink: th.skin.ink,
             dim: th.skin.text(TextRole::Secondary),
-            hov: if th.skin.hov_bg != 0 { th.skin.hov_bg } else { th.skin.state(StateRole::Hover) },
+            hov: if th.skin.hov_bg != 0 {
+                th.skin.hov_bg
+            } else {
+                th.skin.state(StateRole::Hover)
+            },
             popup: th.skin.popup,
             off: th.skin.text(TextRole::Disabled),
             sep: th.skin.line_soft,
@@ -209,7 +216,15 @@ fn menu_on(id: usize, card: Option<usize>, paste: bool) -> bool {
 /// 开弹层：记下压在哪个卡片上，顺便现查一次剪贴板。
 fn open_menu(s: &mut State, x: i32, y: i32) {
     let card = hit(s, x, y).map(|i| s.cards[i].id);
-    s.menu = Some(Menu { x, y, card, paste: clip_ready(), mw: 0, hot: -1, rows: Vec::new() });
+    s.menu = Some(Menu {
+        x,
+        y,
+        card,
+        paste: clip_ready(),
+        mw: 0,
+        hot: -1,
+        rows: Vec::new(),
+    });
 }
 
 /// 收起弹层，有收才重推一面
@@ -286,7 +301,11 @@ fn state() -> &'static Mutex<Option<State>> {
 fn theme_of(dpi: i32) -> crate::theme::Theme {
     // 宿主喂过皮肤名就用宿主那份（菜单的字/底跟全软件同一张脸）；
     // 还没喂过（直接命令行起画布）才落回出厂默认。
-    let name = SKIN.lock().unwrap().clone().unwrap_or_else(crate::theme::default_name);
+    let name = SKIN
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(crate::theme::default_name);
     crate::theme::Theme::new(&name, "", dpi as f64 / 96.0)
 }
 
@@ -382,7 +401,12 @@ pub fn wheel_here(wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 fn pw(s: &str) -> &'static [u16] {
-    Box::leak(s.encode_utf16().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
+    Box::leak(
+        s.encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+            .into_boxed_slice(),
+    )
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -460,7 +484,12 @@ fn ensure(pick: HWND) -> Option<HWND> {
         let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
             mi.rcWork
         } else {
-            RECT { left: 0, top: 0, right: 1280, bottom: 1024 }
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 1024,
+            }
         };
         // 参考图窗是浮板，不跟主窗同框：原来占工作区六成，留四成给他正在用的软件
         let ww = ((work.right - work.left) * 6 / 10).max(480).min(820);
@@ -563,7 +592,15 @@ fn add_file(path: &str, at: Option<(i32, i32)>) {
             x = ax - dw / 2 - s.panx;
             y = ay - dh / 2 - s.pany;
         }
-        s.cards.push(Card { id, path: path.to_string(), view: None, x, y, scale, base: (nw, nh) });
+        s.cards.push(Card {
+            id,
+            path: path.to_string(),
+            view: None,
+            x,
+            y,
+            scale,
+            base: (nw, nh),
+        });
     }
     let hp = hwnd.0 as isize;
     let p = path.to_string();
@@ -603,7 +640,15 @@ fn paste_clip() {
             let mut g = state().lock().unwrap();
             let Some(s) = g.as_mut() else { return };
             let (x, y, scale) = slot(s, base.0, base.1);
-            s.cards.push(Card { id, path: String::new(), view: Some(v), x, y, scale, base });
+            s.cards.push(Card {
+                id,
+                path: String::new(),
+                view: Some(v),
+                x,
+                y,
+                scale,
+                base,
+            });
         }
         kick();
         return;
@@ -624,7 +669,10 @@ unsafe fn menu_act(hwnd: HWND, id: usize, card: Option<usize>) {
             let mut done = false;
             {
                 let g = state().lock().unwrap();
-                if let Some(c) = g.as_ref().and_then(|s| s.cards.iter().find(|c| c.id == want)) {
+                if let Some(c) = g
+                    .as_ref()
+                    .and_then(|s| s.cards.iter().find(|c| c.id == want))
+                {
                     // 画布上手上那份像素优先：现成的，点一下就写完，不用再等一次全尺寸解码。
                     // 只有还没解回来的那张才回头读文件。
                     if let Some(v) = &c.view {
@@ -703,14 +751,18 @@ fn decode(id: usize, hp: isize, path: &str) {
             (nw, nh)
         }
     };
-    let Some(v) = job::decode_view(path, bw, bh).ok() else { return };
+    let Some(v) = job::decode_view(path, bw, bh).ok() else {
+        return;
+    };
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         return;
     }
     {
         let mut g = state().lock().unwrap();
         let Some(s) = g.as_mut() else { return };
-        let Some(c) = s.cards.iter_mut().find(|c| c.id == id) else { return };
+        let Some(c) = s.cards.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
         if c.base.0 > 0 && v.w > 0 {
             c.scale = (c.scale * c.base.0 as f64 / v.w as f64).clamp(SCALE_MIN, SCALE_MAX);
             c.base = (v.w, v.h);
@@ -935,7 +987,15 @@ unsafe fn read_clip_bitmap() -> Option<View> {
     };
     let mut px = vec![0u8; (w as usize) * (hh as usize) * 4];
     let hdc = GetDC(None);
-    let n = GetDIBits(hdc, hb, 0, hh as u32, Some(px.as_mut_ptr() as *mut core::ffi::c_void), &mut bmi, DIB_RGB_COLORS);
+    let n = GetDIBits(
+        hdc,
+        hb,
+        0,
+        hh as u32,
+        Some(px.as_mut_ptr() as *mut core::ffi::c_void),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
     let _ = ReleaseDC(None, hdc);
     if n == 0 {
         return None;
@@ -944,7 +1004,13 @@ unsafe fn read_clip_bitmap() -> Option<View> {
     for p in px.chunks_exact_mut(4) {
         p[3] = 255;
     }
-    Some(View { w: w as u32, h: hh as u32, nw: w as u32, nh: hh as u32, px })
+    Some(View {
+        w: w as u32,
+        h: hh as u32,
+        nw: w as u32,
+        nh: hh as u32,
+        px,
+    })
 }
 
 /// 头里那几个字段按小端手动取，不拿指针去猜对齐
@@ -1004,7 +1070,13 @@ fn dib_to_view(b: &[u8]) -> Option<View> {
             }
         }
     }
-    Some(View { w: w as u32, h: h as u32, nw: w as u32, nh: h as u32, px })
+    Some(View {
+        w: w as u32,
+        h: h as u32,
+        nw: w as u32,
+        nh: h as u32,
+        px,
+    })
 }
 
 /// 整面重画一次，交给系统合成。分层窗口不发 WM_PAINT，看到的和透出去的都出自这张面。
@@ -1046,7 +1118,9 @@ unsafe fn push(hwnd: HWND) {
     std::slice::from_raw_parts_mut(px, n).fill((s.bg as u32) << 24);
     let mut boxes: Vec<RECT> = Vec::with_capacity(s.cards.len());
     for c in &s.cards {
-        let (Some(v), Some(d)) = (&c.view, on_screen(c, s)) else { continue };
+        let (Some(v), Some(d)) = (&c.view, on_screen(c, s)) else {
+            continue;
+        };
         dib(hdc, &d, v);
         boxes.push(d);
     }
@@ -1067,7 +1141,19 @@ unsafe fn push(hwnd: HWND) {
     let ed = strip_of(s.dpi);
     // 先按覆盖度把四角裁圆，再描边：顺序反了的话弧线会被裁角那一步再乘一次，细一半。
     cut_corners(px, w, h, rad);
-    ring(px, w, h, &RECT { left: 0, top: 0, right: w, bottom: h }, rad, ed.edge);
+    ring(
+        px,
+        w,
+        h,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        rad,
+        ed.edge,
+    );
     let _ = GdiFlush();
     let size = SIZE { cx: w, cy: h };
     let pos = POINT { x: org.x, y: org.y };
@@ -1168,7 +1254,12 @@ unsafe fn paint_strip(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     s.strip = sh;
     s.cls = cls;
     let k = |v: i32| v * s.dpi / 96;
-    let top = RECT { left: 0, top: 0, right: w, bottom: sh };
+    let top = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: sh,
+    };
     // 底：整条铺一块纯色，走像素后端（GDI 填充会把 alpha 抹成 0）。
     titlebar(px, w, h, &tk, st.bar, st.edge);
     let f = HFONT(s.font as *mut core::ffi::c_void);
@@ -1179,8 +1270,18 @@ unsafe fn paint_strip(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     let tw = k(120);
     let tr_left = (s.cls.left - k(12) - tw).max(k(120));
     let tt = (k(3)).max(2);
-    s.trk = RECT { left: tr_left, top: mid - tt / 2, right: tr_left + tw, bottom: mid - tt / 2 + tt };
-    s.sld = RECT { left: tr_left - k(6), top: 0, right: s.cls.left - k(4), bottom: sh };
+    s.trk = RECT {
+        left: tr_left,
+        top: mid - tt / 2,
+        right: tr_left + tw,
+        bottom: mid - tt / 2 + tt,
+    };
+    s.sld = RECT {
+        left: tr_left - k(6),
+        top: 0,
+        right: s.cls.left - k(4),
+        bottom: sh,
+    };
     let lab_w = k(28);
     // 轨道、走过的这一截、滑块头不再各定一枚灰：全都从底色往字色方向掺出来，
     // 皮肤一换它们自己跟着换，深浅也始终咬得住在同一档上。
@@ -1191,12 +1292,29 @@ unsafe fn paint_strip(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         px,
         w,
         h,
-        &RECT { left: s.trk.left, top: s.trk.top, right: kx, bottom: s.trk.bottom },
+        &RECT {
+            left: s.trk.left,
+            top: s.trk.top,
+            right: kx,
+            bottom: s.trk.bottom,
+        },
         th::mix(st.bar, st.fg, 0.72),
     );
     // 头：一枚小圆点压在轨道正中。原来那截 13×9 的方块比字还抢眼。
     let kr = (k(4)).max(3);
-    block(px, w, h, &RECT { left: kx - kr, top: mid - kr, right: kx + kr + 1, bottom: mid + kr + 1 }, kr - 1, st.fg);
+    block(
+        px,
+        w,
+        h,
+        &RECT {
+            left: kx - kr,
+            top: mid - kr,
+            right: kx + kr + 1,
+            bottom: mid + kr + 1,
+        },
+        kr - 1,
+        st.fg,
+    );
     // 悬停只落在关闭键上：鼠标跨过那一格就要重推一面，别的一路都不管
     let hot = over(&s.cls, s.hover.0, s.hover.1);
     close_px(
@@ -1205,10 +1323,23 @@ unsafe fn paint_strip(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         h,
         &s.cls,
         &tk,
-        crate::ui::control::State { hover: hot, ..Default::default() },
-        CloseColors { hover: st.hot, press: st.hot, ink: st.fg, dim: st.dim },
+        crate::ui::control::State {
+            hover: hot,
+            ..Default::default()
+        },
+        CloseColors {
+            hover: st.hot,
+            press: st.hot,
+            ink: st.fg,
+            dim: st.dim,
+        },
     );
-    let lr = RECT { left: tr_left - k(10) - lab_w, top: 0, right: tr_left - k(10), bottom: sh };
+    let lr = RECT {
+        left: tr_left - k(10) - lab_w,
+        top: 0,
+        right: tr_left - k(10),
+        bottom: sh,
+    };
     crate::ui::paint_gdi::text(
         hdc,
         &lr,
@@ -1226,6 +1357,32 @@ unsafe fn paint_strip(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     };
     // 标题文字仍用同一支 GDI 笔（像素后端没有字模）；左内缩与竖直居中由统一层给。
     titlebar_text(hdc, &tk, top, nr.right, name, st.ink, f);
+    // 标题条中间那枚 Xsee 字标：纯静态（他 2026-11-10 定：只有主窗、查看窗、编辑窗
+    // 顶条的 logo 有互动，其余窗一律不响应）。夹在名字和右边那组控件之间居中，
+    // 放不下就不画，绝不压字。
+    {
+        let th = theme_of(s.dpi);
+        let bw = crate::glass::brand_small_w(hdc, &th, sh);
+        let gap = k(12);
+        let left = (w - bw) / 2;
+        let l_min = k(12) + text_w(hdc, f, name) + gap;
+        let r_max = (tr_left - k(14) - lab_w).max(k(12));
+        if left >= l_min && left + bw <= r_max - gap {
+            crate::glass::brand_small(
+                hdc,
+                &th,
+                RECT {
+                    left,
+                    top: 0,
+                    right: left + bw,
+                    bottom: sh,
+                },
+                0,
+            );
+            // 字标用的是它自己那支笔，画完还回标题这条（后面还有整条钉不透那一步）。
+            SelectObject(hdc, HGDIOBJ(f.0));
+        }
+    }
     // 上面那些字是 GDI 写的，alpha 落成了什么都可能；整条钉回不透。
     opaque(px, w, h, &top);
 }
@@ -1243,13 +1400,12 @@ unsafe fn text_w(hdc: HDC, f: HFONT, t: &str) -> i32 {
 /// 皮肤一换整套跟着换。
 unsafe fn paint_menu(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     use crate::theme as th;
-    let (mx, my, card, hot, mw0) = match s.menu.as_ref() {
-        Some(m) => (m.x, m.y, m.card, m.hot, m.mw),
+    let (mx, my, card, mw0) = match s.menu.as_ref() {
+        Some(m) => (m.x, m.y, m.card, m.mw),
         None => return,
     };
     let paste = s.menu.as_ref().is_some_and(|m| m.paste);
     let st = strip_of(s.dpi);
-    let fc = face_of(s.dpi);
     let k = s.dpi as f64 / 96.0;
     // (那一行的字, 快捷键, 编号, 上面要不要一道分隔线, 左边那一列的图形)
     let items = [
@@ -1274,33 +1430,61 @@ unsafe fn paint_menu(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
             kw = kw.max(text_w(hdc, f, key));
         }
     }
-    let mw = if mw0 > 0 { mw0 } else { th::menu_width(k, lw, kw) };
+    let mw = if mw0 > 0 {
+        mw0
+    } else {
+        th::menu_width(k, lw, kw)
+    };
     let mh = rh * items.len() as i32 + sep_h * seps + tk.px(th::MENU_INSET_Y);
     // 贴着右边或下边右键时往回收，这块画布比菜单大不了多少的时候也不能出去
     let x = mx.clamp(2, (w - mw - 2).max(2));
     let y = my.clamp(s.strip + 2, (h - mh - 2).max(s.strip + 2));
-    let panel = RECT { left: x, top: y, right: x + mw, bottom: y + mh };
-    // 弹层的圆角和这扇窗口自己的四角同一个值。
+    let panel = RECT {
+        left: x,
+        top: y,
+        right: x + mw,
+        bottom: y + mh,
+    };
+    // 弹层底色与主窗右键菜单、四栏、对话框**同一支接口**：`glass::surf_flat`
+    // （`sf.tint` 按 `sf.opacity` 压到地面上）。以前这里直接铺 `skin.popup`，
+    // 是第二套色，拖「玻璃不透明度」只有主窗那边动。
+    //
+    // 唯一的分歧是"实"：主窗菜单底下是墙和卡片，糊影本身就是它的底；这块底下
+    // 压的是照片，5.5% 的纱压不住字，所以这里按同一支接口取**预合成色**铺实。
+    let tm = theme_of(s.dpi);
+    let face = crate::glass::surf_flat(&tm.skin, true);
+    // 投影走主窗口同一档真高斯：以前那把"同尺寸灰纱往右下让 6 像素"是假装投影。
     let rad = menu::panel_radius(&tk);
-    // 投影走主窗口同一档真高斯（`glass::drop_shadow_ring`）：以前那把"同尺寸灰纱
-    // 往右下让 6 像素"是老板那版假装投影的土办法，压在图上就是一块发白的方块。
     crate::frame::set_scale(k);
     crate::glass::drop_shadow_ring(hdc, &panel, rad, k);
     // 圆角外面要露出底下压着的图，所以先把四角备份下来，画完再按覆盖度混回去。
     let under = save_corners(px, w, h, &panel, rad);
-    put(px, w, h, &panel, fc.popup);
+    put(px, w, h, &panel, face);
     // 行和矩形一一对应；分隔行也进表，`draw_panel` 才有一处统一的行高口径。
     let mut rws: Vec<menu::Row> = Vec::with_capacity(items.len() + seps as usize);
     let mut layout: Vec<(usize, RECT)> = Vec::with_capacity(items.len() + seps as usize);
     let mut cy = y + inset;
-    for (i, (t, key, id, sp, ic)) in items.into_iter().enumerate() {
+    for (t, key, id, sp, ic) in items {
         if sp {
             let idx = rws.len();
             rws.push(menu::Row::separator());
-            layout.push((idx, RECT { left: x, top: cy, right: x + mw, bottom: cy + sep_h }));
+            layout.push((
+                idx,
+                RECT {
+                    left: x,
+                    top: cy,
+                    right: x + mw,
+                    bottom: cy + sep_h,
+                },
+            ));
             cy += sep_h;
         }
-        let r = RECT { left: x, top: cy, right: x + mw, bottom: cy + rh };
+        let r = RECT {
+            left: x,
+            top: cy,
+            right: x + mw,
+            bottom: cy + rh,
+        };
         cy += rh;
         let on = menu_on(id, card, paste);
         rws.push(menu::Row {
@@ -1316,7 +1500,6 @@ unsafe fn paint_menu(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         });
         layout.push((rws.len() - 1, r));
     }
-    let tm = theme_of(s.dpi);
     menu::draw_panel(
         hdc,
         &mut s.ui,
@@ -1333,11 +1516,18 @@ unsafe fn paint_menu(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         f,
         menu::Style::new(st.tag == th::TAG_FINE, st.tag == th::TAG_BANDS),
     );
-    // 字是 GDI 写的，alpha 不可靠，整块先钉不透；再把四角按覆盖度混回底图，
-    // 最后描一圈同圆角的发丝边。顺序不能反：先描边会被混角擦掉。
+    // GDI 写字时 alpha 那几个字节写不安稳（各版本走法不一样），整块钉回不透；
+    // 再把四角按覆盖度混回底图，最后描一圈同圆角的发丝边。顺序不能反：先描边会被混角擦掉。
     opaque(px, w, h, &panel);
     restore_corners(px, w, h, &panel, rad, &under);
-    ring(px, w, h, &panel, rad, tm.skin.border(crate::ui::palette::BorderRole::Soft));
+    ring(
+        px,
+        w,
+        h,
+        &panel,
+        rad,
+        tm.skin.border(crate::ui::palette::BorderRole::Soft),
+    );
     if let Some(m) = s.menu.as_mut() {
         m.rows = layout
             .iter()
@@ -1362,7 +1552,19 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
 
     // 标题条以下压一层黑纱：底下的图退到背景里，说明字才读得清。
     // 标题条那一条不动，关窗和拖窗照常按得着。
-    veil_px(px, w, h, &RECT { left: 0, top: s.strip, right: w, bottom: h }, 0x00000000, 128);
+    veil_px(
+        px,
+        w,
+        h,
+        &RECT {
+            left: 0,
+            top: s.strip,
+            right: w,
+            bottom: h,
+        },
+        0x00000000,
+        128,
+    );
 
     let padx = k(22);
     let pady = k(18);
@@ -1379,7 +1581,9 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     let mut content = title_h + k(12);
     for (head, body) in INTRO {
         let hh = crate::ui::paint_gdi::measure(hdc, head, f).1.max(k(16));
-        let bh = crate::ui::paint_gdi::measure_wrap(hdc, body, f, body_w).1.max(k(16));
+        let bh = crate::ui::paint_gdi::measure_wrap(hdc, body, f, body_w)
+            .1
+            .max(k(16));
         hs.push((hh, bh));
         content += hh + k(3) + bh + gap;
     }
@@ -1388,7 +1592,12 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     let ch = (content + pady * 2).min(max_h);
     let cx = (w - cw) / 2;
     let cy = top0 + ((h - margin - top0 - ch) / 2).max(0);
-    let panel = RECT { left: cx, top: cy, right: cx + cw, bottom: cy + ch };
+    let panel = RECT {
+        left: cx,
+        top: cy,
+        right: cx + cw,
+        bottom: cy + ch,
+    };
 
     // 和右键弹层同一套：真高斯投影、同档圆角、四角露出底下的图。
     let kf = s.dpi as f64 / 96.0;
@@ -1396,23 +1605,53 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     crate::frame::set_scale(kf);
     crate::glass::drop_shadow_ring(hdc, &panel, rad, kf);
     let under = save_corners(px, w, h, &panel, rad);
-    // 底取对话框那层（以图搜图提示窗用的也是这一套），不拿标题栏主色
-    put(px, w, h, &panel, face.bg);
+    // 底和右键弹层、对话框同一支接口（`sf.tint` 按 `sf.opacity` 压到地面）：
+    // 这块压在图上面，取预合成色铺实，字才压得住。
+    put(
+        px,
+        w,
+        h,
+        &panel,
+        crate::glass::surf_flat(&theme_of(s.dpi).skin, true),
+    );
     let line = face.line;
 
     // 窗口太矮时正文会被面板底边截住：先裁进面板，再逐段判断放不放得下。
     let dc = SaveDC(hdc);
-    let _ = IntersectClipRect(hdc, panel.left + 1, panel.top + 1, panel.right - 1, panel.bottom - 1);
+    let _ = IntersectClipRect(
+        hdc,
+        panel.left + 1,
+        panel.top + 1,
+        panel.right - 1,
+        panel.bottom - 1,
+    );
 
     let mut y = panel.top + pady;
-    let tr = RECT { left: panel.left + padx, top: y, right: panel.right - padx, bottom: y + title_h };
-    crate::ui::paint_gdi::text(hdc, &tr, "参考图画布模式 · 使用方法", face.ink, f, DT_LEFT | DT_SINGLELINE);
+    let tr = RECT {
+        left: panel.left + padx,
+        top: y,
+        right: panel.right - padx,
+        bottom: y + title_h,
+    };
+    crate::ui::paint_gdi::text(
+        hdc,
+        &tr,
+        "参考图画布模式 · 使用方法",
+        face.ink,
+        f,
+        DT_LEFT | DT_SINGLELINE,
+    );
     y += title_h;
     put(
         px,
         w,
         h,
-        &RECT { left: panel.left + padx, top: y + k(5), right: panel.right - padx, bottom: y + k(5) + 1 },
+        &RECT {
+            left: panel.left + padx,
+            top: y + k(5),
+            right: panel.right - padx,
+            bottom: y + k(5) + 1,
+        },
         th::mix(face.bg, face.ink, 0.18),
     );
     y += k(12);
@@ -1423,12 +1662,22 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         if y + hh + k(3) + bh > btn_top - k(8) {
             break;
         }
-        let hr = RECT { left: panel.left + padx, top: y, right: panel.right - padx, bottom: y + hh };
+        let hr = RECT {
+            left: panel.left + padx,
+            top: y,
+            right: panel.right - padx,
+            bottom: y + hh,
+        };
         crate::ui::paint_gdi::text(hdc, &hr, head, face.ink, f, DT_LEFT | DT_SINGLELINE);
         y += hh + k(3);
         // 正文比小标题淡一档，段落之间才有层次
         let body_col = th::mix(face.ink, face.bg, 0.12);
-        let br = RECT { left: panel.left + padx, top: y, right: panel.right - padx, bottom: y + bh };
+        let br = RECT {
+            left: panel.left + padx,
+            top: y,
+            right: panel.right - padx,
+            bottom: y + bh,
+        };
         crate::ui::paint_gdi::text(
             hdc,
             &br,
@@ -1442,9 +1691,15 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
 
     // 底行：左边列一眼能用的功能，右边「知道了」。
     // 按钮排的宽/高/右对齐只在 `ui::dialog::btn_rects` 里有数：说明卡与对话框同规格。
-    let row = crate::ui::dialog::btn_rects(panel.right - padx, btn_top + btn_h, 1, &Tokens::new(kf));
+    let row =
+        crate::ui::dialog::btn_rects(panel.right - padx, btn_top + btn_h, 1, &Tokens::new(kf));
     let btn = row[0];
-    let fr = RECT { left: panel.left + padx, top: btn_top, right: btn.left - k(12), bottom: btn_top + btn_h };
+    let fr = RECT {
+        left: panel.left + padx,
+        top: btn_top,
+        right: btn.left - k(12),
+        bottom: btn_top + btn_h,
+    };
     crate::ui::paint_gdi::text(
         hdc,
         &fr,
@@ -1458,7 +1713,14 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
     let brad = Tokens::new(kf).radius(btn.bottom - btn.top);
     block(px, w, h, &btn, brad, bcol);
     ring(px, w, h, &btn, brad, line);
-    crate::ui::paint_gdi::text(hdc, &btn, "知道了", face.ink, f, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    crate::ui::paint_gdi::text(
+        hdc,
+        &btn,
+        "知道了",
+        face.ink,
+        f,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
     s.intro_btn = btn;
 
     let _ = RestoreDC(hdc, dc);
@@ -1553,7 +1815,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN if y >= strip => {
-                let on = state().lock().unwrap().as_ref().is_some_and(|s| over(&s.intro_btn, x, y));
+                let on = state()
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| over(&s.intro_btn, x, y));
                 if on {
                     close_intro(hwnd);
                 }
@@ -1748,12 +2014,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 close_menu(hwnd);
                 let card = {
                     let g = state().lock().unwrap();
-                    g.as_ref().and_then(|s| hit(s, s.hover.0, s.hover.1).map(|i| s.cards[i].id))
+                    g.as_ref()
+                        .and_then(|s| hit(s, s.hover.0, s.hover.1).map(|i| s.cards[i].id))
                 };
                 menu_act(hwnd, MI_COPY, card);
                 return LRESULT(0);
             }
-            let menu_open = state().lock().unwrap().as_ref().is_some_and(|s| s.menu.is_some());
+            let menu_open = state()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.menu.is_some());
             if menu_open {
                 // Esc 只收菜单；别的键（Del 那一类）照常往下走，别把按键一起吞了
                 if wp.0 == VK_ESCAPE.0 as usize {
@@ -1768,7 +2039,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             let mut g = state().lock().unwrap();
-            let Some(s) = g.as_mut() else { return LRESULT(0) };
+            let Some(s) = g.as_mut() else {
+                return LRESULT(0);
+            };
             let (hx, hy) = s.hover;
             if !drop_card(s, hx, hy) {
                 return LRESULT(0);
@@ -1854,7 +2127,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         } else {
                             // 条底下才算画布：压着图拖那一张，压着空白拖整块画布
                             let d = match hit(s, x, y) {
-                                Some(i) => Some((s.cards[i].id as i64, x, y, s.cards[i].x, s.cards[i].y)),
+                                Some(i) => {
+                                    Some((s.cards[i].id as i64, x, y, s.cards[i].x, s.cards[i].y))
+                                }
                                 None => Some((-1, x, y, s.panx, s.pany)),
                             };
                             s.drag = d;
@@ -1878,18 +2153,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(s) = g.as_mut() {
                     if s.menu.is_some() {
                         // 弹层开着：这一趟只用来挪那一行的高亮，底下的图一张都不动
-                        let hot = s
-                            .ui
-                            .id_at(x, y)
-                            .and_then(|id| {
-                                let m = s.menu.as_ref()?;
-                                let (card, paste) = (m.card, m.paste);
-                                menu_on(id, card, paste)
-                                    .then(|| m.rows.iter().position(|(i, _)| *i == id))
-                                    .flatten()
-                            })
-                            .map(|i| i as i32)
-                            .unwrap_or(-1);
+                        let hot =
+                            s.ui.id_at(x, y)
+                                .and_then(|id| {
+                                    let m = s.menu.as_ref()?;
+                                    let (card, paste) = (m.card, m.paste);
+                                    menu_on(id, card, paste)
+                                        .then(|| m.rows.iter().position(|(i, _)| *i == id))
+                                        .flatten()
+                                })
+                                .map(|i| i as i32)
+                                .unwrap_or(-1);
                         if let Some(m) = s.menu.as_mut() {
                             if m.hot != hot {
                                 m.hot = hot;
@@ -1961,7 +2235,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_RBUTTONDBLCLK => {
             let mut g = state().lock().unwrap();
-            let Some(s) = g.as_mut() else { return LRESULT(0) };
+            let Some(s) = g.as_mut() else {
+                return LRESULT(0);
+            };
             // 弹层正开着，这一下算"换个地方再开一次"，不能顺手把底下那张删掉
             if s.menu.is_some() {
                 open_menu(s, x, y);
@@ -1990,7 +2266,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = ScreenToClient(hwnd, &mut pt);
             let f = if d > 0.0 { STEP } else { 1.0 / STEP };
             let mut g = state().lock().unwrap();
-            let Some(s) = g.as_mut() else { return LRESULT(0) };
+            let Some(s) = g.as_mut() else {
+                return LRESULT(0);
+            };
             if pt.y < s.strip {
                 // 标题条那一条上滚滚轮不动画布：那儿是滑块和名字的地盘
                 return LRESULT(0);

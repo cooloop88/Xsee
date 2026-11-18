@@ -29,7 +29,39 @@ fn sdk_rc() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+/// 离线编译 GoPro 官方 VC-5 解码器（third_party/gpr_vc5，Apache-2.0 / MIT）。
+///
+/// GPR 是 Compression=9 的 DNG，压缩块是 VC-5 小波，rawler 和 WIC 都不认。
+/// 只编解码需要的 20 个 C 文件；示例程序、DNG SDK、编码器一概不碰。
+fn build_vc5() {
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("third_party/gpr_vc5");
+    let mut b = cc::Build::new();
+    b.include(root.join("vc5_decoder"))
+        .include(root.join("vc5_common"))
+        .include(root.join("common_public"))
+        .include(root.join("common_private"))
+        .define("GPR_TIMING", Some("0"))
+        .define("GPR_WRITING", Some("0"))
+        .define("GPR_JPEG_AVAILABLE", Some("0"))
+        .define("_CRT_SECURE_NO_WARNINGS", None)
+        .warnings(false)
+        .flag_if_supported("/W0");
+    for dir in ["vc5_decoder", "vc5_common", "common_private"] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            panic!("VC-5 源码目录缺失：{}", root.join(dir).display());
+        };
+        for e in entries.flatten() {
+            if e.path().extension().is_some_and(|x| x == "c") {
+                b.file(e.path());
+            }
+        }
+    }
+    b.compile("gpr_vc5");
+    println!("cargo:rerun-if-changed=third_party/gpr_vc5");
+}
+
 fn main() {
+    build_vc5();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=resources/xsee.rc");
     println!("cargo:rerun-if-changed=resources/xsee.ico");

@@ -26,7 +26,12 @@ fn once(label: &str, mut f: impl FnMut() -> bool) -> f64 {
     let t = Instant::now();
     let ok = f();
     let ms = t.elapsed().as_secs_f64() * 1000.0;
-    println!("{:<30} {:>8.1} ms  {}", label, ms, if ok { "ok" } else { "fail" });
+    println!(
+        "{:<30} {:>8.1} ms  {}",
+        label,
+        ms,
+        if ok { "ok" } else { "fail" }
+    );
     ms
 }
 
@@ -43,7 +48,9 @@ fn main() {
     let (tw, th) = xsee_host::screen::box_of(nw, nh);
     println!("{}  {}x{}  屏幕档盒子 {}x{}", path, nw, nh, tw, th);
     once("open_size(只读头)", || job::open_size(&path).is_ok());
-    once("解到画布盒子", || job::decode_view(&path, bw, bh).is_ok());
+    once("解到画布盒子", || {
+        job::decode_view(&path, bw, bh).is_ok()
+    });
     once("解到屏幕档盒子（程序实际用）", || {
         job::decode_view(&path, tw, th).is_ok()
     });

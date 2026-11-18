@@ -9,12 +9,12 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IDC_SIZENS, IDC_SIZEWE, IDC_SIZENESW, IDC_SIZENWSE,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
 };
+use windows::core::PCWSTR;
 
 use crate::ui::tokens::Tokens;
 
@@ -134,7 +134,12 @@ mod tests {
     use windows::Win32::Foundation::RECT;
 
     fn r() -> RECT {
-        RECT { left: 0, top: 0, right: 800, bottom: 600 }
+        RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        }
     }
 
     #[test]
@@ -157,7 +162,12 @@ mod tests {
     #[test]
     fn narrow_block_gets_no_edges() {
         // 四条边一起亮就等于没有边：窄到让不出拖整张的空当就不报。
-        let small = RECT { left: 0, top: 0, right: 20, bottom: 20 };
+        let small = RECT {
+            left: 0,
+            top: 0,
+            right: 20,
+            bottom: 20,
+        };
         assert_eq!(edge_hit(&small, (1, 1), &Tokens::new(1.0)), None);
     }
 

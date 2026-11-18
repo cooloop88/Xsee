@@ -6,9 +6,9 @@
 //!   cargo run --release --bin glyphgrid -- work/qc/glyphs_sets.png --sets
 //!   cargo run --release --bin glyphgrid -- work/qc/glyphs_named.png --named
 use image::RgbaImage;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
+use windows::core::PCWSTR;
 
 use xsee_host::glyphs;
 use xsee_host::menuicons;
@@ -65,12 +65,28 @@ unsafe fn surf(w: i32, h: i32) -> Surf {
         PCWSTR(name.as_ptr()),
     );
     let br = CreateSolidBrush(COLORREF(BG));
-    let _ = FillRect(hdc, &RECT { left: 0, top: 0, right: w, bottom: h }, br);
+    let _ = FillRect(
+        hdc,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        br,
+    );
     let _ = DeleteObject(HGDIOBJ(br.0));
     let _ = SelectObject(hdc, HGDIOBJ(f.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = ReleaseDC(None, screen);
-    Surf { hdc, bmp, old, bits: bits as *mut u8, w, h }
+    Surf {
+        hdc,
+        bmp,
+        old,
+        bits: bits as *mut u8,
+        w,
+        h,
+    }
 }
 
 unsafe fn put(s: &Surf, g: &glyphs::Glyph, x: i32, y: i32) {
@@ -80,8 +96,18 @@ unsafe fn put(s: &Surf, g: &glyphs::Glyph, x: i32, y: i32) {
 unsafe fn say(s: &Surf, x: i32, y: i32, w: i32, text: &str, col: u32) {
     SetTextColor(s.hdc, COLORREF(col));
     let mut u: Vec<u16> = text.encode_utf16().collect();
-    let mut r = RECT { left: x, top: y, right: x + w, bottom: y + LABEL };
-    let _ = DrawTextW(s.hdc, &mut u, &mut r, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+    let mut r = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + LABEL,
+    };
+    let _ = DrawTextW(
+        s.hdc,
+        &mut u,
+        &mut r,
+        DT_CENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 }
 
 unsafe fn kill(s: &Surf) {
@@ -157,7 +183,10 @@ unsafe fn sheet_sets(path: &str) {
     let all = glyphs::all();
     let cols = 10;
     let gut = 200;
-    let s = surf(gut + cols * CELL + 2 * PAD, all.len() as i32 * (CELL + LABEL) + 2 * PAD);
+    let s = surf(
+        gut + cols * CELL + 2 * PAD,
+        all.len() as i32 * (CELL + LABEL) + 2 * PAD,
+    );
     let mut miss: Vec<String> = Vec::new();
     for (r, set) in all.iter().enumerate() {
         let cy = PAD + r as i32 * (CELL + LABEL);
@@ -186,7 +215,14 @@ unsafe fn sheet_sets(path: &str) {
     save(&s, path);
     kill(&s);
     println!("版式 {} 套，每套 {} 槽", all.len(), all[0].glyphs.len());
-    println!("缺枚：{}", if miss.is_empty() { "无".to_string() } else { miss.join("、") });
+    println!(
+        "缺枚：{}",
+        if miss.is_empty() {
+            "无".to_string()
+        } else {
+            miss.join("、")
+        }
+    );
 }
 
 /// 底坞那 8 枚功能图形：一行一套，缺这套的画 Tabler 兜底那枚并在名字前打个叹号。
@@ -264,7 +300,11 @@ unsafe fn sheet_named(path: &str) {
                 );
             }
         }
-        let out = if n == 0 { path.to_string() } else { path.replace(".png", &format!("-{n}.png")) };
+        let out = if n == 0 {
+            path.to_string()
+        } else {
+            path.replace(".png", &format!("-{n}.png"))
+        };
         save(&s, &out);
         kill(&s);
     }
@@ -273,7 +313,10 @@ unsafe fn sheet_named(path: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let out = args.get(1).cloned().unwrap_or_else(|| "glyphs_menu.png".to_string());
+    let out = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "glyphs_menu.png".to_string());
     unsafe {
         if args.iter().any(|a| a == "--sets") {
             sheet_sets(&out);

@@ -35,12 +35,12 @@ g.space_xxl=26
 g.space_xxxl=32
 
 sf.opacity=0.18
-sf.blur_sigma=14
+sf.blur_sigma=8
 sf.blur_radius=32
 sf.tint=0xe8f1f4
 sf.shadow_alpha=0.8
 sf.shadow_blur=52
-sf.shadow_dy=26
+sf.shadow_dy=6
 sf.hi=0.16
 sf.stroke_w=1
 sf.frame=0
@@ -196,3 +196,4 @@ ink_faint=0x77818a
 surface=0x0e141d
 border=0x18202a
 sf.blank_img=
+

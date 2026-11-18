@@ -7,7 +7,7 @@
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, HICON, GetSystemMetrics, LoadImageW,
+    GetSystemMetrics, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
 };
 use windows::core::PCWSTR;
 
@@ -31,8 +31,15 @@ pub fn load_sized(px: i32) -> HICON {
         // （ERROR_RESOURCE_NAME_NOT_FOUND）失败，图标静默没了。
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let hinst = HINSTANCE(hmod.0);
-        LoadImageW(Some(hinst), name, IMAGE_ICON, px.max(1), px.max(1), LR_DEFAULTCOLOR)
-            .map(|hd| HICON(hd.0))
-            .unwrap_or_default()
+        LoadImageW(
+            Some(hinst),
+            name,
+            IMAGE_ICON,
+            px.max(1),
+            px.max(1),
+            LR_DEFAULTCOLOR,
+        )
+        .map(|hd| HICON(hd.0))
+        .unwrap_or_default()
     }
 }

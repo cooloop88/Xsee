@@ -7,21 +7,21 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Orderin
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::{
-    anim::{ease_css, ease_rail, inflate_rect, step_t, MOTION},
-    glass, iconzoom, job, scan,
-    theme::{cref, Look, Theme},
-    View,
-};
 use crate::ui::palette::{SkinRoles, Surface, TextRole, icon_ink};
 use crate::ui::tokens::{Space, Tokens};
-use windows::core::{PCWSTR, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use crate::{
+    View,
+    anim::{MOTION, ease_css, ease_rail, inflate_rect, step_t},
+    iconzoom, job, scan,
+    theme::{Look, Theme, cref},
+};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR};
 
 /// 后台解码好了往宿主窗口发这两条。
 pub const WM_VCLEAR: u32 = WM_APP + 21;
@@ -115,23 +115,125 @@ use K::C as KC;
 /// 大图底坞只留文件操作与缩放这类单张能干的事（他 2026-11-09 定）：
 /// 浏览/打开/幻灯显示/大图/属性撤掉，右键菜单里的功能搬上来，已有的项不重复。
 const BTNS: &[Btn] = &[
-    Btn { label: "上一个", row: 0, k: K::Prev, sep: false, icon: Icon::Prev },
-    Btn { label: "下一个", row: 0, k: K::Next, sep: false, icon: Icon::Next },
-    Btn { label: "缩小", row: 0, k: K::ZoomOut, sep: true, icon: Icon::ZoomOut },
-    Btn { label: "放大", row: 0, k: K::ZoomIn, sep: false, icon: Icon::ZoomIn },
-    Btn { label: "实际大小", row: 0, k: K::Actual, sep: false, icon: Icon::Ctx(295) },
-    Btn { label: "适应窗口", row: 0, k: K::Fit, sep: false, icon: Icon::Ctx(296) },
-    Btn { label: "锁定缩放", row: 0, k: K::Ctx(297), sep: false, icon: Icon::Ctx(297) },
-    Btn { label: "刷新", row: 0, k: K::Refresh, sep: true, icon: Icon::Refresh },
-    Btn { label: "编辑", row: 0, k: KC(C::Edit), sep: true, icon: Icon::Edit },
-    Btn { label: "删除", row: 0, k: KC(C::Delete), sep: false, icon: Icon::Del },
-    Btn { label: "剪切", row: 0, k: K::Ctx(271), sep: true, icon: Icon::Ctx(271) },
-    Btn { label: "复制", row: 0, k: K::Ctx(272), sep: false, icon: Icon::Ctx(272) },
-    Btn { label: "粘贴", row: 0, k: K::Ctx(270), sep: false, icon: Icon::Ctx(270) },
-    Btn { label: "参考图", row: 0, k: K::Ctx(347), sep: true, icon: Icon::Ctx(347) },
-    Btn { label: "以图搜图", row: 0, k: K::Ctx(317), sep: false, icon: Icon::Ctx(317) },
-    Btn { label: "格式转换", row: 0, k: K::Ctx(275), sep: false, icon: Icon::Ctx(275) },
-    Btn { label: "复制路径", row: 0, k: K::Ctx(333), sep: false, icon: Icon::Ctx(333) },
+    Btn {
+        label: "上一个",
+        row: 0,
+        k: K::Prev,
+        sep: false,
+        icon: Icon::Prev,
+    },
+    Btn {
+        label: "下一个",
+        row: 0,
+        k: K::Next,
+        sep: false,
+        icon: Icon::Next,
+    },
+    Btn {
+        label: "缩小",
+        row: 0,
+        k: K::ZoomOut,
+        sep: true,
+        icon: Icon::ZoomOut,
+    },
+    Btn {
+        label: "放大",
+        row: 0,
+        k: K::ZoomIn,
+        sep: false,
+        icon: Icon::ZoomIn,
+    },
+    Btn {
+        label: "实际大小",
+        row: 0,
+        k: K::Actual,
+        sep: false,
+        icon: Icon::Ctx(295),
+    },
+    Btn {
+        label: "适应窗口",
+        row: 0,
+        k: K::Fit,
+        sep: false,
+        icon: Icon::Ctx(296),
+    },
+    Btn {
+        label: "锁定缩放",
+        row: 0,
+        k: K::Ctx(297),
+        sep: false,
+        icon: Icon::Ctx(297),
+    },
+    Btn {
+        label: "刷新",
+        row: 0,
+        k: K::Refresh,
+        sep: true,
+        icon: Icon::Refresh,
+    },
+    Btn {
+        label: "编辑",
+        row: 0,
+        k: KC(C::Edit),
+        sep: true,
+        icon: Icon::Edit,
+    },
+    Btn {
+        label: "删除",
+        row: 0,
+        k: KC(C::Delete),
+        sep: false,
+        icon: Icon::Del,
+    },
+    Btn {
+        label: "剪切",
+        row: 0,
+        k: K::Ctx(271),
+        sep: true,
+        icon: Icon::Ctx(271),
+    },
+    Btn {
+        label: "复制",
+        row: 0,
+        k: K::Ctx(272),
+        sep: false,
+        icon: Icon::Ctx(272),
+    },
+    Btn {
+        label: "粘贴",
+        row: 0,
+        k: K::Ctx(270),
+        sep: false,
+        icon: Icon::Ctx(270),
+    },
+    Btn {
+        label: "参考图",
+        row: 0,
+        k: K::Ctx(347),
+        sep: true,
+        icon: Icon::Ctx(347),
+    },
+    Btn {
+        label: "以图搜图",
+        row: 0,
+        k: K::Ctx(317),
+        sep: false,
+        icon: Icon::Ctx(317),
+    },
+    Btn {
+        label: "格式转换",
+        row: 0,
+        k: K::Ctx(275),
+        sep: false,
+        icon: Icon::Ctx(275),
+    },
+    Btn {
+        label: "复制路径",
+        row: 0,
+        k: K::Ctx(333),
+        sep: false,
+        icon: Icon::Ctx(333),
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -283,7 +385,7 @@ fn start_vanim() {
             }
             let mut alive = false;
             {
-                let mut g = app().lock().unwrap();
+                let mut g = app_lock();
                 if let Some(c) = g.as_mut() {
                     if c.bar_t > 0.0 || c.hot != usize::MAX {
                         let nt = step_t(c.bar_t, c.hot != usize::MAX, 0.016, MOTION);
@@ -312,7 +414,7 @@ fn start_vanim() {
             // 这一帧动的只有底坞、箭头那几块浮片：图区一动不动。
             kick_chrome();
             // 带子刚被 kick_chrome 读走，这一拍才许清它、开下一帧。
-            if let Some(c) = app().lock().unwrap().as_mut() {
+            if let Some(c) = app_lock().as_mut() {
                 c.zoom.begin(0.016);
             }
         }
@@ -324,6 +426,9 @@ struct Frame {
     idx: usize,
     /// 全分辨率缩到盒子解的清晰帧；粗帧是 JPEG 降档、屏幕档或内嵌预览来的
     full: bool,
+    /// 这张是「全屏强制真显影」出来的 RAW 帧。预览图也会被标成 full，
+    /// 光看 full 分不出它是不是预览冒充的——精确解码靠这一位决定要不要重解。
+    forced: bool,
     /// 解的时候用的盒子：画布尺寸，屏幕档是存档尺寸
     box_: (u32, u32),
     ms: f64,
@@ -361,6 +466,10 @@ static MOVED_AT: AtomicU64 = AtomicU64::new(0);
 fn app() -> &'static Mutex<Option<Cur>> {
     APP.get_or_init(|| Mutex::new(None))
 }
+/// 取查看器状态锁：锁中毒时取回内层数据，不让一次 panic 变成「永远打不开」。
+fn app_lock() -> std::sync::MutexGuard<'static, Option<Cur>> {
+    app().lock().unwrap_or_else(|e| e.into_inner())
+}
 fn theme() -> &'static Mutex<Option<Theme>> {
     THEME.get_or_init(|| Mutex::new(None))
 }
@@ -391,11 +500,14 @@ fn idle_ms() -> u64 {
     now_ms().saturating_sub(at)
 }
 
-/// 取这张图最清楚的一帧。清晰帧优先，其次粗帧。
+/// 取这张图最清楚的一帧。真显影帧优先于预览冒充的清晰帧，清晰帧优先于粗帧。
 fn frame_get(idx: usize) -> Option<(Arc<View>, bool, (u32, u32), f64)> {
     let mut g = frames().lock().unwrap();
     let at = now_ms();
-    let f = g.iter_mut().filter(|f| f.idx == idx).max_by_key(|f| f.full)?;
+    let f = g
+        .iter_mut()
+        .filter(|f| f.idx == idx)
+        .max_by_key(|f| (f.full, f.forced))?;
     f.at = at;
     Some((f.view.clone(), f.full, f.box_, f.ms))
 }
@@ -409,20 +521,29 @@ fn frame_full(idx: usize, b: (u32, u32)) -> bool {
         .any(|f| f.idx == idx && f.full && f.box_ == b)
 }
 
+/// 这张、这个盒子有没有已经真显影过的帧。全屏 RAW 靠它避免"预取解一遍、
+/// 翻到再解一遍"——那一下对 GPR 就是白烧半秒。
+fn frame_forced(idx: usize, b: (u32, u32)) -> bool {
+    frames()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|f| f.idx == idx && f.full && f.forced && f.box_ == b)
+}
+
 /// 这张有没有任意一帧（粗的也算）。内存预取靠它跳过已经有东西的格子。
 fn frame_has(idx: usize) -> bool {
     frames().lock().unwrap().iter().any(|f| f.idx == idx)
 }
 
-fn frame_put(idx: usize, full: bool, box_: (u32, u32), ms: f64, view: Arc<View>) {
+fn frame_put(idx: usize, full: bool, box_: (u32, u32), ms: f64, view: Arc<View>, forced: bool) {
     if view.px.len() > FRAME_KEEP_MAX {
         return;
     }
     let mut g = frames().lock().unwrap();
-    if let Some(o) = g
-        .iter_mut()
-        .find(|o| o.idx == idx && o.full == full && o.box_ == box_)
-    {
+    if let Some(o) = g.iter_mut().find(|o| {
+        o.idx == idx && o.full == full && o.box_ == box_ && o.forced == forced
+    }) {
         o.view = view;
         o.ms = ms;
         o.at = now_ms();
@@ -435,6 +556,7 @@ fn frame_put(idx: usize, full: bool, box_: (u32, u32), ms: f64, view: Arc<View>)
     g.push(Frame {
         idx,
         full,
+        forced,
         box_,
         ms,
         at: now_ms(),
@@ -463,6 +585,12 @@ fn frame_clear() {
     // 槽里那个下标是夹子内的，不清会在换夹子后拿上一夹子的大图顶上来
     big_clear();
     reg_clear();
+}
+
+/// 只丢某一张的所有帧，别的图缓存不动。退全屏时用：全屏那张是真显影帧，
+/// 留在缓存里 show() 又会把它贴回来（普通模式本该用预览），所以先赶走让预览重解。
+fn frame_drop(idx: usize) {
+    frames().lock().unwrap().retain(|f| f.idx != idx);
 }
 
 /// 只容一张的封顶帧。它不进 `frames()`：`frame_get` 只按 idx 取最清楚的一条，
@@ -554,7 +682,7 @@ fn region_ask(hwnd: HWND, path: &str) -> Option<(i32, i32, i32, i32)> {
     if !region_on() {
         return None;
     }
-    let g = app().lock().unwrap();
+    let g = app_lock();
     let c = g.as_ref()?;
     if c.mode != Mode::Actual || c.files.get(c.idx).map(|p| p.as_str()) != Some(path) {
         return None;
@@ -662,7 +790,7 @@ fn kick_chrome() {
     }
     // 图标放大扫到的那一块（放大到顶的图标块 ∪ 头顶气泡）。气泡浮在坞**外面**，
     // 只按 bar1 那一圈刷会把它的上半截留在带子外——看着就是名字只露出一半。
-    let zb = app().lock().unwrap().as_ref().and_then(|c| c.zoom.band());
+    let zb = app_lock().as_ref().and_then(|c| c.zoom.band());
     if let Some(b) = zb {
         add(inflate_rect(b, m));
     }
@@ -730,11 +858,22 @@ unsafe fn client_origin(h: HWND) -> POINT {
 
 /// 屏幕坐标矩形换到客户区。
 unsafe fn to_client(h: HWND, r: RECT) -> RECT {
-    let mut a = POINT { x: r.left, y: r.top };
-    let mut b = POINT { x: r.right, y: r.bottom };
+    let mut a = POINT {
+        x: r.left,
+        y: r.top,
+    };
+    let mut b = POINT {
+        x: r.right,
+        y: r.bottom,
+    };
     let _ = ScreenToClient(h, &mut a);
     let _ = ScreenToClient(h, &mut b);
-    RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }
+    RECT {
+        left: a.x,
+        top: a.y,
+        right: b.x,
+        bottom: b.y,
+    }
 }
 
 /// 快照里对应的那一块按 alpha 压到 dst 上。`snap` 是快照的像素尺寸，
@@ -756,7 +895,8 @@ unsafe fn blend_snapshot(hdc: HDC, dst: RECT, cur: RECT, snap: (i32, i32), bmp: 
         SourceConstantAlpha: a,
         AlphaFormat: 0,
     };
-    let _ = AlphaBlend(  // 门禁放行：位图缩放着色（把已解码的图铺到目标矩形），不是叠色；叠色口径仍只有 glass 一处
+    let _ = AlphaBlend(
+        // 门禁放行：位图缩放着色（把已解码的图铺到目标矩形），不是叠色；叠色口径仍只有 glass 一处
         hdc,
         dst.left,
         dst.top,
@@ -776,49 +916,51 @@ unsafe fn blend_snapshot(hdc: HDC, dst: RECT, cur: RECT, snap: (i32, i32), bmp: 
 /// 进场/退场/全屏三路共用的节拍：16ms 一格，走完就收摊，退场走完真正关掉。
 fn start_fly_anim() {
     let tag = FLY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(16));
-        if FLY_GEN.load(Ordering::SeqCst) != tag {
-            return;
-        }
-        let mut alive = false;
-        let mut closing = false;
-        {
-            let mut g = app().lock().unwrap();
-            if let Some(c) = g.as_mut() {
-                if c.enter_t < 1.0 {
-                    c.enter_t = (c.enter_t + 0.016 / MOTION).min(1.0);
-                    alive = true;
-                }
-                if c.chrome_t < 1.0 {
-                    c.chrome_t = (c.chrome_t + 0.016 / MOTION).min(1.0);
-                    alive = true;
-                }
-                if c.leaving && c.leave_t < 1.0 {
-                    c.leave_t = (c.leave_t + 0.016 / MOTION).min(1.0);
-                    alive = true;
-                    if c.leave_t >= 1.0 {
-                        closing = true;
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(16));
+            if FLY_GEN.load(Ordering::SeqCst) != tag {
+                return;
+            }
+            let mut alive = false;
+            let mut closing = false;
+            {
+                let mut g = app_lock();
+                if let Some(c) = g.as_mut() {
+                    if c.enter_t < 1.0 {
+                        c.enter_t = (c.enter_t + 0.016 / MOTION).min(1.0);
+                        alive = true;
                     }
-                }
-                if c.full_t < 1.0 {
-                    c.full_t = (c.full_t + 0.016 / MOTION).min(1.0);
-                    alive = true;
-                    if c.full_t >= 1.0 {
-                        c.full_from = None;
+                    if c.chrome_t < 1.0 {
+                        c.chrome_t = (c.chrome_t + 0.016 / MOTION).min(1.0);
+                        alive = true;
+                    }
+                    if c.leaving && c.leave_t < 1.0 {
+                        c.leave_t = (c.leave_t + 0.016 / MOTION).min(1.0);
+                        alive = true;
+                        if c.leave_t >= 1.0 {
+                            closing = true;
+                        }
+                    }
+                    if c.full_t < 1.0 {
+                        c.full_t = (c.full_t + 0.016 / MOTION).min(1.0);
+                        alive = true;
+                        if c.full_t >= 1.0 {
+                            c.full_from = None;
+                        }
                     }
                 }
             }
-        }
-        if alive {
-            kick();
-        }
-        if closing {
-            finish_close();
-            return;
-        }
-        if !alive {
-            return;
+            if alive {
+                kick();
+            }
+            if closing {
+                finish_close();
+                return;
+            }
+            if !alive {
+                return;
+            }
         }
     });
 }
@@ -910,15 +1052,30 @@ fn cur_zoom(c: &Cur, aw: f64, ah: f64) -> f64 {
 fn zones(rc: RECT) -> Zones {
     // 全屏只留图：工具条的矩形收成零宽，所有命中测试自然落空。
     if fullscreen() {
-        let z = RECT { left: rc.left, top: rc.top, right: rc.left, bottom: rc.top };
-        return Zones { bar0: z, bar1: z, status: z, area: rc };
+        let z = RECT {
+            left: rc.left,
+            top: rc.top,
+            right: rc.left,
+            bottom: rc.top,
+        };
+        return Zones {
+            bar0: z,
+            bar1: z,
+            status: z,
+            area: rc,
+        };
     }
     let t = th().unwrap_or_else(|| Theme::new(&crate::theme::default_name(), "", 1.0));
     let k = t.scale;
     let b = crate::glass::body(&rc, k);
     let m = Tokens::new(k).space(Space::Md);
     let h = Tokens::new(k).bar_h();
-    let none = RECT { left: b.left, top: b.top, right: b.left, bottom: b.top };
+    let none = RECT {
+        left: b.left,
+        top: b.top,
+        right: b.left,
+        bottom: b.top,
+    };
     // 底坞不再自己算一枚居中胶囊：几何与主窗同源，全部问 `L.bottom.*`。
     // 通栏底条（`L.bottom.w`）左右贴到窗边、底边贴到窗底；老皮肤没写这些槽时，
     // 下面这组式子退化成原来的居中坞，一个像素都不动。
@@ -954,7 +1111,12 @@ fn zones(rc: RECT) -> Zones {
         right: (rc.right - m).max(rc.left + m + 1),
         bottom: wall_b.max(wall_t + 1),
     };
-    Zones { bar0: none, bar1, status: none, area }
+    Zones {
+        bar0: none,
+        bar1,
+        status: none,
+        area,
+    }
 }
 
 pub fn is_open() -> bool {
@@ -1001,7 +1163,7 @@ fn wall_bg() -> bool {
 pub fn leave() {
     let mut need = false;
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         if let Some(c) = g.as_mut() {
             if c.hot != usize::MAX {
                 c.hot = usize::MAX;
@@ -1027,7 +1189,7 @@ pub fn leave() {
 /// 调用方要先把窗口摆成全屏、set_titled(false) 之后再叫这一个，倍率是按新画布算的。
 pub fn enter_full() {
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         let Some(c) = g.as_mut() else { return };
         c.saved = Some((c.mode, c.scale));
         c.mode = Mode::Fit;
@@ -1058,7 +1220,7 @@ pub fn enter_full() {
             return;
         }
         let show = {
-            let mut g = app().lock().unwrap();
+            let mut g = app_lock();
             match g.as_mut() {
                 Some(c) if !c.nav_show => {
                     c.nav_show = true;
@@ -1079,7 +1241,7 @@ pub fn enter_full() {
 /// 按回来的画布重新摆正中（全屏里翻过图的话，旧偏移本来也不属于这张）。
 pub fn exit_full() {
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         let Some(c) = g.as_mut() else { return };
         c.nav = 0;
         c.nav_show = false;
@@ -1096,6 +1258,13 @@ pub fn exit_full() {
             c.mode = m;
             c.scale = s;
         }
+        // 全屏那张是真显影帧：赶走缓存 + 撤掉"清晰帧"标记，让普通模式重新走预览路。
+        // 不清的话 show() 会把缓存里的真显影帧又贴回来，画面停留在解码版、不变回预览。
+        let cur = c.idx;
+        c.src_full = false;
+        c.full_box = (0, 0);
+        *QUICK.lock().unwrap() = None;
+        frame_drop(cur);
         if let Some(h) = host() {
             c.rc = client_of(h);
         }
@@ -1127,28 +1296,35 @@ pub fn set_theme(t: &Theme) {
 }
 
 pub fn current() -> usize {
-    app().lock().unwrap().as_ref().map(|c| c.idx).unwrap_or(0)
+    app_lock().as_ref().map(|c| c.idx).unwrap_or(0)
 }
 
 pub fn total() -> usize {
-    app().lock().unwrap().as_ref().map(|c| c.files.len()).unwrap_or(0)
+    app_lock()
+        .as_ref()
+        .map(|c| c.files.len())
+        .unwrap_or(0)
 }
 
 pub fn shown() -> Option<String> {
-    app().lock().unwrap().as_ref().and_then(|c| c.files.get(c.idx).cloned())
+    app_lock()
+        .as_ref()
+        .and_then(|c| c.files.get(c.idx).cloned())
 }
 
 /// 当前这张图在屏幕上的矩形。编辑器从那扇窗里打开时，图要从这儿飞过去。
 pub fn image_screen_rect() -> Option<RECT> {
-    let g = app().lock().unwrap();
+    let g = app_lock();
     g.as_ref()
         .map(|c| c.last_img)
         .filter(|r| r.right > r.left && r.bottom > r.top)
 }
 
 pub fn title() -> String {
-    let g = app().lock().unwrap();
-    let Some(c) = g.as_ref() else { return String::new() };
+    let g = app_lock();
+    let Some(c) = g.as_ref() else {
+        return String::new();
+    };
     let name = c
         .files
         .get(c.idx)
@@ -1175,9 +1351,7 @@ fn set_title() {
 
 /// 界面线程只切状态、贴手上已有的画面；查尺寸、取预览、全尺寸解码全在后台。
 fn show(idx: usize) {
-    let ok = app()
-        .lock()
-        .unwrap()
+    let ok = app_lock()
         .as_ref()
         .map(|c| idx < c.files.len())
         .unwrap_or(false);
@@ -1189,7 +1363,7 @@ fn show(idx: usize) {
     let hit = frame_get(idx);
     let mut moved = false;
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         if let Some(c) = g.as_mut() {
             // 换图就回到"整张铺进窗口"，不然上一张的放大倍率会让新图只剩一角
             moved = c.idx != idx;
@@ -1278,6 +1452,10 @@ fn client_of(h: HWND) -> RECT {
 /// 便宜帧：滚轮翻页第一眼就贴的那种。
 /// 屏幕档命中直接贴；`full_max` 以内全解一次到位；再大先吃 JPEG 降档，最后才是档内预览。
 /// 返回的 full 指"这张图的清晰度已经到位"，拿到 true 的那一帧就不用再等精确解码。
+/// 第四项 forced 指这一帧是全屏强制真显影出来的 RAW（不是预览冒充的清晰帧）——
+/// 精确解码那条靠它决定还要不要再解一遍。
+/// want/hwnd（emit_to）是给 RAW 显影的低清进度帧用的：全解那条半路先交一帧同脸
+/// 低清上屏。预取线程传 None——图还没上屏，不 emit。
 fn cheap_frame(
     path: &str,
     nw: u32,
@@ -1285,42 +1463,74 @@ fn cheap_frame(
     bw: u32,
     bh: u32,
     full_max: u64,
-) -> Option<(View, bool, f64)> {
+    emit_to: Option<(usize, HWND)>,
+) -> Option<(View, bool, f64, bool)> {
     if nw == 0 || nh == 0 {
         return None;
     }
     let t = Instant::now();
-    if crate::screen::wants(path, nw, nh) {
+    // 全屏 + RAW：屏幕档/档内预览里那张是机内预览算出来的，不能拿来顶真显影。
+    // **预取那条（emit_to=None）也得走真显影**：它塞进帧缓存的那一张，正是
+    // 翻页第一眼贴出来的画面；给预取喂预览，就等于"全屏翻页还是预览"。
+    // 所以这里按 force_raw 判，不按有没有 emit 目标判。
+    let force = fullscreen();
+    let force_raw = force && crate::preview::is_raw(path);
+    if !force_raw && crate::screen::wants(path, nw, nh) {
         // 档建过就是几十毫秒的事
         if let Some(v) = crate::screen::load(path, nw, nh) {
             // 要的比档还大（放大到 1:1 看细节）就不算到位，留给精确解码去解原图
             let enough = (bw.max(bh) as u64) <= (v.w.max(v.h) as u64) * 11 / 10;
-            return Some((v, enough, 0.0));
+            return Some((v, enough, 0.0, false));
         }
         // 还没建：接着往下找便宜帧，别让他对着黑屏等第一遍解码
-    } else if nw as u64 * nh as u64 <= full_max {
-        if let Ok(v) = job::decode_view(path, bw, bh) {
-            return Some((v, true, t.elapsed().as_secs_f64() * 1000.0));
+    } else if force_raw || nw as u64 * nh as u64 <= full_max {
+        // 全屏 RAW 不受 full_max 限制：真显影就是这一档该付的代价，
+        // 半路有低清帧顶着（emit_to=Some）；预取那条不 emit，图还没上屏。
+        let got = match emit_to {
+            Some((want, hwnd)) => {
+                let mut emit = |v: View| {
+                    if QWANT.load(Ordering::SeqCst) == want {
+                        let v = Arc::new(v);
+                        frame_put(want, false, (bw, bh), 0.0, v.clone(), false);
+                        *QUICK.lock().unwrap() = Some((want, v, false, (bw, bh), 0.0));
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_VQUICK, WPARAM(want), LPARAM(0));
+                        }
+                    }
+                };
+                job::decode_view_emit(path, bw, bh, force, &mut emit)
+            }
+            None => job::decode_view_emit(path, bw, bh, force, &mut |_| {}),
+        };
+        if let Ok(v) = got {
+            return Some((v, true, t.elapsed().as_secs_f64() * 1000.0, force_raw));
         }
+    }
+    // 全屏 RAW 真显影没成：别拿档内预览冒充清晰帧，留给精确解码那条再试。
+    // （真解码开关关着时出图本来就照预览口径，这里也就不必再塞一帧预览。）
+    if force_raw {
+        return None;
     }
     // 全解太慢的大图：JPEG 还有一档 DCT 降档可吃，滚过去至少看得见中间那张
     if let Some(v) = job::decode_tier(path, bw, bh) {
-        return Some((v, false, t.elapsed().as_secs_f64() * 1000.0));
+        return Some((v, false, t.elapsed().as_secs_f64() * 1000.0, false));
     }
-    // 连降档也没有：只剩档内预览。预览至少要有画布三分之二大，
-    // 一两百像素那种放大就是一坨糊，宁可等清晰帧。
-    let v = job::embedded_view(path, bw, bh)?;
-    if (v.w.max(v.h) as u64) * 3 < (bw.max(bh) as u64) * 2 {
+    // 连降档也没有：只剩档内预览（JPEG 巨图）。预览至少要有画布三分之二大，
+    // 一两百像素那种放大就是一坨糊，宁可等清晰帧。**比的是预览源自己的分辨率**，
+    // 不是缩放后的尺寸——`fit` 只缩不放，拿成品去比永远过不了这一关。
+    // RAW 不走这条：上面 decode 那条已经按预览优先/低清进度出过帧了。
+    let (v, src_max) = job::embedded_view_sized(path, bw, bh)?;
+    if (src_max as u64) * 3 < (bw.max(bh) as u64) * 2 {
         return None;
     }
-    Some((v, false, t.elapsed().as_secs_f64() * 1000.0))
+    Some((v, false, t.elapsed().as_secs_f64() * 1000.0, false))
 }
 
 /// 状态栏的文件大小。后台问到了才往界面上送，界面线程不为此碰一次盘。
 fn bytes_note(idx: usize, n: u64) {
     let mut need = false;
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         if let Some(c) = g.as_mut() {
             if c.idx == idx && c.bytes != n {
                 c.bytes = n;
@@ -1352,13 +1562,13 @@ fn quick_follow() {
             if want == usize::MAX {
                 break;
             }
-            let snap = app()
-                .lock()
-                .unwrap()
+            let snap = app_lock()
                 .as_ref()
                 .map(|c| (c.files.clone(), c.idx));
             let Some((files, cur)) = snap else { break };
-            let Some(path) = files.get(want).cloned() else { break };
+            let Some(path) = files.get(want).cloned() else {
+                break;
+            };
             let (nw, nh) = job::open_size(&path).unwrap_or((1, 1));
             if cur == want {
                 bytes_note(want, std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
@@ -1379,12 +1589,14 @@ fn quick_follow() {
             if frame_full(want, (bw, bh)) {
                 break;
             }
-            let Some((v, full, ms)) = cheap_frame(&path, nw, nh, bw, bh, FULL_PIX) else {
-                // 没便宜帧可拿（屏幕档还没生成之类），交给 follow 那条慢慢解
+            let Some((v, full, ms, forced)) =
+                cheap_frame(&path, nw, nh, bw, bh, FULL_PIX, Some((want, hwnd)))
+            else {
+                // 没便宜帧可拿（全屏 RAW 真显影失败之类），交给 follow 那条再试
                 break;
             };
             let v = Arc::new(v);
-            frame_put(want, full, (bw, bh), ms, v.clone());
+            frame_put(want, full, (bw, bh), ms, v.clone(), forced);
             if QWANT.load(Ordering::SeqCst) == want {
                 *QUICK.lock().unwrap() = Some((want, v, full, (bw, bh), ms));
                 unsafe {
@@ -1426,7 +1638,16 @@ fn near_missing(center: usize, n: usize, dir: isize) -> Option<usize> {
 /// 只做现场快的那批——普通 jpg / png 全解、已经在盘上的屏幕档；
 /// 要读几十 MB 原图才能建出来的档交给铺档那条线，这里一张都不碰。
 fn prefetch_frames(files: &[String], center: usize, aw: u32, ah: u32, req: usize) {
-    for d in 1..=NEAR {
+    // 全屏看 RAW 时预取也得真显影，一张几百毫秒；±10 张就是几秒白烧。
+    // 只把紧邻的一张先解出来，够翻过去第一眼就是真图。
+    let near = if fullscreen()
+        && files.get(center).is_some_and(|p| crate::preview::is_raw(p))
+    {
+        1
+    } else {
+        NEAR
+    };
+    for d in 1..=near {
         for i in [center.wrapping_sub(d), center + d] {
             if WANT.load(Ordering::SeqCst) != center || REQ.load(Ordering::SeqCst) != req {
                 return;
@@ -1434,14 +1655,18 @@ fn prefetch_frames(files: &[String], center: usize, aw: u32, ah: u32, req: usize
             if i >= files.len() || frame_has(i) {
                 continue;
             }
-            let Some(p) = files.get(i).cloned() else { return };
+            let Some(p) = files.get(i).cloned() else {
+                return;
+            };
             let (nw, nh) = job::open_size(&p).unwrap_or((1, 1));
             // 预取只负责"翻过去先看得见"，要的尺寸永远是画布那一档。
             // 跟着放大态走会按 1:1 的盒子要邻居帧：实测 276 MP 的 JPEG 在
             // DCT 降档上落到 9034x7655，一张 278 MB，±10 张还没翻就把缓存挤空。
             let (bw, bh) = box_for(Mode::Fit, aw, ah, nw, nh);
-            if let Some((v, full, ms)) = cheap_frame(&p, nw, nh, bw, bh, PREFETCH_PIX) {
-                frame_put(i, full, (bw, bh), ms, Arc::new(v));
+            if let Some((v, full, ms, forced)) =
+                cheap_frame(&p, nw, nh, bw, bh, PREFETCH_PIX, None)
+            {
+                frame_put(i, full, (bw, bh), ms, Arc::new(v), forced);
             }
         }
     }
@@ -1467,9 +1692,7 @@ fn tier_work() {
         if !is_open() {
             return;
         }
-        let shown = app()
-            .lock()
-            .unwrap()
+        let shown = app_lock()
             .as_ref()
             .map(|c| frame_has(c.idx))
             .unwrap_or(false);
@@ -1477,9 +1700,7 @@ fn tier_work() {
             std::thread::sleep(Duration::from_millis(60));
             continue;
         }
-        let Some((files, cur)) = app()
-            .lock()
-            .unwrap()
+        let Some((files, cur)) = app_lock()
             .as_ref()
             .map(|c| (c.files.clone(), c.idx))
         else {
@@ -1490,7 +1711,9 @@ fn tier_work() {
             std::thread::sleep(Duration::from_millis(400));
             continue;
         };
-        let Some(p) = files.get(i).cloned() else { return };
+        let Some(p) = files.get(i).cloned() else {
+            return;
+        };
         let (nw, nh) = job::open_size(&p).unwrap_or((1, 1));
         // 不值得提前读盘的、档已经在盘上的，都算处理过了
         if !crate::screen::wants(&p, nw, nh) || crate::screen::on_disk(&p, nw, nh) {
@@ -1529,13 +1752,13 @@ fn follow() {
                 break;
             }
             req = REQ.load(Ordering::SeqCst);
-            let snap = app()
-                .lock()
-                .unwrap()
+            let snap = app_lock()
                 .as_ref()
                 .map(|c| (c.files.clone(), c.mode));
             let Some((files, mode)) = snap else { break };
-            let Some(path) = files.get(want).cloned() else { break };
+            let Some(path) = files.get(want).cloned() else {
+                break;
+            };
             let (nw, nh) = job::open_size(&path).unwrap_or((1, 1));
             let a = zones(client_of(hwnd)).area;
             let aw = (a.right - a.left).max(1) as u32;
@@ -1546,7 +1769,11 @@ fn follow() {
             let capped = mode == Mode::Actual && capped_box(nw, nh).is_some();
             // 屏幕档那几种：要的像素不超过档能给的，就一律用档——翻页、适应窗口
             // 都不该为这种图去读整份原图。一旦放大到 1:1（要的比档大），才真解原图。
-            let screen = crate::screen::wants(&path, nw, nh);
+            // 全屏看 RAW 这一档必须真显影：屏幕档里存的可能是预览算出来的那张
+            // （`decode_view` 在查看档只出预览，铺档和翻页都会把它写进档），
+            // 拿它顶上来就等于"中键全屏也是预览"。所以这档一并不认屏幕档。
+            let force_raw = fullscreen() && crate::preview::is_raw(&path);
+            let screen = crate::screen::wants(&path, nw, nh) && !force_raw;
             let tier = crate::screen::box_of(nw, nh);
             if !capped && screen && bw.max(bh) <= tier.0.max(tier.1) {
                 (bw, bh) = tier;
@@ -1556,7 +1783,7 @@ fn follow() {
             // 只是白烧几百毫秒，还顺手跟铺档、缩略图那几条抢内存带宽。
             if !capped && screen && (bw, bh) == tier && !frame_full(want, (bw, bh)) {
                 if let Some(v) = crate::screen::load(&path, nw, nh) {
-                    frame_put(want, true, (bw, bh), 0.0, Arc::new(v));
+                    frame_put(want, true, (bw, bh), 0.0, Arc::new(v), false);
                     if WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req {
                         unsafe {
                             let _ = PostMessageW(Some(hwnd), WM_VCLEAR, WPARAM(want), LPARAM(0));
@@ -1564,7 +1791,11 @@ fn follow() {
                     }
                 }
             }
-            if !frame_full(want, (bw, bh)) && !(capped && big_has(&path)) {
+            // 全屏 RAW 只要还没有「真显影」那一帧就得解：预览也会被标成 full，
+            // 但预取那条现在也走真显影，帧上带 forced 位，别再为它白解一遍。
+            if (force_raw && !frame_forced(want, (bw, bh)) || !frame_full(want, (bw, bh)))
+                && !(capped && big_has(&path))
+            {
                 // 先等停留够 150 毫秒：滚轮一路拨过去的时候一张精解都不做
                 loop {
                     // 等停留的时候被要求换盒子（缩放/框选）：重算盒子，别按旧的解
@@ -1580,7 +1811,23 @@ fn follow() {
                 let t = Instant::now();
                 // 挂个牌子让铺档那条别在这 1~2 秒里跟它抢磁头
                 DECODING.store(true, Ordering::SeqCst);
-                let got = job::decode_view(&path, bw, bh);
+                // RAW：普通窗口预览优先（秒回）；**全屏必须真显影**（硬指标，
+                // 观感已向预览标定）——force_raw 打开，显影半路有低清帧顶着。
+                // 封顶 1:1 不 emit：屏上已经有清晰底帧，低清只会越换越糊。
+                let force = fullscreen();
+                let got = if capped && !force {
+                    job::decode_view(&path, bw, bh)
+                } else {
+                    let mut emit = |v: View| {
+                        frame_put(want, false, (bw, bh), 0.0, Arc::new(v), false);
+                        if WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req {
+                            unsafe {
+                                let _ = PostMessageW(Some(hwnd), WM_VCLEAR, WPARAM(want), LPARAM(0));
+                            }
+                        }
+                    };
+                    job::decode_view_emit(&path, bw, bh, force, &mut emit)
+                };
                 DECODING.store(false, Ordering::SeqCst);
                 let Ok(v) = got else {
                     // 这张解不开就收手，别让收尾把它当成没处理而一直重试
@@ -1593,7 +1840,7 @@ fn follow() {
                 if capped {
                     big_put(&path, (bw, bh), ms, v.clone());
                 } else {
-                    frame_put(want, true, (bw, bh), ms, v.clone());
+                    frame_put(want, true, (bw, bh), ms, v.clone(), force_raw);
                 }
                 let still =
                     WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req;
@@ -1660,7 +1907,7 @@ fn follow() {
 /// 帧到了才换画面；已经翻到别张就丢弃（帧留在缓存里，翻回去不用重解）。
 pub fn clear_msg(idx: usize) -> bool {
     let hit = frame_get(idx);
-    let mut g = app().lock().unwrap();
+    let mut g = app_lock();
     let Some(c) = g.as_mut() else { return false };
     if c.idx != idx {
         return false;
@@ -1712,7 +1959,7 @@ pub fn quick_msg(idx: usize) -> bool {
     else {
         return false;
     };
-    let mut g = app().lock().unwrap();
+    let mut g = app_lock();
     let Some(c) = g.as_mut() else { return false };
     // 清晰帧已经贴上去了，晚到的粗帧不能再把画面盖回糊的
     if c.src_full && !full {
@@ -1750,20 +1997,19 @@ unsafe fn fill(hdc: HDC, r: &RECT, c: u32) {
     let _ = DeleteObject(HGDIOBJ(b.0));
 }
 
-
 unsafe fn vline(hdc: HDC, x: i32, y0: i32, y1: i32, c: u32) {
-    fill(hdc, &RECT { left: x, top: y0, right: x + 1, bottom: y1.max(y0 + 1) }, c);
+    fill(
+        hdc,
+        &RECT {
+            left: x,
+            top: y0,
+            right: x + 1,
+            bottom: y1.max(y0 + 1),
+        },
+        c,
+    );
 }
 
-
-/// 圆角裁剪。GDI 的裁剪区没有栈：先把当前那份取出来存着，画完再放回去。
-unsafe fn round_clip(hdc: HDC, r: &RECT, rad: i32) -> glass::RoundScope {
-    glass::round_begin(hdc, r, rad)
-}
-
-unsafe fn unround(hdc: HDC, keep: glass::RoundScope) {
-    glass::round_end(hdc, keep);
-}
 
 
 /// 圆角框。w 是笔宽：GDI 的笔压在路径正中，要让它整条落在 r 里面，
@@ -1839,7 +2085,12 @@ unsafe fn dib_cover(hdc: HDC, dst: &RECT, src: &View) {
     };
     let sx = ((sw - cw) / 2.0).round() as i32;
     let sy = ((sh - ch) / 2.0).round() as i32;
-    dib_crop(hdc, dst, src, (sx, sy, cw.round() as i32, ch.round() as i32));
+    dib_crop(
+        hdc,
+        dst,
+        src,
+        (sx, sy, cw.round() as i32, ch.round() as i32),
+    );
 }
 
 /// 底坞：矩形、圆角、描边、落地影全部取主窗底栏同一套布局槽（`L.bottom.*` /
@@ -1874,12 +2125,20 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
     // 18 高、左右各 8；老皮肤仍是 24 高、各 5。占宽 `sepw` 必须跟实排用同一组数，
     // 否则算总宽与实际排出来的位置对不上，整条坞会左右偏。
     let clean = crate::frame::style().is_none();
-    let sepm = if clean { (8.0 * k).round() as i32 } else { (5.0 * k).round() as i32 };
-    let seph = if clean { (18.0 * k).round() as i32 } else { (24.0 * k).round() as i32 };
+    let sepm = if clean {
+        (8.0 * k).round() as i32
+    } else {
+        (5.0 * k).round() as i32
+    };
+    let seph = if clean {
+        (18.0 * k).round() as i32
+    } else {
+        (24.0 * k).round() as i32
+    };
     let sepw = (1.0 * k).round().max(1.0) as i32 + sepm * 2;
     let painter = ICON_FN.load(Ordering::SeqCst);
     let (hot_i, _bar_t, pin) = {
-        let g = app().lock().unwrap();
+        let g = app_lock();
         g.as_ref()
             .map(|c| (c.hot, c.bar_t, c.hover_pin))
             .unwrap_or((usize::MAX, 0.0, iconzoom::NONE))
@@ -1890,7 +2149,10 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
     // 浮起皮肤走 `pane_clear`；圆角、描边、落地影都取 `L.bottom.*`。
     let dp = {
         let mut p = crate::glass::of(s, k);
-        p.radius = t.layout.bottom.radius_px(k, r.bottom - r.top, Tokens::new(k).radius_of());
+        p.radius = t
+            .layout
+            .bottom
+            .radius_px(k, r.bottom - r.top, Tokens::new(k).radius_of());
         if !t.layout.bottom.float() {
             p.lift = 0;
         }
@@ -1930,13 +2192,22 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
             x += sepw;
         }
         let w = w_icon(b);
-        let br = RECT { left: x, top: nby, right: x + w, bottom: nby + bh };
+        let br = RECT {
+            left: x,
+            top: nby,
+            right: x + w,
+            bottom: nby + bh,
+        };
         let kk = iconzoom::key(iconzoom::GRP_VDOCK, i as u64);
         let ishot = hot_i == i || pin == kk;
         // 图标悬停只换图标与文字颜色，不垫底块。
         let bg = pane;
         // 图标与文字同色，悬停一律转皮肤主色（和主窗口左栏/底坞同一套色阶）。
-        let fg = if ishot { s.acc } else { s.bar(crate::theme::B_VIEWER) };
+        let fg = if ishot {
+            s.acc
+        } else {
+            s.bar(crate::theme::B_VIEWER)
+        };
         // 图标走三态入口：常态黑档、悬停主题色（文字仍按原档，不跟着变）。
         let iic = icon_ink(
             &s,
@@ -1952,7 +2223,7 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
             // 什么、压没压着，接口回这一帧该用的方块。进度记在 Ctl 的那枚 Sheet 里，
             // 所以每一枚单独取一次短锁——画的时候不长期握着它。
             let (gx, gy, gw, gh) = {
-                let mut g = app().lock().unwrap();
+                let mut g = app_lock();
                 match g.as_mut() {
                     Some(c) => {
                         // 探针钉住的那一枚：进度直接顶到放大到底那一档，不等动画帧。
@@ -1965,7 +2236,11 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
                             s,
                             iconzoom::GRP_VDOCK,
                             i as u64,
-                            ((br.left + br.right - isz) / 2, (br.top + br.bottom - isz) / 2, isz),
+                            (
+                                (br.left + br.right - isz) / 2,
+                                (br.top + br.bottom - isz) / 2,
+                                isz,
+                            ),
                             b.label,
                             font,
                             k,
@@ -1985,19 +2260,29 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
             let f: IconFn = std::mem::transmute::<usize, IconFn>(painter);
             f(hdc, b.icon, gx, gy, gw, gh, iic, bg);
         } else {
-            txt(hdc, &br, b.label, fg, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            txt(
+                hdc,
+                &br,
+                b.label,
+                fg,
+                font,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
         }
         btns.push((i, br, ishot));
         x = br.right + gp;
     }
-    if let Some(c) = app().lock().unwrap().as_mut() {
+    if let Some(c) = app_lock().as_mut() {
         for (i, br, hot) in btns {
             c.ui.add(
                 i,
                 crate::ui::control::Role::DockItem,
                 crate::ui::control::Variant::Plain,
                 br,
-                crate::ui::control::State { hover: hot, ..crate::ui::control::State::default() },
+                crate::ui::control::State {
+                    hover: hot,
+                    ..crate::ui::control::State::default()
+                },
             );
         }
     }
@@ -2012,7 +2297,7 @@ unsafe fn paint_status(hdc: HDC, sr: RECT) {
     // 状态这一条也是浮片：底、边、影走主窗口同一套玻璃。
     crate::glass::pane(hdc, &sr, &crate::glass::of(s, t.scale));
     let (idx, n, ms, name, bytes, nw, nh, cap, sharp) = {
-        let g = app().lock().unwrap();
+        let g = app_lock();
         match g.as_ref() {
             Some(c) => {
                 // 手上这张清晰帧的盒子比原图小，就是被 1:1 上限砍过：这一条必须
@@ -2035,7 +2320,11 @@ unsafe fn paint_status(hdc: HDC, sr: RECT) {
                     c.idx,
                     c.files.len(),
                     c.ms,
-                    c.files.get(c.idx).and_then(|p| p.rsplit('\\').next()).unwrap_or("").to_string(),
+                    c.files
+                        .get(c.idx)
+                        .and_then(|p| p.rsplit('\\').next())
+                        .unwrap_or("")
+                        .to_string(),
                     c.bytes,
                     c.view.nw,
                     c.view.nh,
@@ -2049,7 +2338,12 @@ unsafe fn paint_status(hdc: HDC, sr: RECT) {
     let f = fnt(t.font_sm, false);
     let pad = (6.0 * t.scale) as i32;
     let left = format!("{}/{}", idx + 1, n);
-    let r = RECT { left: sr.left + pad, top: sr.top, right: sr.left + pad + 90, bottom: sr.bottom };
+    let r = RECT {
+        left: sr.left + pad,
+        top: sr.top,
+        right: sr.left + pad + 90,
+        bottom: sr.bottom,
+    };
     txt(hdc, &r, &left, s.ink, f, DT_VCENTER | DT_SINGLELINE);
     // 像素尺寸、文件大小、解码耗时挪到状态栏右边：右侧那一栏已经按他要求撤掉了
     let mut meta: Vec<String> = Vec::new();
@@ -2061,7 +2355,9 @@ unsafe fn paint_status(hdc: HDC, sr: RECT) {
         let f = bw as f64 / nw.max(1) as f64;
         let mp = actual_max_pix() / 1_000_000;
         if sharp {
-            meta.push(format!("{bw} x {bh} 屏上这块已补 1:1（整张 {f:.2} 倍，上限 {mp} MP）"));
+            meta.push(format!(
+                "{bw} x {bh} 屏上这块已补 1:1（整张 {f:.2} 倍，上限 {mp} MP）"
+            ));
         } else {
             meta.push(format!("{bw} x {bh} 非 1:1（{f:.2} 倍，1:1 上限 {mp} MP）"));
         }
@@ -2073,12 +2369,38 @@ unsafe fn paint_status(hdc: HDC, sr: RECT) {
         meta.push(format!("{ms:.0} ms"));
     }
     let right = meta.join("   ");
-    let track = RECT { left: r.right + 6, top: sr.top, right: sr.right - pad, bottom: sr.bottom };
-    let rw = if right.is_empty() { 0 } else { text_w(hdc, &right, f) + 2 };
-    let rr = RECT { left: track.right - rw, top: track.top, right: track.right, bottom: track.bottom };
+    let track = RECT {
+        left: r.right + 6,
+        top: sr.top,
+        right: sr.right - pad,
+        bottom: sr.bottom,
+    };
+    let rw = if right.is_empty() {
+        0
+    } else {
+        text_w(hdc, &right, f) + 2
+    };
+    let rr = RECT {
+        left: track.right - rw,
+        top: track.top,
+        right: track.right,
+        bottom: track.bottom,
+    };
     txt(hdc, &rr, &right, s.ink, f, DT_VCENTER | DT_SINGLELINE);
-    let nm = RECT { left: track.left, top: track.top, right: (rr.left - 8).max(track.left), bottom: track.bottom };
-    txt(hdc, &nm, &name, s.bar(crate::theme::B_VIEWER), f, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let nm = RECT {
+        left: track.left,
+        top: track.top,
+        right: (rr.left - 8).max(track.left),
+        bottom: track.bottom,
+    };
+    txt(
+        hdc,
+        &nm,
+        &name,
+        s.bar(crate::theme::B_VIEWER),
+        f,
+        DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
 }
 
 /// 全屏两侧的翻页箭头：位置钉在画布左右边缘的垂直中线上，不跟图片走。
@@ -2098,7 +2420,12 @@ fn nav_rect(z: &Zones, dir: i8) -> RECT {
     } else {
         z.area.right - NAV_MARGIN - NAV_W
     };
-    RECT { left, top: cy - NAV_H / 2, right: left + NAV_W, bottom: cy - NAV_H / 2 + NAV_H }
+    RECT {
+        left,
+        top: cy - NAV_H / 2,
+        right: left + NAV_W,
+        bottom: cy - NAV_H / 2 + NAV_H,
+    }
 }
 
 fn nav_hit(z: &Zones, x: i32, y: i32) -> i8 {
@@ -2120,39 +2447,46 @@ fn nav_touch() {
     if NAV_WATCH.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_millis(70));
-        let show = app().lock().unwrap().as_ref().map(|c| c.nav_show).unwrap_or(false);
-        if !show || !fullscreen() {
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_millis(70));
+            let show = app_lock()
+                .as_ref()
+                .map(|c| c.nav_show)
+                .unwrap_or(false);
+            if !show || !fullscreen() {
+                NAV_WATCH.store(false, Ordering::SeqCst);
+                return;
+            }
+            if now_ms().saturating_sub(NAV_AT.load(Ordering::SeqCst)) < 1400 {
+                continue;
+            }
+            let hide = {
+                let mut g = app_lock();
+                match g.as_mut() {
+                    Some(c) if c.nav_show => {
+                        c.nav_show = false;
+                        true
+                    }
+                    _ => false,
+                }
+            };
             NAV_WATCH.store(false, Ordering::SeqCst);
+            if hide {
+                kick();
+                start_vanim();
+            }
             return;
         }
-        if now_ms().saturating_sub(NAV_AT.load(Ordering::SeqCst)) < 1400 {
-            continue;
-        }
-        let hide = {
-            let mut g = app().lock().unwrap();
-            match g.as_mut() {
-                Some(c) if c.nav_show => {
-                    c.nav_show = false;
-                    true
-                }
-                _ => false,
-            }
-        };
-        NAV_WATCH.store(false, Ordering::SeqCst);
-        if hide {
-            kick();
-            start_vanim();
-        }
-        return;
     });
 }
 
 unsafe fn paint_nav(hdc: HDC, z: &Zones) {
     let (show, hot, nav_t) = {
-        let g = app().lock().unwrap();
-        g.as_ref().map(|c| (c.nav_show, c.nav, c.nav_t)).unwrap_or((false, 0, 0.0))
+        let g = app_lock();
+        g.as_ref()
+            .map(|c| (c.nav_show, c.nav, c.nav_t))
+            .unwrap_or((false, 0, 0.0))
     };
     if !show && nav_t <= 0.0 {
         return;
@@ -2186,9 +2520,15 @@ unsafe fn paint_nav(hdc: HDC, z: &Zones) {
         let tip = if d < 0 { cx - kk / 2 } else { cx + kk / 2 };
         let back = if d < 0 { cx + kk / 2 } else { cx - kk / 2 };
         let pts = [
-            POINT { x: back, y: cy - kk },
+            POINT {
+                x: back,
+                y: cy - kk,
+            },
             POINT { x: tip, y: cy },
-            POINT { x: back, y: cy + kk },
+            POINT {
+                x: back,
+                y: cy + kk,
+            },
         ];
         let pen = CreatePen(PS_SOLID, 3, cref(if on { p.ink } else { p.ink2 }));
         let op = SelectObject(hdc, HGDIOBJ(pen.0));
@@ -2234,7 +2574,7 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
         sel,
         path,
     ) = {
-        let g = app().lock().unwrap();
+        let g = app_lock();
         let Some(c) = g.as_ref() else { return };
         (
             c.view.clone(),
@@ -2279,7 +2619,12 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
     } else {
         a.top as f64 + pany as f64
     }) as i32;
-    let base = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
+    let base = RECT {
+        left: dx,
+        top: dy,
+        right: dx + dw,
+        bottom: dy + dh,
+    };
     // 进大图、退大图、全屏来回：图不走 base，而是从起点补到终点，0.22 秒一条曲线。
     let anim = enter_t < 1.0 || leaving || (full_t < 1.0 && full_from.is_some());
     let mut dst = base;
@@ -2357,7 +2702,7 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
             right: dst.right + o.x,
             bottom: dst.bottom + o.y,
         };
-        if let Some(c) = app().lock().unwrap().as_mut() {
+        if let Some(c) = app_lock().as_mut() {
             c.last_img = img;
         }
     }
@@ -2368,7 +2713,7 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
 /// 0.18 秒进来、0.14 秒收走，位移 8 设计像素——和稿子那张表同一档。
 fn chrome_off() -> i32 {
     let (chrome_t, leave_t, leaving) = {
-        let g = app().lock().unwrap();
+        let g = app_lock();
         match g.as_ref() {
             Some(c) => (c.chrome_t, c.leave_t, c.leaving),
             None => return 0,
@@ -2395,9 +2740,7 @@ pub unsafe fn paint_leave(hdc: HDC, rc: RECT) {
 
 /// 退场补间正在走：宿主这一帧该走"现画浏览页 + 图上叠一张"的路子。
 pub fn is_leaving() -> bool {
-    app()
-        .lock()
-        .unwrap()
+    app_lock()
         .as_ref()
         .map(|c| c.leaving)
         .unwrap_or(false)
@@ -2414,7 +2757,7 @@ unsafe fn paint_face(hdc: HDC, rc: RECT, live: bool) {
         return;
     }
     let z = zones(rc);
-    if let Some(c) = app().lock().unwrap().as_mut() {
+    if let Some(c) = app_lock().as_mut() {
         // 只换掉查看器自己登的那几格：宿主标题条那几枚由宿主每帧 retain/clear，
         // 局部帧没重画标题，把它们的命中一起清掉就点不动了。
         c.zoom.clear_tip();
@@ -2439,14 +2782,14 @@ unsafe fn paint_face(hdc: HDC, rc: RECT, live: bool) {
         paint_image(hdc, rc, &z, live);
     }
     // 名字气泡最后画：底坞、导航钮的气泡要压在整张图、栏之上。
-    if let Some(c) = app().lock().unwrap().as_ref() {
+    if let Some(c) = app_lock().as_ref() {
         c.zoom.draw_tip(hdc);
     }
 }
 
 pub fn resize(rc: RECT) {
     let again = {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         match g.as_mut() {
             Some(c) => {
                 let old = c.rc;
@@ -2509,7 +2852,7 @@ fn run(k: K) -> Act {
             Act::Nothing
         }
         K::Fit => {
-            if let Some(c) = app().lock().unwrap().as_mut() {
+            if let Some(c) = app_lock().as_mut() {
                 c.mode = Mode::Fit;
                 // 人显式要整张，排队的那一下缩放就不要了
                 c.pending_zoom = None;
@@ -2519,7 +2862,7 @@ fn run(k: K) -> Act {
         }
         K::Actual => {
             if let Some(r) = host().map(|h| zones(client_of(h)).area) {
-                if let Some(c) = app().lock().unwrap().as_mut() {
+                if let Some(c) = app_lock().as_mut() {
                     if c.view.nw == 0 || c.view.nh == 0 {
                         // 首帧未到：1:1 的居中同样要等真实宽高，先排队
                         queue_zoom(c, ZoomOp::Actual);
@@ -2534,7 +2877,7 @@ fn run(k: K) -> Act {
             Act::Nothing
         }
         K::Big => {
-            if let Some(c) = app().lock().unwrap().as_mut() {
+            if let Some(c) = app_lock().as_mut() {
                 c.mode = Mode::Fit;
                 c.pending_zoom = None;
             }
@@ -2545,7 +2888,7 @@ fn run(k: K) -> Act {
             // 刷新要真重解：内存里那几帧和手上这个记录一起抹掉。
             frame_clear();
             *QUICK.lock().unwrap() = None;
-            if let Some(c) = app().lock().unwrap().as_mut() {
+            if let Some(c) = app_lock().as_mut() {
                 c.full_box = (0, 0);
                 c.src_full = false;
             }
@@ -2558,11 +2901,6 @@ fn run(k: K) -> Act {
     }
 }
 
-fn set_mode(m: Mode) {
-    if let Some(c) = app().lock().unwrap().as_mut() {
-        c.mode = m;
-    }
-}
 
 /// 按当前倍率把图摆成画布正中。整张态本来就是居中的，切到按倍率看时必须接着居中，
 /// 不然平移量还是 0，图会一下跳到画布左上角。
@@ -2611,7 +2949,7 @@ fn zoom_keep_center(c: &mut Cur, aw: f64, ah: f64, f: f64) {
 pub fn zoom_by(f: f64) {
     let area = host().map(|h| zones(client_of(h)).area);
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         let Some(c) = g.as_mut() else { return };
         // 整张态下手上那个数还没落地（是每帧按画布算出来的），cur_zoom 会把它取出来，
         // 不然从整张态按一次放大会直接跳到 1.25 倍原图。
@@ -2636,7 +2974,9 @@ fn queue_zoom(c: &mut Cur, op: ZoomOp) {
 
 /// 帧到了以后把排队的那一下缩放补上——那时才知道这张的真实宽高。
 fn settle_zoom(c: &mut Cur) {
-    let Some(op) = c.pending_zoom.take() else { return };
+    let Some(op) = c.pending_zoom.take() else {
+        return;
+    };
     let Some(h) = host() else { return };
     let a = zones(client_of(h)).area;
     let (aw, ah) = ((a.right - a.left) as f64, (a.bottom - a.top) as f64);
@@ -2684,11 +3024,14 @@ pub fn set_lock_pref(on: bool) {
 
 /// 缩放锁定开着没有。菜单的勾和翻页时的行为读的是同一个值。
 pub fn zoom_locked() -> bool {
-    app().lock().unwrap().as_ref().map(|c| c.zoom_lock).unwrap_or(false)
+    app_lock()
+        .as_ref()
+        .map(|c| c.zoom_lock)
+        .unwrap_or(false)
 }
 
 pub fn zoom_lock_toggle() {
-    let mut g = app().lock().unwrap();
+    let mut g = app_lock();
     if let Some(c) = g.as_mut() {
         c.zoom_lock = !c.zoom_lock;
         LOCK_PREF.store(c.zoom_lock, Ordering::SeqCst);
@@ -2700,7 +3043,7 @@ pub fn zoom_lock_toggle() {
 fn zoom_at(f: f64, x: i32, y: i32) {
     let Some(h) = host() else { return };
     let a = zones(client_of(h)).area;
-    let mut g = app().lock().unwrap();
+    let mut g = app_lock();
     let Some(c) = g.as_mut() else { return };
     let aw = (a.right - a.left) as f64;
     let ah = (a.bottom - a.top) as f64;
@@ -2757,7 +3100,7 @@ fn zoom_to_sel() -> bool {
     let a = zones(client_of(h)).area;
     let cw = (a.right - a.left).max(1) as f64;
     let ch = (a.bottom - a.top).max(1) as f64;
-    let mut g = app().lock().unwrap();
+    let mut g = app_lock();
     let Some(c) = g.as_mut() else { return false };
     let Some((sx, sy, ex, ey)) = c.sel.take() else {
         return false;
@@ -2773,8 +3116,16 @@ fn zoom_to_sel() -> bool {
     let zoom = cur_zoom(c, cw, ch);
     let dw = nw * zoom;
     let dh = nh * zoom;
-    let dx = if c.mode == Mode::Fit { ((a.right - a.left) as f64 - dw) / 2.0 + a.left as f64 } else { a.left as f64 + c.panx as f64 };
-    let dy = if c.mode == Mode::Fit { ((a.bottom - a.top) as f64 - dh) / 2.0 + a.top as f64 } else { a.top as f64 + c.pany as f64 };
+    let dx = if c.mode == Mode::Fit {
+        ((a.right - a.left) as f64 - dw) / 2.0 + a.left as f64
+    } else {
+        a.left as f64 + c.panx as f64
+    };
+    let dy = if c.mode == Mode::Fit {
+        ((a.bottom - a.top) as f64 - dh) / 2.0 + a.top as f64
+    } else {
+        a.top as f64 + c.pany as f64
+    };
     // 选框四角落在图上的位置（0..1）。框到图外的部分得剪掉，不剪就会把
     // 中心算到图外面去，一放大整张图直接推出屏幕，看着像图丢了。
     let u0 = ((l - dx) / dw).clamp(0.0, 1.0);
@@ -2787,7 +3138,9 @@ fn zoom_to_sel() -> bool {
         return false;
     }
     // 选框的长宽比和图不一定一致，按"整框都装得下"取较小的放大倍数
-    let fit = (cw / ((u1 - u0) * nw)).min(ch / ((v1 - v0) * nh)).clamp(0.05, 16.0);
+    let fit = (cw / ((u1 - u0) * nw))
+        .min(ch / ((v1 - v0) * nh))
+        .clamp(0.05, 16.0);
     c.scale = fit;
     c.mode = Mode::Actual;
     let ndw = nw * fit;
@@ -2807,7 +3160,7 @@ pub fn mouse_leave() {
         return;
     }
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         let Some(c) = g.as_mut() else { return };
         c.nav = 0;
         // 指针出窗：工具栏那点悬停和那一枚的放大都收回去，别停在展开态。
@@ -2826,7 +3179,11 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
         return Act::Nothing;
     }
     // 正在退场的这 0.22 秒里不再接手势：拖动、翻页、再双击都会打断飞回去的那张图。
-    if app().lock().unwrap().as_ref().map(|c| c.leaving).unwrap_or(false) {
+    if app_lock()
+        .as_ref()
+        .map(|c| c.leaving)
+        .unwrap_or(false)
+    {
         return Act::Nothing;
     }
     let Some(h) = host() else { return Act::Nothing };
@@ -2845,13 +3202,13 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
         WM_MOUSEMOVE => {
             let nb = BTNS.len();
             let hot = {
-                let g = app().lock().unwrap();
+                let g = app_lock();
                 match g.as_ref() {
-                    Some(c) => c
-                        .ui
-                        .id_at(x, y)
-                        .map(|i| if i < nb { i } else { usize::MAX })
-                        .unwrap_or(usize::MAX),
+                    Some(c) => {
+                        c.ui.id_at(x, y)
+                            .map(|i| if i < nb { i } else { usize::MAX })
+                            .unwrap_or(usize::MAX)
+                    }
                     None => usize::MAX,
                 }
             };
@@ -2866,7 +3223,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
                 nav_touch();
             }
             {
-                let mut g = app().lock().unwrap();
+                let mut g = app_lock();
                 if let Some(c) = g.as_mut() {
                     // 磁吸那档按指针到图标中心的偏移跟手，坐标每一下都报给同一枚接口。
                     c.zoom.set_pt(x, y);
@@ -2886,9 +3243,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
                     }
                     // 磁吸/倾斜/橡皮筋跟手：指针在同一枚上挪动也要重画，图标才跟得住；
                     // 橡皮筋按住拖动时悬停目标可能已经滑出命中区，手里揪着的那枚也算。
-                    if iconzoom::tracks_pt()
-                        && (hot != usize::MAX || c.zoom.dragging())
-                    {
+                    if iconzoom::tracks_pt() && (hot != usize::MAX || c.zoom.dragging()) {
                         need = true;
                         van = true;
                     }
@@ -2938,7 +3293,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
         }
         WM_LBUTTONDOWN => {
             let hit = {
-                let g = app().lock().unwrap();
+                let g = app_lock();
                 match g.as_ref() {
                     Some(c) => c.ui.id_at(x, y),
                     None => None,
@@ -2947,7 +3302,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             if let Some(i) = hit {
                 if let Some(b) = BTNS.get(i) {
                     // 按下就把这一枚按住再办事：按压回馈所有档共用（果冻那档自己压得更重）。
-                    if let Some(c) = app().lock().unwrap().as_mut() {
+                    if let Some(c) = app_lock().as_mut() {
                         c.zoom
                             .press(iconzoom::key(iconzoom::GRP_VDOCK, i as u64), x, y);
                     }
@@ -2965,7 +3320,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             }
             if over(&z.area, x, y) && !on_strip(&z, x, y) {
                 {
-                    let mut g = app().lock().unwrap();
+                    let mut g = app_lock();
                     if let Some(c) = g.as_mut() {
                         // 放大态：左键按住拖图；整张态：左键拖出选框，松手放大。
                         if c.mode == Mode::Actual {
@@ -2990,7 +3345,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             let mut zoom = false;
             let mut panned = false;
             {
-                let mut g = app().lock().unwrap();
+                let mut g = app_lock();
                 if let Some(c) = g.as_mut() {
                     if c.pan.take().is_some() {
                         panned = true;
@@ -3012,9 +3367,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
             }
             // 果冻按压 / 橡皮筋：松手让被按的那一枚晃回去（别的档恒 false）。
             // 橡皮筋按"松手这一刻"的指针算揪出去多远，先把最后位置报进去。
-            let squashed = app()
-                .lock()
-                .unwrap()
+            let squashed = app_lock()
                 .as_mut()
                 .map(|c| {
                     c.zoom.set_pt(x, y);
@@ -3049,7 +3402,7 @@ pub fn mouse(msg: u32, wparam: WPARAM, x: i32, y: i32) -> Act {
         // 中键只管全屏
         WM_MBUTTONDOWN => Act::Full,
         WM_MOUSEWHEEL => {
-            if (!over(&z.area, x, y) || on_strip(&z, x, y)) {
+            if !over(&z.area, x, y) || on_strip(&z, x, y) {
                 return Act::Nothing;
             }
             let d = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
@@ -3070,7 +3423,11 @@ pub fn key(vk: u32) -> Act {
         return Act::Nothing;
     }
     // 退场补间没走完之前不吃按键：再按一下 Esc 会把窗口直接收掉。
-    if app().lock().unwrap().as_ref().map(|c| c.leaving).unwrap_or(false) {
+    if app_lock()
+        .as_ref()
+        .map(|c| c.leaving)
+        .unwrap_or(false)
+    {
         return Act::Nothing;
     }
     match vk {
@@ -3117,7 +3474,9 @@ fn pick_files(path: &str, given: Option<Vec<String>>) -> (Vec<String>, usize) {
     let dir = if p.is_dir() {
         path.trim_end_matches('\\').to_string()
     } else {
-        p.parent().map(|d| d.display().to_string()).unwrap_or_default()
+        p.parent()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default()
     };
     let files = match given {
         Some(fs) if fs.iter().any(|f| std::path::Path::new(f) == p) => fs,
@@ -3149,20 +3508,34 @@ pub fn open_with(path: &str, files: Option<Vec<String>>, from: Option<RECT>) -> 
     let Some(h) = host() else { return false };
     let rc = client_of(h);
     // 快照要在换脸之前抓：这时窗口上还是那张网格。
-    let backdrop = if from.is_some() { unsafe { snapshot_client(h) } } else { None };
+    let backdrop = if from.is_some() {
+        unsafe { snapshot_client(h) }
+    } else {
+        None
+    };
     let fly = from.is_some();
     // 锁定开着就接着上次那档倍率进来（位置等新帧到了再摆正中）。
     let lock = LOCK_PREF.load(Ordering::SeqCst);
     let (keep_actual, keep_scale) = *LOCK_KEEP.lock().unwrap();
     // 重开一扇大图时上一轮那张快照先还掉，别把 GDI 位图漏在那儿。
-    if let Some(mut old) = app().lock().unwrap().take() {
+    if let Some(mut old) = app_lock().take() {
         drop_snapshot(&mut old);
     }
-    *app().lock().unwrap() = Some(Cur {
+    *app_lock() = Some(Cur {
         idx,
-        view: Arc::new(View { w: 0, h: 0, nw: 0, nh: 0, px: vec![0; 4] }),
+        view: Arc::new(View {
+            w: 0,
+            h: 0,
+            nw: 0,
+            nh: 0,
+            px: vec![0; 4],
+        }),
         files,
-        mode: if lock && keep_actual { Mode::Actual } else { Mode::Fit },
+        mode: if lock && keep_actual {
+            Mode::Actual
+        } else {
+            Mode::Fit
+        },
         scale: if lock && keep_actual { keep_scale } else { 1.0 },
         panx: 0,
         pany: 0,
@@ -3217,10 +3590,10 @@ pub fn open_with(path: &str, files: Option<Vec<String>>, from: Option<RECT>) -> 
 /// 退出大图态：把后台两条线叫停，状态清空。
 pub fn close() {
     // 记下这一档：锁定开着的话，下次进大图接着按它摆。
-    if let Some(c) = app().lock().unwrap().as_ref() {
+    if let Some(c) = app_lock().as_ref() {
         *LOCK_KEEP.lock().unwrap() = (c.mode == Mode::Actual, c.scale);
     }
-    if let Some(mut c) = app().lock().unwrap().take() {
+    if let Some(mut c) = app_lock().take() {
         drop_snapshot(&mut c);
     }
     ON.store(false, Ordering::SeqCst);
@@ -3239,10 +3612,10 @@ fn drop_snapshot(c: &mut Cur) {
 }
 
 fn finish_close() {
-    if let Some(c) = app().lock().unwrap().as_ref() {
+    if let Some(c) = app_lock().as_ref() {
         *LOCK_KEEP.lock().unwrap() = (c.mode == Mode::Actual, c.scale);
     }
-    if let Some(mut c) = app().lock().unwrap().take() {
+    if let Some(mut c) = app_lock().take() {
         drop_snapshot(&mut c);
     }
     ON.store(false, Ordering::SeqCst);
@@ -3258,7 +3631,7 @@ fn finish_close() {
 pub fn begin_leave(to: RECT) -> bool {
     let mut ok = false;
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         if let Some(c) = g.as_mut() {
             if !c.leaving {
                 c.leaving = true;
@@ -3286,11 +3659,17 @@ pub fn switch_to(path: &str, files: Option<Vec<String>>) {
         return;
     }
     {
-        let mut g = app().lock().unwrap();
+        let mut g = app_lock();
         if let Some(c) = g.as_mut() {
             c.files = fs;
             // 手上那张是上一张的，先清掉，别让它在新图到位前挂在画布上
-            c.view = Arc::new(View { w: 0, h: 0, nw: 0, nh: 0, px: vec![0; 4] });
+            c.view = Arc::new(View {
+                w: 0,
+                h: 0,
+                nw: 0,
+                nh: 0,
+                px: vec![0; 4],
+            });
             c.src_full = false;
             c.full_box = (0, 0);
             // 排队给上一张的缩放作废；按倍率看的那档，位置要等新图的帧到了再摆正中
@@ -3387,7 +3766,12 @@ mod shell {
     }
 
     fn pw(s: &str) -> &'static [u16] {
-        Box::leak(s.encode_utf16().chain([0]).collect::<Vec<u16>>().into_boxed_slice())
+        Box::leak(
+            s.encode_utf16()
+                .chain([0])
+                .collect::<Vec<u16>>()
+                .into_boxed_slice(),
+        )
     }
 
     pub fn run(path: &str) {
@@ -3413,7 +3797,10 @@ mod shell {
             };
             let _ = RegisterClassExW(&cls);
             let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
             let _ = GetMonitorInfoW(mon, &mut mi);
             let ww = ((mi.rcWork.right - mi.rcWork.left) as f64 * 0.85) as i32;
             let wh = ((mi.rcWork.bottom - mi.rcWork.top) as f64 * 0.85) as i32;
@@ -3435,6 +3822,8 @@ mod shell {
             );
             let Ok(hwnd) = hwnd else { return };
             set_host(hwnd);
+            // 独立看图窗也能开全屏对比：退出时至少要有个能收消息的宿主句柄。
+            crate::cmp::set_host(hwnd);
             set_theme(&Theme::new(&crate::theme::default_name(), "", 1.25));
             if !open(path, None) {
                 return;

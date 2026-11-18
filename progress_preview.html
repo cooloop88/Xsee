@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Xsee · 检查数据库进度条形式预览</title>
+<style>
+  :root{
+    --accent:#4FD1B5;          /* 主题色：按钮本体 */
+    --accent-2:#38BDF8;        /* 渐变另一端 */
+    --accent-soft:rgba(79,209,181,.14);
+    --accent-glow:rgba(79,209,181,.35);
+    --title:#1F242B;
+    --panel:#0E141D;
+    --panel-head:#131B25;
+    --canvas:#080D15;
+    --footer:#3D454B;
+    --ink:#E8F1F4;
+    --ink-2:#8B98A6;
+    --line:#2A333D;
+    --line-soft:#3A444F;
+    --btn-ink:#08101A;
+    --page:#0A0F16;
+    --card:#121A24;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  body{
+    margin:0; background:var(--page); color:var(--ink);
+    font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    background-image:radial-gradient(900px 480px at 18% -8%,rgba(79,209,181,.09),transparent 65%),
+                     radial-gradient(700px 420px at 92% 4%,rgba(56,189,248,.07),transparent 60%);
+    min-height:100vh; padding:34px 30px 60px;
+  }
+  .wrap{max-width:1180px;margin:0 auto}
+  header h1{font-size:24px;font-weight:650;letter-spacing:.4px;margin:0 0 8px}
+  header h1 em{font-style:normal;color:var(--accent)}
+  header p{margin:0;color:var(--ink-2);font-size:13.5px;line-height:1.75}
+  .tag{display:inline-block;margin-left:10px;padding:2px 9px;border-radius:20px;font-size:11px;
+       background:var(--accent-soft);color:var(--accent);border:1px solid rgba(79,209,181,.32);vertical-align:3px}
+  .stage{display:flex;gap:26px;align-items:flex-start;margin-top:28px;flex-wrap:wrap}
+  .win-box{flex:0 0 761px;max-width:100%}
+  .win{
+    position:relative;width:761px;height:424px;border-radius:11px;overflow:hidden;
+    background:var(--panel);border:1px solid var(--line-soft);
+    box-shadow:0 26px 70px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.02);
+  }
+  .titlebar{position:absolute;left:0;top:0;right:0;height:32px;background:var(--title);
+            border-bottom:1px solid rgba(255,255,255,.06)}
+  .titlebar .cap{position:absolute;left:24px;top:8px;font-size:13px;color:#C9D3DA}
+  .titlebar .brand{position:absolute;left:0;right:0;top:3px;text-align:center;font-size:20px;
+                   font-weight:700;letter-spacing:1px;color:var(--accent);text-shadow:0 0 18px var(--accent-glow)}
+  .titlebar .x{position:absolute;right:16px;top:8px;font-size:15px;color:#9AA6B0}
+  .pane{position:absolute;left:16px;top:52px;width:729px;height:300px;background:var(--panel);
+        border:1px solid #4A5055;border-radius:3px}
+  .pane-head{position:absolute;left:0;top:0;right:0;height:30px;background:var(--panel-head);
+             border-bottom:1px solid var(--line);border-radius:2px 2px 0 0}
+  .pane-head span{position:absolute;left:10px;top:7px;font-size:13px;color:var(--ink)}
+  /* 面板头下沿的主题色扫描线（方案 C） */
+  .scanline{position:absolute;left:0;top:29px;right:0;height:2px;overflow:hidden;background:var(--line)}
+  .scanline i{position:absolute;top:0;height:2px;width:34%;border-radius:2px;
+    background:linear-gradient(90deg,transparent,var(--accent) 45%,var(--accent-2) 60%,transparent);
+    box-shadow:0 0 12px var(--accent);animation:sweep 1.9s ease-in-out infinite}
+  @keyframes sweep{0%{left:-36%}100%{left:102%}}
+  .line{position:absolute;font-size:14px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .line.sm{font-size:13px;color:var(--ink-2);line-height:22px;white-space:normal}
+  .btn{position:absolute;height:38px;border-radius:19px;border:0;background:var(--accent);
+       color:var(--btn-ink);font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;
+       box-shadow:0 4px 16px rgba(79,209,181,.18);cursor:default}
+  .btn.ghost{background:transparent;color:var(--ink-2);box-shadow:none;border:1px solid var(--line-soft)}
+  .res{position:absolute;left:14px;top:235px;width:699px;height:60px;background:var(--canvas);
+       border:1px solid var(--line);border-radius:2px;padding:9px 12px;overflow:hidden}
+  .res-label{position:absolute;left:14px;top:210px;font-size:14px;color:var(--ink)}
+  .footer{position:absolute;left:0;top:357px;right:0;bottom:0;background:var(--footer)}
+  /* ── 进度条：方案 A 细轨流光 ── */
+  .pv-a{position:relative;height:100%;display:flex;flex-direction:column;gap:6px}
+  .pv-a .row1{display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px;line-height:16px}
+  .pv-a .stage-txt{color:var(--ink)}
+  .pv-a .pct{font-family:ui-monospace,Consolas,monospace;font-size:15px;font-weight:700;color:var(--accent);
+             text-shadow:0 0 12px var(--accent-glow)}
+  .track{position:relative;height:7px;border-radius:6px;background:#18222D;overflow:hidden;
+         box-shadow:inset 0 0 0 1px rgba(255,255,255,.045)}
+  .fill{position:absolute;left:0;top:0;bottom:0;width:42%;border-radius:6px;
+        background:linear-gradient(90deg,#2FA98F,var(--accent) 55%,var(--accent-2));
+        box-shadow:0 0 14px var(--accent-glow);transition:width .18s ease}
+  .fill::after{content:"";position:absolute;right:-1px;top:-3px;width:13px;height:13px;border-radius:50%;
+        background:#DFFFF6;filter:blur(3px);opacity:.9}
+  .fill::before{content:"";position:absolute;inset:0;border-radius:6px;
+        background:linear-gradient(100deg,transparent 18%,rgba(255,255,255,.42) 48%,transparent 72%);
+        background-size:180% 100%;animation:shimmer 1.8s linear infinite}
+  @keyframes shimmer{from{background-position:180% 0}to{background-position:-80% 0}}
+  .pv-a .row2{display:flex;justify-content:space-between;font-size:11.5px;color:var(--ink-2);line-height:14px}
+  .pv-a .row2 .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent);
+        margin-right:6px;animation:pulse 1.2s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.35;transform:scale(.8)}50%{opacity:1;transform:scale(1.15)}}
+  /* ── 进度条：方案 B 环形 ── */
+  .pv-b{position:relative;height:100%;display:flex;align-items:center;gap:14px}
+  .ring{position:relative;width:44px;height:44px;flex:0 0 44px}
+  .ring svg{transform:rotate(-90deg)}
+  .ring .bgc{stroke:#1B2632}
+  .ring .fgc{stroke:url(#grad);stroke-linecap:round;transition:stroke-dashoffset .18s ease;
+             filter:drop-shadow(0 0 4px rgba(79,209,181,.55))}
+  .ring .num{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+             font:700 12px ui-monospace,Consolas,monospace;color:var(--accent)}
+  .pv-b .txt .t1{font-size:12.5px;color:var(--ink);margin-bottom:3px}
+  .pv-b .txt .t2{font-size:11.5px;color:var(--ink-2)}
+  .pv-b .track-mini{flex:1;height:5px;border-radius:5px;background:#18222D;overflow:hidden}
+  .pv-b .track-mini .fill{height:100%}
+  /* ── 进度条：方案 C 极简胶囊 ── */
+  .pv-c{position:relative;height:100%;display:flex;align-items:center;justify-content:space-between}
+  .pv-c .left{display:flex;align-items:center;gap:9px;font-size:12.5px;color:var(--ink)}
+  .pv-c .chip{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:14px;
+        background:var(--accent-soft);border:1px solid rgba(79,209,181,.3);
+        color:var(--accent);font:600 12px ui-monospace,Consolas,monospace}
+  .pv-c .chip i{width:6px;height:6px;border-radius:50%;background:var(--accent);animation:pulse 1.2s ease-in-out infinite}
+  .pv-c .cnt{font-size:11.5px;color:var(--ink-2)}
+  .result-done{position:absolute;inset:9px 12px;font-size:13px;color:var(--ink);line-height:20px}
+  .result-done b{color:var(--accent);font-weight:600}
+  /* ── 右侧控制台 ── */
+  .console{flex:1 1 300px;min-width:280px;background:var(--card);border:1px solid var(--line);
+           border-radius:12px;padding:20px 20px 22px}
+  .console h2{font-size:14px;margin:0 0 4px;font-weight:600}
+  .console .hint{font-size:12px;color:var(--ink-2);line-height:1.7;margin:0 0 18px}
+  .ctl-row{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  .ctl-row label{font-size:12px;color:var(--ink-2);width:46px;flex:0 0 46px}
+  input[type=range]{flex:1;accent-color:var(--accent);height:4px}
+  .val{font:600 13px ui-monospace,Consolas,monospace;color:var(--accent);width:44px;text-align:right}
+  .mini-btns{display:flex;gap:8px;margin:4px 0 18px}
+  .mini-btns button{flex:1;padding:8px 0;border-radius:8px;border:1px solid var(--line-soft);
+        background:#18222D;color:var(--ink);font-size:12.5px;cursor:pointer;transition:.15s}
+  .mini-btns button:hover{border-color:var(--accent);color:var(--accent)}
+  .mini-btns button.primary{background:var(--accent);color:var(--btn-ink);border-color:transparent;font-weight:600}
+  .swatches{display:flex;gap:7px;margin-top:14px;align-items:center;flex-wrap:wrap}
+  .sw{width:22px;height:22px;border-radius:6px;border:1px solid rgba(255,255,255,.08)}
+  .legend{margin-top:18px;border-top:1px solid var(--line);padding-top:14px;
+          font-size:11.5px;color:var(--ink-2);line-height:1.9}
+  .legend b{color:var(--ink);font-weight:600}
+  .legend code{color:var(--accent);font-family:ui-monospace,Consolas,monospace}
+  /* ── 候选卡片 ── */
+  .cands{margin-top:34px}
+  .cands h2{font-size:15px;margin:0 0 14px;font-weight:600}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 16px 18px;
+        cursor:pointer;transition:.18s;position:relative}
+  .card:hover{border-color:#4A5A66;transform:translateY(-2px)}
+  .card.on{border-color:var(--accent);box-shadow:0 0 0 1px rgba(79,209,181,.3),0 10px 30px rgba(79,209,181,.08)}
+  .card .k{font-size:11px;color:var(--ink-2);letter-spacing:1px}
+  .card h3{font-size:14.5px;margin:7px 0 7px;font-weight:600}
+  .card p{font-size:12px;color:var(--ink-2);line-height:1.7;margin:0 0 14px;min-height:40px}
+  .card .demo{height:34px;border-radius:7px;background:var(--canvas);border:1px solid var(--line);
+              display:flex;align-items:center;padding:0 11px;gap:9px}
+  .badge{position:absolute;right:12px;top:12px;font-size:10px;padding:2px 8px;border-radius:12px;
+         background:var(--accent);color:var(--btn-ink);font-weight:700}
+  .card:not(.on) .badge{background:var(--accent-soft);color:var(--accent)}
+  .demo-a .dtrack{flex:1;height:6px;border-radius:5px;background:#18222D;overflow:hidden}
+  .demo-a .dtrack i{display:block;height:100%;width:62%;border-radius:5px;
+       background:linear-gradient(90deg,#2FA98F,var(--accent),var(--accent-2));box-shadow:0 0 10px var(--accent-glow)}
+  .demo-a span{font:700 11px ui-monospace,Consolas,monospace;color:var(--accent)}
+  .demo-b{color:var(--accent);font:700 12px ui-monospace,Consolas,monospace}
+  .demo-b .circ{width:22px;height:22px;border-radius:50%;border:3px solid #1B2632;
+       border-top-color:var(--accent);border-right-color:var(--accent-2);transform:rotate(-35deg)}
+  .demo-c .dline{flex:1;height:2px;background:var(--line);position:relative;overflow:hidden;border-radius:2px}
+  .demo-c .dline i{position:absolute;left:8%;width:30%;height:2px;background:var(--accent);box-shadow:0 0 8px var(--accent)}
+  .demo-c .chip2{font:600 10px ui-monospace,Consolas,monospace;color:var(--accent);
+       border:1px solid rgba(79,209,181,.3);border-radius:10px;padding:2px 7px;background:var(--accent-soft)}
+  .notes{margin-top:26px;background:rgba(255,255,255,.025);border:1px solid var(--line);
+         border-radius:12px;padding:18px 20px;font-size:12.5px;color:var(--ink-2);line-height:2}
+  .notes b{color:var(--ink)}
+  .notes .n{color:var(--accent);font-weight:600}
+  .fixed{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:22px}
+  .fixed div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+             font-size:12px;color:var(--ink-2);line-height:1.7}
+  .fixed b{display:block;color:var(--accent);font-size:12.5px;margin-bottom:4px}
+  @media(max-width:1160px){.cards,.fixed{grid-template-columns:1fr 1fr}}
+  @media(max-width:820px){.cards,.fixed{grid-template-columns:1fr}.win{transform:scale(.8);transform-origin:top left}.win-box{height:340px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>检查数据库 · <em>进度条形式预览</em><span class="tag">形式稿 · 未接入程序</span></h1>
+    <p>配色取自当前皮肤（主题色 <b style="color:var(--accent)">#4FD1B5</b>，面板 #0E141D，结果框 #080D15）。窗口里同时画了这次调整后的三颗按钮位置；点下面三张卡片切换进度条形式，拖滑块或点「模拟运行」看动效，到 100% 自动切完成态。</p>
+  </header>
+
+  <div class="stage">
+    <div class="win-box">
+      <div class="win" id="win">
+        <div class="titlebar"><span class="cap">分类数据库</span><span class="brand">Xsee</span><span class="x">✕</span></div>
+        <div class="pane">
+          <div class="pane-head"><span>分类数据库</span></div>
+          <div class="scanline" id="scan" hidden><i></i></div>
+
+          <div class="line" style="left:14px;top:38px;width:690px;height:28px;display:flex;align-items:center">
+            类别：190 个（顶层 5） · 归类：22087 条 · 记了入库时间：59804 张</div>
+          <div class="line" style="left:14px;top:75px;width:560px;height:38px;display:flex;align-items:center;font-size:13.5px;color:#AEBBC6">
+            库文件：7.5 MB · 位置：G:\AI_World\我的项目\Xsee\src_glass\target\relea…</div>
+          <div class="btn" style="left:590px;top:75px;width:110px">更改…</div>
+
+          <div class="line sm" style="left:14px;top:120px;width:690px;height:44px">
+            检查会核对分类库里的全部资产路径：硬盘上已经不存在的记录，<br>先自动备份原库，再从库中剔除。</div>
+          <div class="btn" style="left:14px;top:170px;width:130px" id="checkBtn">检查数据库</div>
+
+          <div class="res-label">结果</div>
+          <div class="res">
+            <!-- A -->
+            <div class="pv-a" id="pvA">
+              <div class="row1"><span class="stage-txt">正在核对资产路径…</span><span class="pct" data-pct>42%</span></div>
+              <div class="track"><div class="fill" id="fillA"></div></div>
+              <div class="row2"><span data-cnt>25,317 / 60,277 张</span><span><i class="dot"></i>扫描中</span></div>
+            </div>
+            <!-- B -->
+            <div class="pv-b" id="pvB" hidden>
+              <div class="ring">
+                <svg width="44" height="44" viewBox="0 0 44 44">
+                  <defs><linearGradient id="grad" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#4FD1B5"/><stop offset="100%" stop-color="#38BDF8"/>
+                  </linearGradient></defs>
+                  <circle class="bgc" cx="22" cy="22" r="17" fill="none" stroke-width="5"/>
+                  <circle class="fgc" id="ringFg" cx="22" cy="22" r="17" fill="none" stroke-width="5"
+                          stroke-dasharray="106.8" stroke-dashoffset="62"/>
+                </svg>
+                <div class="num" data-pct>42%</div>
+              </div>
+              <div class="txt" style="flex:0 0 auto">
+                <div class="t1">正在核对资产路径…</div>
+                <div class="t2" data-cnt>25,317 / 60,277 张</div>
+              </div>
+              <div class="track-mini"><div class="fill" id="fillB"></div></div>
+            </div>
+            <!-- C -->
+            <div class="pv-c" id="pvC" hidden>
+              <div class="left"><span class="chip"><i></i><span data-pct>42%</span></span>正在核对资产路径</div>
+              <div class="cnt" data-cnt>25,317 / 60,277 张</div>
+            </div>
+            <!-- 完成态 -->
+            <div class="result-done" id="done" hidden>
+              数据库检查完成：查了 <b>60277</b> 张，摘掉 <b>473</b> 张硬盘上已不存在的。<br>
+              <span style="color:var(--ink-2);font-size:11.5px">上一版留在 catalog.bak。</span>
+            </div>
+          </div>
+        </div>
+        <div class="footer"></div>
+        <div class="btn" style="left:639px;top:369px;width:90px">关闭</div>
+      </div>
+
+      <div class="fixed">
+        <div><b>① 更改…</b>与「库文件」行同一中心，右缘往内收 10 设计像素，不再贴面板框线。</div>
+        <div><b>② 检查数据库</b>槽高改用统一控件高度，下移到说明文字两行之后，不再压住第二行。</div>
+        <div><b>③ 关闭</b>在底栏带子里垂直居中，不再贴着底栏顶（125% 屏上原来偏上约 10px）。</div>
+      </div>
+    </div>
+
+    <div class="console">
+      <h2>预览控制</h2>
+      <p class="hint">进度数据对应真实任务：逐条核对分类库里 60,277 个资产路径。下方数值随进度联动。</p>
+      <div class="ctl-row">
+        <label>进度</label><input type="range" id="slider" min="0" max="100" value="42">
+        <span class="val" id="val">42%</span>
+      </div>
+      <div class="mini-btns">
+        <button class="primary" id="play">▶ 模拟运行</button>
+        <button id="reset">↺ 重置</button>
+      </div>
+      <h2 style="margin-top:6px">当前形式</h2>
+      <p class="hint" id="modeName">A · 细轨流光（推荐）</p>
+      <div class="swatches">
+        <span class="sw" style="background:#4FD1B5" title="#4FD1B5 主题色"></span>
+        <span class="sw" style="background:#38BDF8" title="#38BDF8 渐变副色"></span>
+        <span class="sw" style="background:#0E141D" title="#0E141D 面板"></span>
+        <span class="sw" style="background:#080D15" title="#080D15 结果框"></span>
+        <span class="sw" style="background:#3D454B" title="#3D454B 底栏"></span>
+        <span class="sw" style="background:#E8F1F4" title="#E8F1F4 正文"></span>
+      </div>
+      <div class="legend">
+        <b>落地口径</b><br>
+        进度条画在「结果」框里：运行时显示进度，跑完同一块换回结果文字，<b>不额外占版面</b>。<br>
+        数据源：<code>known_paths()</code> 总数 + 后台线程已核对条数，UI 走现有 60ms 心跳现读，不额外发消息。<br>
+        颜色全部走 <code>skin.accent(AccentRole::Base)</code> 一类的角色，换皮肤自动跟着变。
+      </div>
+    </div>
+  </div>
+
+  <section class="cands">
+    <h2>三种形式，挑一种</h2>
+    <div class="cards">
+      <div class="card on" data-mode="A">
+        <span class="badge">推荐</span>
+        <div class="k">FORM A</div><h3>细轨流光</h3>
+        <p>结果框内三行：阶段文字 / 百分比、主题色渐变细轨、已查条数。轨道上有缓慢流光与头部微光，主题色最饱满。</p>
+        <div class="demo demo-a"><div class="dtrack"><i></i></div><span>62%</span></div>
+      </div>
+      <div class="card" data-mode="B">
+        <div class="k">FORM B</div><h3>环形数字</h3>
+        <p>左侧主题色渐变圆环 + 中央百分比，右侧阶段与条数，后面接一条极细轨道。最"现代"，但小框里元素偏多。</p>
+        <div class="demo demo-b"><span class="circ"></span>62% <span style="color:var(--ink-2);font-weight:400">核对资产路径</span></div>
+      </div>
+      <div class="card" data-mode="C">
+        <div class="k">FORM C</div><h3>顶线扫描 + 胶囊</h3>
+        <p>面板头下沿一条 2px 主题色扫描线做 indeterminate 动感，结果框只留一枚百分比胶囊。最克制，不抢内容。</p>
+        <div class="demo demo-c"><div class="dline"><i></i></div><span class="chip2">核对中 62%</span></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="notes">
+    <span class="n">说明</span>　这只是形式稿：窗口里的进度、按钮和文字都是静态模拟，程序侧尚未接入。<b>你选定形式后</b>，我再按它改 <code>browse.rs</code> 的绘制，并给检查任务加计数与心跳刷新。<br>
+    <span class="n">为什么放结果框</span>　分类数据库这页的面板高度是定死的（42–282 设计像素），再插一行进度条会重新挤到按钮和文字；复用结果框零版面成本，而且「跑的时候看进度、跑完看结论」本来就是同一件事的两个状态。
+  </div>
+</div>
+
+<script>
+(function(){
+  var p = 42, playing = false, timer = null, mode = 'A', total = 60277;
+  var slider = document.getElementById('slider');
+  var val    = document.getElementById('val');
+  var play   = document.getElementById('play');
+  var scan   = document.getElementById('scan');
+  var done   = document.getElementById('done');
+  var checkBtn = document.getElementById('checkBtn');
+  var panes  = {A:document.getElementById('pvA'),B:document.getElementById('pvB'),C:document.getElementById('pvC')};
+  var names  = {A:'A · 细轨流光（推荐）',B:'B · 环形数字',C:'C · 顶线扫描 + 胶囊'};
+  function fmt(n){ return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+  function render(){
+    var finished = p >= 100;
+    slider.value = p;
+    val.textContent = p + '%';
+    document.querySelectorAll('[data-pct]').forEach(function(e){ e.textContent = p + '%'; });
+    document.querySelectorAll('[data-cnt]').forEach(function(e){
+      e.textContent = fmt(Math.round(total * p / 100)) + ' / 60,277 张';
+    });
+    document.getElementById('fillA').style.width = p + '%';
+    document.getElementById('fillB').style.width = p + '%';
+    document.getElementById('ringFg').style.strokeDashoffset = (106.8 * (1 - p/100)).toFixed(1);
+    Object.keys(panes).forEach(function(k){ panes[k].hidden = (k !== mode) || finished; });
+    scan.hidden = (mode !== 'C') || finished;
+    done.hidden = !finished;
+    checkBtn.textContent = (!finished && playing) ? '请稍候…' : '检查数据库';
+    checkBtn.classList.toggle('ghost', !finished && playing);
+  }
+  function stop(){ playing = false; if(timer){clearInterval(timer);timer=null;} play.textContent='▶ 模拟运行'; }
+  slider.addEventListener('input', function(){ stop(); p = +slider.value; render(); });
+  play.addEventListener('click', function(){
+    if(playing){ stop(); render(); return; }
+    if(p >= 100) p = 0;
+    playing = true; play.textContent = '❚❚ 暂停';
+    timer = setInterval(function(){
+      p = Math.min(100, p + 1);
+      render();
+      if(p >= 100) stop();
+    }, 90);
+    render();
+  });
+  document.getElementById('reset').addEventListener('click', function(){ stop(); p = 42; render(); });
+  document.querySelectorAll('.card').forEach(function(c){
+    c.addEventListener('click', function(){
+      document.querySelectorAll('.card').forEach(function(x){x.classList.remove('on');});
+      c.classList.add('on'); mode = c.dataset.mode;
+      document.getElementById('modeName').textContent = names[mode];
+      render();
+    });
+  });
+  render();
+})();
+</script>
+</body>
+</html>

@@ -9,14 +9,14 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{DT_SINGLELINE, DT_VCENTER, HFONT, HDC};
+use windows::Win32::Graphics::Gdi::{DT_SINGLELINE, DT_VCENTER, HDC, HFONT};
 
 use crate::glass;
 use crate::glyphs;
 use crate::theme::Skin;
 use crate::ui::control::{Role, State, Ui, Variant};
-use crate::ui::palette::{BorderRole, IconRole, SkinRoles, Surface, TextRole};
 use crate::ui::paint_gdi;
+use crate::ui::palette::{BorderRole, IconRole, SkinRoles, Surface, TextRole};
 use crate::ui::tokens::{Space, Tokens};
 
 /// 标题条本体（可拖）的稳定 id。宿主自己的按钮 id 从别的段取，不与之相撞。
@@ -34,7 +34,12 @@ pub fn close_rect(bar: RECT, tk: &Tokens) -> RECT {
     let d = tk.px(24.0).max(14);
     let right = bar.right - tk.space(Space::Sm);
     let top = (bar.top + bar.bottom - d) / 2;
-    RECT { left: right - d, top, right, bottom: top + d }
+    RECT {
+        left: right - d,
+        top,
+        right,
+        bottom: top + d,
+    }
 }
 
 /// 只登记、不动笔：标题条与 ✕ 的命中先定下来，后面 `draw_titlebar` 再画。
@@ -45,7 +50,13 @@ pub fn close_rect(bar: RECT, tk: &Tokens) -> RECT {
 // 等对话框绘制迁移到本模块后接上。
 pub fn draw_titlebar_reg(ui: &mut Ui, bar: RECT, tk: &Tokens, st: State) -> (usize, usize) {
     let close = close_rect(bar, tk);
-    let a = ui.add(ID_TITLEBAR, Role::ToolbarItem, Variant::Plain, bar, State { hover: false, ..st });
+    let a = ui.add(
+        ID_TITLEBAR,
+        Role::ToolbarItem,
+        Variant::Plain,
+        bar,
+        State { hover: false, ..st },
+    );
     let b = ui.add_hit(
         ID_CLOSE,
         Role::IconButton,
@@ -66,7 +77,12 @@ pub fn btn_rects(right: i32, bottom: i32, count: usize, tk: &Tokens) -> Vec<RECT
     let mut out: Vec<RECT> = Vec::with_capacity(count);
     let mut r = right;
     for _ in 0..count {
-        out.push(RECT { left: r - w, top: bottom - h, right: r, bottom });
+        out.push(RECT {
+            left: r - w,
+            top: bottom - h,
+            right: r,
+            bottom,
+        });
         r -= w + gap;
     }
     out.reverse();
@@ -106,18 +122,24 @@ pub fn shell_edge(skin: &Skin, p: &glass::Pane) -> u32 {
     }
 }
 
-/// 壳的**面**那一步：落地影 + 与栏同一支的面，返回用的圆角（留给 [`shell_ring`] 描边）。
+/// 壳的**面**那一步：与栏同一支的面 + 只铺在本体外的落地影，返回用的圆角
+/// （留给 [`shell_ring`] 描边）。
 ///
 /// 对话框走 `shell_back` + `shell_ring` 这一对，因为它要在面和边**中间**插标题条；
 /// 菜单和编辑窗浮层用 [`shell`] 那一锅端。两条路的圆角、边色、浓淡、磨砂度
 /// 全部出自 [`shell_pane`] 那一支，不再各抄一份。
+///
+/// **面先铺、影后投**，和四栏的 `pane_clear_bg` 同一个顺序：`panel_face` 是从目标面
+/// 上抄一块底再糊的，影要是先投，那一块底里就带着刚投下去的黑影，糊完再掺纱
+/// 仍然是"背景 × 0.28"——弹层会比栏暗一大截（他 2026-11-10 报的"菜单和窗口的
+/// 透明效果不一样"）。影改用 `drop_shadow_ring`（本体挖空），投在本体外面，
+/// 可见的那圈与整块投完全一样，只是不再往自己脸上压。
 pub unsafe fn shell_back(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT) -> i32 {
     let p = shell_pane(skin, tk.k);
     let rad = shell_radius(tk, skin, &p);
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return rad;
     }
-    glass::drop_shadow(hdc, &rect, rad, tk.k);
     let mut face = p;
     face.radius = rad;
     // 对话框是画在主窗缓冲里的浮层，壳底下就是主窗那一层（空白层/四栏），
@@ -125,6 +147,30 @@ pub unsafe fn shell_back(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT) -> i32 
     // 不再用 `solid_face` 预合成一块固定实色——那样拖动「表面不透明度」时
     // 设置窗、转换窗这些对话框纹丝不动，还平白多出一块板底。
     glass::panel_face(hdc, &rect, &face);
+    glass::drop_shadow_ring(hdc, &rect, rad, tk.k);
+    rad
+}
+
+/// [`shell_back`] 的糊影版：影照投，面从一张**已经糊好的整屏糊影**里取。
+///
+/// 拖动浮层时用它。位置每帧都在变，磨砂必须跟着位置变（把上一帧的像素整块搬过去
+/// 就是"玻璃不重绘"，看得见）；但背景在拖动期间一动不动，糊一次整屏就够所有帧用。
+pub unsafe fn shell_back_frost(
+    hdc: HDC,
+    tk: &Tokens,
+    skin: &Skin,
+    rect: RECT,
+    f: &glass::Frost,
+) -> i32 {
+    let p = shell_pane(skin, tk.k);
+    let rad = shell_radius(tk, skin, &p);
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return rad;
+    }
+    let mut face = p;
+    face.radius = rad;
+    glass::panel_face_frost(hdc, &rect, &face, f);
+    glass::drop_shadow_ring(hdc, &rect, rad, tk.k);
     rad
 }
 
@@ -144,6 +190,21 @@ pub unsafe fn shell_ring(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, rad: i3
 /// 实底之后菜单照旧糊——同一个皮肤两个读数。
 /// 内容在 `draw` 里画，坐标仍是窗口坐标（面先铺好，内容压在面上）。
 pub unsafe fn shell<F: FnOnce(HDC)>(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, draw: F) {
+    shell_ex(hdc, tk, skin, rect, None, draw);
+}
+
+/// [`shell`] 的拖动版：`frost` 在场时面从这张**拖动前烘好的整屏糊影**按当前位置取，
+/// 不再从目标 DC 现抓底。编辑窗拖动时离屏缓冲只画脏区，现抓底会抓到没画过的空像素，
+/// 看着就是一块跟着浮层走的纯色板（主窗口早先也踩过，靠这一支修的）。
+/// 其余三步（影、内容、边）和 [`shell`] 逐字共用，静止/拖动同一张脸。
+pub unsafe fn shell_ex<F: FnOnce(HDC)>(
+    hdc: HDC,
+    tk: &Tokens,
+    skin: &Skin,
+    rect: RECT,
+    frost: Option<&glass::Frost>,
+    draw: F,
+) {
     let p = shell_pane(skin, tk.k);
     let rad = shell_radius(tk, skin, &p);
     let edge = shell_edge(skin, &p);
@@ -151,10 +212,65 @@ pub unsafe fn shell<F: FnOnce(HDC)>(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RE
         draw(hdc);
         return;
     }
-    glass::drop_shadow(hdc, &rect, rad, tk.k);
+    let mut face = p;
+    face.radius = rad;
+    match frost {
+        Some(f) => glass::panel_face_frost(hdc, &rect, &face, f),
+        None => glass::panel_face(hdc, &rect, &face),
+    }
+    // 影在本体外面（`drop_shadow_ring` 挖空本体），投在面之后、内容之前：
+    // 顺序见 `shell_back` 那段注释——影先进糊影源，面就被自己的影压暗一档。
+    glass::drop_shadow_ring(hdc, &rect, rad, tk.k);
+    draw(hdc);
+    glass::ring(hdc, &rect, rad, edge);
+}
+
+/// [`shell`] 的**无影版**：面 + 内容 + 边三步，不投落地影。
+///
+/// 主层右键/下拉菜单的独立浮层窗缩到面板本体大小（2026-11-11 他拍板"只绘制
+/// 菜单框内的"）：影没有地方画，改由主窗在自己的缓冲里按面板矩形投
+/// （`render_into` 浮层段），影随主窗当下状态走，不再有"打开那一刻的桌面
+/// 快照"这层冻结物。菜单窗自己的壳照旧要面和边，只是影这一步不在了。
+pub unsafe fn shell_face<F: FnOnce(HDC)>(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, draw: F) {
+    shell_face_ex(hdc, tk, skin, rect, false, draw);
+}
+
+/// [`shell_face`] 的**带影版**：面 → 影 → 内容 → 边，和 [`shell`] 同序。
+/// 子层菜单窗比面板大一圈影余量，影就画在这扇窗自己的首帧里，和面板一起
+/// 合成完再露窗——打开时不会先看到影、后看到菜单。
+pub unsafe fn shell_face_shadow<F: FnOnce(HDC)>(
+    hdc: HDC,
+    tk: &Tokens,
+    skin: &Skin,
+    rect: RECT,
+    draw: F,
+) {
+    shell_face_ex(hdc, tk, skin, rect, true, draw);
+}
+
+unsafe fn shell_face_ex<F: FnOnce(HDC)>(
+    hdc: HDC,
+    tk: &Tokens,
+    skin: &Skin,
+    rect: RECT,
+    shadow: bool,
+    draw: F,
+) {
+    let p = shell_pane(skin, tk.k);
+    let rad = shell_radius(tk, skin, &p);
+    let edge = shell_edge(skin, &p);
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        draw(hdc);
+        return;
+    }
     let mut face = p;
     face.radius = rad;
     glass::panel_face(hdc, &rect, &face);
+    // 面先铺、影后投：`panel_face` 从目标面抄底再糊，影先投会把面压暗一档
+    // （见 `glass::pane` 的注释）。子层窗带影时就走这一档。
+    if shadow {
+        glass::drop_shadow_ring(hdc, &rect, rad, tk.k);
+    }
     draw(hdc);
     glass::ring(hdc, &rect, rad, edge);
 }
@@ -191,32 +307,56 @@ pub unsafe fn draw_titlebar(
         return;
     }
     let w = tk.px(1.0).max(1);
-    let line = RECT { left: bar.left, top: bar.bottom - w, right: bar.right, bottom: bar.bottom };
+    let line = RECT {
+        left: bar.left,
+        top: bar.bottom - w,
+        right: bar.right,
+        bottom: bar.bottom,
+    };
     let br = windows::Win32::Graphics::Gdi::CreateSolidBrush(crate::theme::cref(
         skin.border(BorderRole::Hair),
     ));
     let _ = windows::Win32::Graphics::Gdi::FillRect(hdc, &line, br);
-    let _ = windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(br.0));
+    let _ =
+        windows::Win32::Graphics::Gdi::DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(br.0));
     let tr = RECT {
         left: bar.left + tk.space(Space::Md),
         top: bar.top,
         right: close_rect(bar, tk).left - tk.space(Space::Xs),
         bottom: bar.bottom,
     };
-    paint_gdi::text(hdc, &tr, title, skin.text(TextRole::Primary), font, DT_SINGLELINE | DT_VCENTER);
+    paint_gdi::text(
+        hdc,
+        &tr,
+        title,
+        skin.text(TextRole::Primary),
+        font,
+        DT_SINGLELINE | DT_VCENTER,
+    );
 }
 
 /// 右上角那枚 ✕。悬停走同一档，**不是红色**。
 pub unsafe fn draw_close(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, st: State, on: u32) {
-    let spec = paint_gdi::resolve(Role::IconButton, Variant::Ghost, &st, skin, tk,
-        rect.bottom - rect.top, on);
+    let spec = paint_gdi::resolve(
+        Role::IconButton,
+        Variant::Ghost,
+        &st,
+        skin,
+        tk,
+        rect.bottom - rect.top,
+        on,
+    );
     paint_gdi::paint(hdc, &rect, &spec, None, HFONT::default());
     // ✕ 大小唯一来源 `g.icon`，方框只作上限（默认 18 → 与原 0.42×框逐像素一致）。
     let gsz = tk.icon_fit((rect.right - rect.left).min(rect.bottom - rect.top));
     let u = (gsz as f64 * 0.68 / 6.0).max(0.5);
     let x = (rect.left + rect.right) / 2 - (u * 3.5) as i32;
     let y = (rect.top + rect.bottom) / 2 - (u * 3.5) as i32;
-    let ink = if st.disabled { skin.icon(IconRole::Disabled) } else { spec.icon.unwrap_or(spec.text) };
+    let ink = if st.disabled {
+        skin.icon(IconRole::Disabled)
+    } else {
+        spec.icon.unwrap_or(spec.text)
+    };
     glyphs::stroke_svg(hdc, x, y, u, ink, 1.4, "M0.5 0.5 6.5 6.5 M6.5 0.5 0.5 6.5");
 }
 
@@ -238,9 +378,8 @@ pub unsafe fn draw_btn_row(
 ) -> Vec<RECT> {
     let rects = btn_rects(right, bottom, btns.len(), tk);
     for (b, slot) in btns.iter().zip(rects.iter()) {
-        let (r, st, variant) = crate::ui::kit::action_button(
-            hdc, tk, skin, *slot, b.label, true, font, on, pt,
-        );
+        let (r, st, variant) =
+            crate::ui::kit::action_button(hdc, tk, skin, *slot, b.label, true, font, on, pt);
         ui.add(b.id, Role::Button, variant, r, st);
     }
     rects
@@ -252,7 +391,12 @@ mod tests {
     use crate::theme::glass_skin;
 
     fn bar() -> RECT {
-        RECT { left: 0, top: 0, right: 400, bottom: 34 }
+        RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 34,
+        }
     }
 
     fn id_at(ui: &Ui, x: i32, y: i32) -> Option<usize> {
@@ -265,7 +409,11 @@ mod tests {
         let mut ui = Ui::new();
         draw_titlebar_reg(&mut ui, bar(), &tk, State::default());
         assert_eq!(id_at(&ui, 10, 10), Some(ID_TITLEBAR), "标题条本体 = 可拖");
-        assert_ne!(id_at(&ui, 380, 10), Some(ID_TITLEBAR), "右上角那枚 ✕ 不吞进整条");
+        assert_ne!(
+            id_at(&ui, 380, 10),
+            Some(ID_TITLEBAR),
+            "右上角那枚 ✕ 不吞进整条"
+        );
         assert_eq!(id_at(&ui, 380, 10), Some(ID_CLOSE));
     }
 
@@ -303,7 +451,11 @@ mod tests {
         let mut sk = glass_skin();
         let p = shell_pane(&sk, tk.k);
         sk.menu_radius = 0;
-        assert_eq!(shell_radius(&tk, &sk, &p), p.radius.max(1), "没单给圆角 → 与栏同一个数");
+        assert_eq!(
+            shell_radius(&tk, &sk, &p),
+            p.radius.max(1),
+            "没单给圆角 → 与栏同一个数"
+        );
         sk.menu_radius = 18;
         assert_eq!(shell_radius(&tk, &sk, &p), 18, "皮肤单给浮层圆角才覆盖");
         sk.menu_edge = 0;
@@ -320,18 +472,36 @@ mod tests {
         let p = shell_pane(&sk, tk.k);
         let want = glass::of(&sk, tk.k);
         assert_eq!(p.tint, want.tint, "壳的面色 = 栏的面色（`sf.tint`）");
-        assert_eq!(p.alpha, want.alpha, "壳的 alpha = 栏的 alpha（`sf.opacity` × 255，真透明）");
+        assert_eq!(
+            p.alpha, want.alpha,
+            "壳的 alpha = 栏的 alpha（`sf.opacity` × 255，真透明）"
+        );
         assert_eq!(p.blur, want.blur, "壳的磨砂度 = 栏那一档");
     }
 
     #[test]
-    fn close_is_not_red() {        // 关闭钮的颜色只能来自角色；这条防的是有人回头给它写一支红
+    fn close_is_not_red() {
+        // 关闭钮的颜色只能来自角色；这条防的是有人回头给它写一支红
         let sk = glass_skin();
         let tk = Tokens::new(1.0);
-        let st = State { hover: true, ..State::default() };
-        let spec = paint_gdi::resolve(Role::IconButton, Variant::Ghost, &st, &sk, &tk, 24,
-            sk.surface(Surface::Pane));
-        let (r, g, b) = ((spec.icon.unwrap() >> 16) & 0xff, (spec.icon.unwrap() >> 8) & 0xff, spec.icon.unwrap() & 0xff);
+        let st = State {
+            hover: true,
+            ..State::default()
+        };
+        let spec = paint_gdi::resolve(
+            Role::IconButton,
+            Variant::Ghost,
+            &st,
+            &sk,
+            &tk,
+            24,
+            sk.surface(Surface::Pane),
+        );
+        let (r, g, b) = (
+            (spec.icon.unwrap() >> 16) & 0xff,
+            (spec.icon.unwrap() >> 8) & 0xff,
+            spec.icon.unwrap() & 0xff,
+        );
         assert!(!(r > g + 40 && r > b + 40), "关闭钮不许出现红色倾向");
     }
 }

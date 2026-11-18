@@ -28,7 +28,10 @@ fn main() {
     println!("pane_solid {}", hex(p.pane_solid));
     println!("sel {}", hex(p.sel));
     println!("acc {}", hex(skin.acc));
-    println!("acc_deep {}", hex(skin.accent(xsee_host::ui::palette::AccentRole::Deep)));
+    println!(
+        "acc_deep {}",
+        hex(skin.accent(xsee_host::ui::palette::AccentRole::Deep))
+    );
     println!("ink {}", hex(p.ink));
     println!("ink_dim {}", hex(p.ink2));
     println!("mix_with {}", hex(skin.mix_with()));
@@ -38,7 +41,7 @@ fn main() {
     println!("inset {}", tk.space(Space::Md));
     println!("pill_h {}", tk.bar_h());
     println!("dock_h {}", tk.bar_h());
-        println!("vs_slot_w {}", tk.seg_slot());
+    println!("vs_slot_w {}", tk.seg_slot());
     println!("icon {}", tk.icon());
     println!("vs_slot_h {}", tk.seg_slot());
     println!("item_h {}", tk.item_side());

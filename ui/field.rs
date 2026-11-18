@@ -14,15 +14,12 @@
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::HSTRING;
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, GetDC, GetTextMetricsW, ReleaseDC, SelectObject,
-    HDC, HFONT, HGDIOBJ, SetBkColor, SetTextColor, TEXTMETRICW,
+    CreateSolidBrush, DeleteObject, GetDC, GetTextMetricsW, HDC, HFONT, HGDIOBJ, ReleaseDC,
+    SelectObject, SetBkColor, SetTextColor, TEXTMETRICW,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard,
-};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETRECTNP};
@@ -30,15 +27,16 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_CENTER, ES_MULTILINE,
     ES_NUMBER, ES_RIGHT, GetClientRect, GetParent, HMENU, PostMessageW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetWindowPos, WM_CHAR, WM_GETFONT, WM_KEYDOWN, WM_PASTE,
-    WM_SETFONT, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_GETFONT,
+    WM_KEYDOWN, WM_PASTE, WM_SETFONT, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
+use windows::core::HSTRING;
 
 use crate::theme::{self, Skin};
 use crate::ui::control::{Role, State, Variant};
-use crate::ui::palette::{BorderRole, SkinRoles, StateRole, Surface};
 use crate::ui::paint_gdi;
-use crate::ui::tokens::{Space, Tokens, FIELD_H};
+use crate::ui::palette::{BorderRole, SkinRoles, Surface};
+use crate::ui::tokens::{FIELD_H, Space, Tokens};
 
 /// 输入框 / 目录框 / 数字框同高（设计像素，落笔前乘缩放）。
 pub const H: i32 = FIELD_H;
@@ -92,7 +90,24 @@ pub unsafe fn open(
     spec: &FieldSpec,
     font: windows::Win32::Graphics::Gdi::HFONT,
 ) -> Option<HWND> {
-    let ed = make(parent, rect, spec, font)?;
+    let ed = make(parent, rect, spec, font, true)?;
+    place(ed, rect, k);
+    Some(ed)
+}
+
+/// 同 [`open`]，但建出来**先不露面**（不带 `WS_VISIBLE`）。给"壳还没画上屏"
+/// 的场合用：原生子窗一出生就可见的话，系统会先把它画出来，而父窗那一帧
+/// 还在 WM_PAINT 队列里排队——对话框打开瞬间就先冒出一条框（2026-11-10
+/// 报的"移动到/复制到先画路径栏那条黑色"）。调用方在父窗画完壳之后
+/// `ShowWindow` 露面，`place_pick_edits` / `place_edit` 的"没可见就 Show"分支就是那个出口。
+pub unsafe fn open_hidden(
+    parent: HWND,
+    rect: RECT,
+    k: f64,
+    spec: &FieldSpec,
+    font: windows::Win32::Graphics::Gdi::HFONT,
+) -> Option<HWND> {
+    let ed = make(parent, rect, spec, font, false)?;
     place(ed, rect, k);
     Some(ed)
 }
@@ -105,7 +120,7 @@ pub unsafe fn open_inner(
     spec: &FieldSpec,
     font: windows::Win32::Graphics::Gdi::HFONT,
 ) -> Option<HWND> {
-    let ed = make(parent, inner, spec, font)?;
+    let ed = make(parent, inner, spec, font, true)?;
     set_pos(ed, inner);
     set_text_margin(ed, k);
     set_line_band(ed, k);
@@ -118,10 +133,14 @@ unsafe fn make(
     rect: RECT,
     spec: &FieldSpec,
     font: windows::Win32::Graphics::Gdi::HFONT,
+    visible: bool,
 ) -> Option<HWND> {
     // ES_MULTILINE 只为让排版矩形管用（单行框不理 EM_SETRECT）；换行进不了这一格——
     // 回车在 edit_proc 里一律交给父窗，粘贴也先抹掉换行。横向跟随照旧靠 ES_AUTOHSCROLL。
-    let mut style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    let mut style = WS_CHILD | WS_TABSTOP;
+    if visible {
+        style |= WS_VISIBLE;
+    }
     style |= WINDOW_STYLE((ES_MULTILINE | ES_AUTOHSCROLL) as u32);
     if spec.center {
         style |= WINDOW_STYLE(ES_CENTER as u32);
@@ -225,11 +244,7 @@ unsafe fn line_height(ed: HWND) -> i32 {
     let ok = GetTextMetricsW(hdc, &mut tm).as_bool();
     SelectObject(hdc, old);
     let _ = ReleaseDC(Some(ed), hdc);
-    if ok {
-        tm.tmHeight as i32
-    } else {
-        0
-    }
+    if ok { tm.tmHeight as i32 } else { 0 }
 }
 
 /// 按当前字体把「行高那一档」铺回客户区的正中间。
@@ -422,7 +437,12 @@ mod tests {
 
     #[test]
     fn frame_is_one_px_inside_field_height() {
-        let r = RECT { left: 0, top: 0, right: 140, bottom: H };
+        let r = RECT {
+            left: 0,
+            top: 0,
+            right: 140,
+            bottom: H,
+        };
         let inner = inner_rect(r, 1);
         assert_eq!(inner.left, 1);
         assert_eq!(inner.top, 1);
@@ -462,7 +482,12 @@ mod tests {
             assert!(m >= d, "k={k}：左内距 {m} 比圆弧内缩 {d} 还小");
             // 同一个外框矩形，宿主无论是转换弹窗、批量页还是改名框，内框都只由
             // (矩形, 缩放) 决定，结果必须一模一样。
-            let outer = RECT { left: 10, top: 10, right: 430, bottom: 10 + h };
+            let outer = RECT {
+                left: 10,
+                top: 10,
+                right: 430,
+                bottom: 10 + h,
+            };
             let inner = inner_rect(outer, d);
             assert_eq!(inner.left - outer.left, d);
             assert_eq!(outer.right - inner.right, d);

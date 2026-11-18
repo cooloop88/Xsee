@@ -11,7 +11,7 @@
 use image::{ImageBuffer, Rgba};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, HDC, HGDIOBJ, SelectObject,
 };
 use xsee_host::anim::ease_rail;
@@ -54,39 +54,82 @@ fn legacy(rc: RECT, k: f64, i: &ZoneIn) -> ZoneOut {
     let zl = rc.left + m;
     let zr = (rc.right - px(160.0, k)).max(zl + px(240.0, k));
     let cap_w = px(940.0, k);
-    let want = if i.pill_need > 0 { i.pill_need.min(cap_w) } else { cap_w };
+    let want = if i.pill_need > 0 {
+        i.pill_need.min(cap_w)
+    } else {
+        cap_w
+    };
     let pill_w = want.max(px(300.0, k)).min(zr - zl);
     let pl = (rc.left + ((rc.right - rc.left) - pill_w) / 2)
         .min(zr - pill_w)
         .max(zl);
-    let pill = RECT { left: pl, top: rc.top + m, right: pl + pill_w, bottom: rc.top + m + bar_h };
+    let pill = RECT {
+        left: pl,
+        top: rc.top + m,
+        right: pl + pill_w,
+        bottom: rc.top + m + bar_h,
+    };
 
     let left_w = px(56.0, k);
     let rail_open = i.rail_open.max(px(118.0, k));
     let rail_w = left_w + (((rail_open - left_w).max(0)) as f64 * ease_rail(i.rail_t)) as i32;
-    let rail = RECT { left: rc.left + m, top: wall_t, right: rc.left + m + rail_w, bottom: wall_b };
+    let rail = RECT {
+        left: rc.left + m,
+        top: wall_t,
+        right: rc.left + m + rail_w,
+        bottom: wall_b,
+    };
 
     let half = (rc.right - rc.left) / 2;
-    let base_w = if i.org_w >= px(170.0, k) { i.org_w.min(half) } else { px(286.0, k).min(half) };
+    let base_w = if i.org_w >= px(170.0, k) {
+        i.org_w.min(half)
+    } else {
+        px(286.0, k).min(half)
+    };
     let insp_w = (base_w as f64 * ease_rail(i.insp_t)).round() as i32;
     let insp_r = rc.right - m;
     let insp = if i.any_page && insp_w >= px(24.0, k) {
-        RECT { left: insp_r - insp_w, top: wall_t, right: insp_r, bottom: wall_b }
+        RECT {
+            left: insp_r - insp_w,
+            top: wall_t,
+            right: insp_r,
+            bottom: wall_b,
+        }
     } else {
-        RECT { left: insp_r, top: wall_t, right: insp_r, bottom: wall_t }
+        RECT {
+            left: insp_r,
+            top: wall_t,
+            right: insp_r,
+            bottom: wall_t,
+        }
     };
     let page_top = insp.top + m + px(30.0, k) + px(6.0, k);
     let page = if i.any_page {
-        RECT { left: insp.left + m, top: page_top + i.page_dy, right: insp.right - m, bottom: insp.bottom - m }
+        RECT {
+            left: insp.left + m,
+            top: page_top + i.page_dy,
+            right: insp.right - m,
+            bottom: insp.bottom - m,
+        }
     } else {
-        RECT { left: insp.left, top: insp.top, right: insp.left, bottom: insp.top }
+        RECT {
+            left: insp.left,
+            top: insp.top,
+            right: insp.left,
+            bottom: insp.top,
+        }
     };
 
     let dock_bottom = rc.bottom - m;
     let room = (rc.right - rc.left - m * 2).max(px(240.0, k));
     let dock_w = if i.dock_w > 0 { i.dock_w } else { px(650.0, k) }.clamp(px(240.0, k), room);
     let dock_left = rc.left + ((rc.right - rc.left) - dock_w) / 2;
-    let dock = RECT { left: dock_left, top: dock_bottom - bar_h, right: dock_left + dock_w, bottom: dock_bottom };
+    let dock = RECT {
+        left: dock_left,
+        top: dock_bottom - bar_h,
+        right: dock_left + dock_w,
+        bottom: dock_bottom,
+    };
 
     let wall_r = if i.any_page {
         (insp_r - base_w - m).max(rc.left + px(140.0, k))
@@ -111,16 +154,49 @@ fn legacy(rc: RECT, k: f64, i: &ZoneIn) -> ZoneOut {
     let tree = if i.tree_on {
         let want = px(32.0, k) + i.tree_rows * i.row + px(9.0, k);
         let tl = rc.left + m + left_w + m;
-        RECT { left: tl, top: wall_t, right: tl + px(236.0, k), bottom: (wall_t + want).min(wall_b) }
+        RECT {
+            left: tl,
+            top: wall_t,
+            right: tl + px(236.0, k),
+            bottom: (wall_t + want).min(wall_b),
+        }
     } else {
-        RECT { left: rc.left, top: wall_t, right: rc.left, bottom: wall_t }
+        RECT {
+            left: rc.left,
+            top: wall_t,
+            right: rc.left,
+            bottom: wall_t,
+        }
     };
     let spo = if i.any_page {
-        RECT { left: insp.left - px(6.0, k), top: insp.top, right: insp.left + px(6.0, k), bottom: insp.bottom }
+        RECT {
+            left: insp.left - px(6.0, k),
+            top: insp.top,
+            right: insp.left + px(6.0, k),
+            bottom: insp.bottom,
+        }
     } else {
-        RECT { left: insp.left, top: insp.top, right: insp.left, bottom: insp.top }
+        RECT {
+            left: insp.left,
+            top: insp.top,
+            right: insp.left,
+            bottom: insp.top,
+        }
     };
-    ZoneOut { pill, rail, insp, tree, grid, gsb, dock, page, spo, wall_t, wall_b, wall_r }
+    ZoneOut {
+        pill,
+        rail,
+        insp,
+        tree,
+        grid,
+        gsb,
+        dock,
+        page,
+        spo,
+        wall_t,
+        wall_b,
+        wall_r,
+    }
 }
 
 fn blend(buf: &mut [u8], w: i32, x: i32, y: i32, c: [u8; 4], a: f64) {
@@ -200,7 +276,9 @@ fn zi_skin(k: f64) -> ZoneIn {
 /// 从皮肤文件里只取 `L.*` 行，套在默认骨架上——探针不启动窗口，也不碰全局视觉。
 fn layout_from_skin(path: &str) -> Layout {
     let mut l = Layout::default();
-    let Ok(txt) = std::fs::read_to_string(path) else { return l };
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return l;
+    };
     for line in txt.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -220,13 +298,17 @@ fn layout_from_skin(path: &str) -> Layout {
 /// 从皮肤文件里取五基色（`b.*`）；缺一行就用出厂那套。
 fn bases_from_skin(path: &str) -> [u32; 5] {
     let mut b = [0x0b0d10u32, 0xeef0f2, 0xc8f050, 0x9aa3ad, 0x0d1014];
-    let Ok(txt) = std::fs::read_to_string(path) else { return b };
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return b;
+    };
     for line in txt.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let (k, v) = (k.trim(), v.trim());
         let idx = match k {
             "b.ground" => 0,
@@ -264,12 +346,19 @@ unsafe fn render_bg(skin: &Skin, w: i32, h: i32) -> (Vec<u8>, i32) {
     let dib = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("dib");
     let mem: HDC = CreateCompatibleDC(None);
     let old = SelectObject(mem, HGDIOBJ(dib.0));
-    let r = RECT { left: 0, top: 0, right: w, bottom: h };
+    let r = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
     let mode = theme::visual().bg();
     let ok = xsee_host::glass::bg_ground(mem, &r, skin);
     if !ok {
         // 默认皮肤走图片档；这张图不在盘上时窗口退回墙色，这里用同一个地面色。
-        let br = CreateSolidBrush(COLORREF(((skin.canvas & 0xff) << 16) | (skin.canvas & 0xff00) | ((skin.canvas >> 16) & 0xff)));
+        let br = CreateSolidBrush(COLORREF(
+            ((skin.canvas & 0xff) << 16) | (skin.canvas & 0xff00) | ((skin.canvas >> 16) & 0xff),
+        ));
         let _ = FillRect(mem, &r, br);
         let _ = DeleteObject(HGDIOBJ(br.0));
     }
@@ -337,9 +426,18 @@ fn zoom4(buf: &[u8], w: i32, r: RECT) -> Vec<u8> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let out = args.next().unwrap_or_else(|| "layout_probe.png".into());
-    let k: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1.0f64).max(0.25);
+    let k: f64 = args
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0f64)
+        .max(0.25);
     let (w, h) = (px(W as f64, k), px(H as f64, k));
-    let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
     let i = zi(k);
 
     let old = legacy(rc, k, &i);
@@ -504,8 +602,10 @@ fn main() {
         let (from, to) = xsee_host::glass::bg_colors(&skin);
         let (uniq, dx, dy, lums) = metrics(&buf, w, h);
         println!("\n--- {name}  {path}");
-        println!("  sf.bg={mode}  起点=#{from:06x}  终点=#{to:06x}  角度={}",
-            theme::visual().bg_angle());
+        println!(
+            "  sf.bg={mode}  起点=#{from:06x}  终点=#{to:06x}  角度={}",
+            theme::visual().bg_angle()
+        );
         println!("  唯一色数={uniq}  相邻最大通道差 横={dx} 竖={dy}  亮度阶梯数={lums}");
         for (tag, x, y) in [
             ("左上", 8, 8),
@@ -515,7 +615,12 @@ fn main() {
             ("右下", w - 8, h - 8),
         ] {
             let i = ((y * w + x) * 4) as usize;
-            println!("   {tag} #{:02x}{:02x}{:02x}", buf[i], buf[i + 1], buf[i + 2]);
+            println!(
+                "   {tag} #{:02x}{:02x}{:02x}",
+                buf[i],
+                buf[i + 1],
+                buf[i + 2]
+            );
         }
         let zr = RECT {
             left: w / 2 - px(60.0, k),

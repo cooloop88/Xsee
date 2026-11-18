@@ -25,8 +25,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{HDC, HFONT};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_SINGLELINE, DT_VCENTER};
+use windows::Win32::Graphics::Gdi::{HDC, HFONT};
 
 use crate::anim::{MOTION, ease_css, step_t, union_rect};
 use crate::glass;
@@ -172,8 +172,12 @@ pub fn key(group: u64, id: u64) -> u64 {
 /// 自绘窗口，没有鼠标消息就没人起拍——只靠 `hot` 截出来永远是静止那一档。
 /// 启动时读一次，之后每帧拿现成的键去比；不设环境变量就一次求值都不做。
 pub fn pin_from_env() -> u64 {
-    let Ok(v) = std::env::var("XSEE_HV_ICON") else { return NONE };
-    let Some((g, id)) = v.split_once(':') else { return NONE };
+    let Ok(v) = std::env::var("XSEE_HV_ICON") else {
+        return NONE;
+    };
+    let Some((g, id)) = v.split_once(':') else {
+        return NONE;
+    };
     match (g.parse::<u64>(), id.parse::<u64>()) {
         (Ok(g), Ok(id)) => key(g, id),
         _ => NONE,
@@ -374,14 +378,20 @@ impl Sheet {
             .filter(|(_, r)| r.key >> 40 == grp)
             .map(|(i, _)| i)
             .collect();
-        let Some(pos) = members.iter().position(|&i| self.rows[i].key == k) else { return };
+        let Some(pos) = members.iter().position(|&i| self.rows[i].key == k) else {
+            return;
+        };
         for (p, &i) in members.iter().enumerate() {
             let d = p.abs_diff(pos);
             if d > CHAIN_SPREAD {
                 continue;
             }
             let r = &mut self.rows[i];
-            r.ca = if d == 0 { CHAIN_AMP } else { CHAIN_AMP / (d as f64 * 1.6 + 1.0) };
+            r.ca = if d == 0 {
+                CHAIN_AMP
+            } else {
+                CHAIN_AMP / (d as f64 * 1.6 + 1.0)
+            };
             r.cd = (420.0 + d as f64 * 20.0) / 1000.0;
             r.ct = -(d as f64 * CHAIN_STEP);
         }
@@ -393,7 +403,9 @@ impl Sheet {
         if mode() != FX_CHAIN {
             return (1.0, 1.0);
         }
-        let Some(r) = self.rows.iter().find(|r| r.key == k) else { return (1.0, 1.0) };
+        let Some(r) = self.rows.iter().find(|r| r.key == k) else {
+            return (1.0, 1.0);
+        };
         if r.ca == 0.0 || r.ct <= 0.0 {
             return (1.0, 1.0);
         }
@@ -419,7 +431,9 @@ impl Sheet {
             }
             (dx, dy, d.min(RUBBER_MAX) / RUBBER_MAX)
         } else {
-            let Some(r) = self.rows.iter().find(|r| r.key == k) else { return (0.0, 0.0, 0.0) };
+            let Some(r) = self.rows.iter().find(|r| r.key == k) else {
+                return (0.0, 0.0, 0.0);
+            };
             let d = (r.ox * r.ox + r.oy * r.oy).sqrt();
             (r.ox, r.oy, (d / RUBBER_MAX).min(1.0))
         }
@@ -483,9 +497,10 @@ impl Sheet {
     /// 这一枚的橡皮筋是不是还揪着 / 还在往回弹。
     fn rubber_live(&self, k: u64) -> bool {
         self.pressed == k
-            || self.rows.iter().any(|r| {
-                r.key == k && (r.ox != 0.0 || r.oy != 0.0 || r.ovx != 0.0 || r.ovy != 0.0)
-            })
+            || self
+                .rows
+                .iter()
+                .any(|r| r.key == k && (r.ox != 0.0 || r.oy != 0.0 || r.ovx != 0.0 || r.ovy != 0.0))
     }
 
     /// 这一枚此刻的按压回馈量（画光晕那一层用）。只读，不推进——推进在 `step` 里，
@@ -643,8 +658,7 @@ impl Sheet {
             || self.rows.iter().any(|r| r.t > 0.0)
             || (mode() == FX_JELLY && self.rows.iter().any(|r| r.q != 0.0 || r.qv != 0.0))
             || (mode() == FX_CHAIN && self.rows.iter().any(|r| r.ca != 0.0))
-            || (mode() == FX_RUBBER
-                && self.rows.iter().any(|r| r.ox != 0.0 || r.oy != 0.0))
+            || (mode() == FX_RUBBER && self.rows.iter().any(|r| r.ox != 0.0 || r.oy != 0.0))
             || (mode() != FX_JELLY && self.rows.iter().any(|r| r.pz != 0.0 || r.pzv != 0.0))
     }
 
@@ -792,12 +806,16 @@ pub unsafe fn hook(
             let cy = y + sz / 2;
             let lim = MAG_RANGE * k;
             let dx = ((sh.pt.0 - cx) as f64 * MAG_PULL).clamp(-lim, lim) * up;
-            let dy = ((sh.pt.1 - cy) as f64 * MAG_PULL).clamp(-lim, lim) * up
-                - MAG_LIFT * k * up
+            let dy = ((sh.pt.1 - cy) as f64 * MAG_PULL).clamp(-lim, lim) * up - MAG_LIFT * k * up
                 + MAG_SINK * k * pz;
             let m = ((MAG_RANGE + MAG_LIFT) * k).ceil() as i32 + 1;
             // 影往下再长 drop（≤3k），m 已经把它包在里面。
-            let mb = RECT { left: x - m, top: y - m, right: x + sz + m, bottom: y + sz + m };
+            let mb = RECT {
+                left: x - m,
+                top: y - m,
+                right: x + sz + m,
+                bottom: y + sz + m,
+            };
             (x + dx.round() as i32, y + dy.round() as i32, sz, sz, mb)
         }
         FX_JELLY => {
@@ -812,8 +830,19 @@ pub unsafe fn hook(
             let mw = (sz as f64 * hs * (1.0 + JELLY_SQUASH)).ceil() as i32;
             let mh = (sz as f64 * hs * (1.0 + JELLY_SQUASH * 0.7)).ceil() as i32;
             let mtop = ay - (mh as f64 * JELLY_ANCHOR).round() as i32;
-            let mb = RECT { left: ax - mw / 2, top: mtop, right: ax - mw / 2 + mw, bottom: mtop + mh };
-            (ax - w / 2, ay - (h as f64 * JELLY_ANCHOR).round() as i32, w, h, mb)
+            let mb = RECT {
+                left: ax - mw / 2,
+                top: mtop,
+                right: ax - mw / 2 + mw,
+                bottom: mtop + mh,
+            };
+            (
+                ax - w / 2,
+                ay - (h as f64 * JELLY_ANCHOR).round() as i32,
+                w,
+                h,
+                mb,
+            )
         }
         FX_TILT => {
             // 立体倾斜：GDI 没有透视，"绕轴转"只能折算成正交投影下的余弦收缩——
@@ -832,7 +861,12 @@ pub unsafe fn hook(
             let ax = cx + lx * TILT_SHIFT * k;
             let ay = cy + ly * TILT_SHIFT * k;
             let m = (TILT_SHIFT * (1.0 + TILT_DEEP) * k).ceil() as i32 + 2;
-            let mb = RECT { left: x - m, top: y - m, right: x + sz + m, bottom: y + sz + m };
+            let mb = RECT {
+                left: x - m,
+                top: y - m,
+                right: x + sz + m,
+                bottom: y + sz + m,
+            };
             (
                 (ax - w as f64 / 2.0).round() as i32,
                 (ay - h as f64 / 2.0).round() as i32,
@@ -849,7 +883,12 @@ pub unsafe fn hook(
             let w = (sz as f64 * sx * ps).round() as i32;
             let h = (sz as f64 * sy * ps).round() as i32;
             let m = (sz as f64 * CHAIN_AMP).ceil() as i32 + 1;
-            let mb = RECT { left: x - m, top: y - m, right: x + sz + m, bottom: y + sz + m };
+            let mb = RECT {
+                left: x - m,
+                top: y - m,
+                right: x + sz + m,
+                bottom: y + sz + m,
+            };
             (x + (sz - w) / 2, y + (sz - h) / 2, w, h, mb)
         }
         FX_RUBBER => {
@@ -863,7 +902,12 @@ pub unsafe fn hook(
             let dy = (oy * k).round() as i32;
             // 最远能揪 [`RUBBER_MAX`]，再带上拉满时长大的那一圈。
             let m = ((RUBBER_MAX + sz as f64 * RUBBER_GROW / 2.0) * k).ceil() as i32 + 2;
-            let mb = RECT { left: x - m, top: y - m, right: x + sz + m, bottom: y + sz + m };
+            let mb = RECT {
+                left: x - m,
+                top: y - m,
+                right: x + sz + m,
+                bottom: y + sz + m,
+            };
             (x + (sz - w) / 2 + dx, y + (sz - h) / 2 + dy, w, h, mb)
         }
         _ => {
@@ -876,20 +920,38 @@ pub unsafe fn hook(
             let maxsz = (sz as f64 * ZOOM).round() as i32;
             let mx = x - (maxsz - sz) / 2;
             let my = y - (maxsz - sz) / 2;
-            let mb = RECT { left: mx, top: my, right: mx + maxsz, bottom: my + maxsz };
+            let mb = RECT {
+                left: mx,
+                top: my,
+                right: mx + maxsz,
+                bottom: my + maxsz,
+            };
             (nx, ny, big, big, mb)
         }
     };
     // 命中区：放大档按这帧真长到多大记（沿原来的口径，指针停在冒出来的那半截上也
     // 还算压着它）；其余档按静止方块 ∪ 效果最满那块记——图标挪出去、压扁了、
     // 揪出来一段，指针扫到边缘也还得算压着。
-    let cur = RECT { left: nx, top: ny, right: nx + w, bottom: ny + h };
+    let cur = RECT {
+        left: nx,
+        top: ny,
+        right: nx + w,
+        bottom: ny + h,
+    };
     sh.remember(
         kk,
         if fx == FX_ZOOM {
             cur
         } else {
-            union(RECT { left: x, top: y, right: x + sz, bottom: y + sz }, maxbox)
+            union(
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + sz,
+                    bottom: y + sz,
+                },
+                maxbox,
+            )
         },
     );
     // 悬停进度、果冻形变、连锁波纹、橡皮筋位移、按压回馈全在静止档：这一帧和静止时
@@ -984,7 +1046,12 @@ unsafe fn place(
     left = left.clamp(lo, (room.right - 2 - w).max(lo));
     let tlo = room.top + 2;
     top = top.clamp(tlo, (room.bottom - 2 - h).max(tlo));
-    RECT { left, top, right: left + w, bottom: top + h }
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
 }
 
 /// 一枚名字气泡。底走 **`glass::of` + `bar_face`**——与菜单壳、四栏、目录树
