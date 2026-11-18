@@ -161,11 +161,46 @@ pub fn distortion_params_interchangeable(clean_make: &str, clean_model: &str, fo
     None
 }
 
-/// 畸变校正模式：Sony EXIF 曲线（优先）或 lensfun ptlens。
+/// 畸变校正模式：Sony/Fuji EXIF 曲线（优先）或 lensfun ptlens。
 #[derive(Clone, Copy)]
 pub enum DistMode {
     Sony(&'static SonyDist),
+    Fuji(&'static FujiDist),
     PtLens(&'static [(f64, f64, f64, f64)], f64, f64), // 表, sensor_w, focal
+}
+
+/// Fuji EXIF 畸变曲线（MakerNote GeometricDistortionParams）。
+/// ART FujiCorrectionData: dist[i]=val[i]/100+1, knots[i]=cropf*原始knots[i]；
+/// 且 Fuji knots 是畸变图半径、factor=source/output，ART 转成输出半径：
+/// dist_knots[i]=(knots[i]/dist[i])², dist_r2=true（按 r² 插值）。
+pub struct FujiDist {
+    pub model: &'static str,
+    pub knots: &'static [f64],       // 原始半径 knots（0..1）
+    pub distortion: &'static [f64],  // 原始值（/100+1 后为 factor）
+    pub cropf: f64,                  // 1.25x crop 时为 1.25
+    pub fill: f64,                   // autofill 等效缩放（对拍拟合）
+}
+static FUJI_DIST: &[FujiDist] = &[
+    FujiDist {
+        model: "x-t10", cropf: 1.0, fill: 1.0,
+        knots: &[0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0],
+        distortion: &[0.0,-0.1,-0.286,-0.639,-1.242,-2.06,-2.966,-3.934,-4.922,-5.827,-6.542],
+    },
+    FujiDist {
+        model: "x-pro1", cropf: 1.0, fill: 1.0,
+        knots: &[0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0],
+        distortion: &[0.0,-0.1,-0.286,-0.639,-1.242,-2.06,-2.966,-3.934,-4.922,-5.827,-6.542],
+    },
+    FujiDist {
+        model: "x20", cropf: 1.0, fill: 1.0,
+        knots: &[0.0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0],
+        distortion: &[0.0,-0.264,-0.612,-1.124,-1.878,-2.851,-3.936,-5.129,-6.328,-7.47,-8.496],
+    },
+];
+
+pub fn fuji_distortion(clean_model: &str) -> Option<&'static FujiDist> {
+    let m = clean_model.to_ascii_lowercase();
+    FUJI_DIST.iter().find(|d| m.contains(d.model))
 }
 
 /// Sony EXIF 畸变曲线（MakerNote 0x7037，exiftool 提取）。
@@ -185,6 +220,11 @@ static SONY_DIST: &[SonyDist] = &[
     SonyDist {
         model: "nex-7", nc: 11, fill: 0.98,
         coeffs: &[31, 0, -49, -110, -190, -287, -395, -503, -589, -625, -595, 0, 0, 0, 0, 0],
+    },
+    SonyDist {
+        // Hasselblad Lunar = Sony NEX-7 换壳，但 EXIF 畸变系数不同
+        model: "lunar", nc: 11, fill: 0.985,
+        coeffs: &[4, 4, 13, 31, 56, 90, 133, 189, 255, 336, 429, 0, 0, 0, 0, 0],
     },
 ];
 
@@ -233,6 +273,63 @@ pub fn undistort_sony_bgra(w: usize, h: usize, bgra: &[u8], sd: &SonyDist, autof
                 out[o + ch] = v.max(0.0).min(255.0) as u8;
             }
             out[o + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Fuji EXIF 曲线校正（ART FujiCorrectionData + line 897-910 转换）。
+pub fn undistort_fuji_bgra(w: usize, h: usize, bgra: &[u8], fd: &FujiDist) -> Vec<u8> {
+    let n = fd.knots.len().min(fd.distortion.len());
+    // dist[i] = val/100 + 1；knots 乘 cropf
+    let dist: Vec<f64> = fd.distortion.iter().take(n).map(|&v| v / 100.0 + 1.0).collect();
+    // Fuji 转换：dist_knots[i]=(knots[i]*cropf/dist[i])²，首点=0，dist[0]=1
+    let mut dk: Vec<f64> = (0..n).map(|i| {
+        let k = fd.knots[i] * fd.cropf;
+        (k / dist[i]).powi(2)
+    }).collect();
+    let mut dv = dist.clone();
+    dk[0] = 0.0;
+    dv[0] = 1.0;
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    let r_corner = (cx * cx + cy * cy).sqrt();
+    // 在 dk 上按 x 插值 dv（dk 单调递增）
+    let interp = |x: f64| -> f64 {
+        if x <= dk[0] { return dv[0]; }
+        for i in 1..dk.len() {
+            if x <= dk[i] {
+                let d = dk[i] - dk[i-1];
+                if d.abs() < 1e-12 { return dv[i]; }
+                return dv[i-1] + (x - dk[i-1]) * (dv[i] - dv[i-1]) / d;
+            }
+        }
+        dv[dv.len()-1]
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let rr = (dx * dx + dy * dy).sqrt() / r_corner;
+            let scale = interp(rr * rr) * fd.fill; // dist_r2=true：按 rr² 插值
+            let sx = cx + dx * scale;
+            let sy = cy + dy * scale;
+            let x0 = sx.floor() as i64; let y0 = sy.floor() as i64;
+            let fx = sx - x0 as f64; let fy = sy - y0 as f64;
+            let cl = |v: i64, m: i64| v.max(0).min(m - 1);
+            let (x0, y0) = (cl(x0, w as i64), cl(y0, h as i64));
+            let (x1, y1) = (cl(x0+1, w as i64), cl(y0+1, h as i64));
+            let p = |xx: usize, yy: usize, ch: usize| -> f32 { bgra[(yy*w+xx)*4+ch] as f32 };
+            let o = (y*w+x)*4;
+            for ch in 0..3 {
+                let v = p(x0 as usize,y0 as usize,ch)*(1.0-fx as f32)*(1.0-fy as f32)
+                      + p(x1 as usize,y0 as usize,ch)*fx as f32*(1.0-fy as f32)
+                      + p(x0 as usize,y1 as usize,ch)*(1.0-fx as f32)*fy as f32
+                      + p(x1 as usize,y1 as usize,ch)*fx as f32*fy as f32;
+                out[o+ch] = v.max(0.0).min(255.0) as u8;
+            }
+            out[o+3] = 255;
         }
     }
     out

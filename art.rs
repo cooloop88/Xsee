@@ -3161,7 +3161,7 @@ pub fn render(
     // Rust 侧只做 planes×net→cam2ws，其余交给静态库。
     struct CatCtxPtr(*mut std::ffi::c_void);
     unsafe impl Sync for CatCtxPtr {}
-    let cpp = if std::env::var_os("XSEE_ART_CPP").is_some() {
+    let cpp = if std::env::var_os("XSEE_ART_RUST").is_none() {
         // curve → 65536 LUT（线性域，值 0..65535）
         let cv = Curve::from_points(&curve, 1000);
         let curve_lut: Vec<f32> = (0..65536).map(|i| (cv.get_val(i as f64 / 65535.0) * 65535.0) as f32).collect();

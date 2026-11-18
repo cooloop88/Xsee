@@ -308,9 +308,11 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
         // 把色相收回来，见 chroma_from_preview。
         // 固定镜头机的畸变校正（LensFun ptlens）：从 EXIF 读焦距 + 按机型取系数表。
         if std::env::var_os("XSEE_NO_DISTORT").is_none() {
-            // Sony 用 EXIF MakerNote 曲线（ART lensexif.cc 同款），优先于 lensfun ptlens。
+            // Sony/Fuji 用 EXIF MakerNote 曲线（ART lensexif.cc 同款），优先于 lensfun ptlens。
             if let Some(sd) = crate::lens::sony_distortion(&raw.clean_model) {
                 distortion = Some(crate::lens::DistMode::Sony(sd));
+            } else if let Some(fd) = crate::lens::fuji_distortion(&raw.clean_model) {
+                distortion = Some(crate::lens::DistMode::Fuji(fd));
             } else {
                 let focal = crate::lens::read_focal(path);
                 distortion = crate::lens::distortion_params(&raw.clean_make, &raw.clean_model)
@@ -325,6 +327,10 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
             match distortion {
                 Some(crate::lens::DistMode::Sony(sd)) => {
                     let out = crate::lens::undistort_sony_bgra(w as usize, h as usize, &bgra, sd, sd.fill);
+                    (w, h, out)
+                }
+                Some(crate::lens::DistMode::Fuji(fd)) => {
+                    let out = crate::lens::undistort_fuji_bgra(w as usize, h as usize, &bgra, fd);
                     (w, h, out)
                 }
                 Some(crate::lens::DistMode::PtLens(tbl, sensor_w, focal)) => {
