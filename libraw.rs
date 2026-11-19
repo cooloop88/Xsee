@@ -19,6 +19,7 @@ pub struct LRImage {
     pub cblack: [u32; 8],
     pub cam_mul: [f32; 4],
     pub rgb_cam: [[f32; 4]; 3],
+    pub cmatrix: [[f32; 4]; 3],
     pub filters: u32,
     pub xtrans: [[i8; 6]; 6],
     pub raw_image: *mut u16,
@@ -128,6 +129,7 @@ pub struct RawCfa {
     pub cblack: [u32; 8],
     pub cam_mul: [f32; 4],
     pub rgb_cam: [[f32; 4]; 3],
+    pub cmatrix: [[f32; 4]; 3],
     pub filters: u32,
     pub xtrans: [[i8; 6]; 6],
     /// u16 CFA（is_float=0）或 f32 线性化后的值（is_float=1）
@@ -175,6 +177,7 @@ unsafe fn copy_out(mut img: LRImage) -> Result<RawCfa, String> {
         cblack: img.cblack,
         cam_mul: img.cam_mul,
         rgb_cam: img.rgb_cam,
+        cmatrix: img.cmatrix,
         filters: img.filters,
         xtrans: img.xtrans,
         data_u16,
@@ -205,9 +208,23 @@ pub fn decode_buffer(buf: &[u8]) -> Result<RawCfa, String> {
     unsafe { copy_out(img) }
 }
 
-/// 完整解码→rcd→归一，产出可直接喂 art::render 的 planes（0..1 sensor 域）和 as-shot WB。
-/// 返回 (planes, width, height, wb_green_normalized)。
-pub fn develop_planes(path: &str) -> Result<(Vec<[f32; 3]>, usize, usize, [f32; 3]), String> {
+/// 完整解码→rcd/xtrans→归一，产出可直接喂 art::render 的 planes（0..1 sensor 域）、
+/// as-shot WB、以及 LibRaw 解出的相机矩阵（用来动态构造 Cam，不依赖机型表）。
+/// 返回 (planes, width, height, wb_green_normalized, rgb_cam, cmatrix)。
+#[allow(clippy::type_complexity)]
+pub fn develop_planes(
+    path: &str,
+) -> Result<
+    (
+        Vec<[f32; 3]>,
+        usize,
+        usize,
+        [f32; 3],
+        [[f32; 4]; 3],
+        [[f32; 4]; 3],
+    ),
+    String,
+> {
     let c = decode_file(path)?;
     // X-Trans（Fuji）filters < 1000：走 ART xtrans 去马赛克；Bayer 走 rcd。
     let is_xtrans = c.filters < 1000;
@@ -240,7 +257,7 @@ pub fn develop_planes(path: &str) -> Result<(Vec<[f32; 3]>, usize, usize, [f32; 
     // as-shot WB：cam_mul 归一绿（LibRaw cam_mul 通常已是 green≈1，这里强制归一）
     let gm = c.cam_mul[1].max(1e-6);
     let wb = [c.cam_mul[0] / gm, 1.0, c.cam_mul[2] / gm];
-    Ok((planes, w, h, wb))
+    Ok((planes, w, h, wb, c.rgb_cam, c.cmatrix))
 }
 
 pub fn make_model(path: &str) -> (String, String) {

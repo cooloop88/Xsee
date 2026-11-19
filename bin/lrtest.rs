@@ -11,6 +11,9 @@ fn main() {
         let gm = c.cam_mul[1].max(1e-6);
         println!("cam_mul={:?} wb_norm=[{:.3},{:.3},{:.3}] black={} cblack={:?} max={}",
             c.cam_mul, c.cam_mul[0]/gm, 1.0, c.cam_mul[2]/gm, c.black, c.cblack, c.maximum);
+        println!("rgb_cam3={:?} cmatrix3={:?}",
+            c.rgb_cam.iter().map(|r| &r[..3]).collect::<Vec<_>>(),
+            c.cmatrix.iter().map(|r| &r[..3]).collect::<Vec<_>>());
     }
     match xsee_host::libraw::decode_file(&path) {
         Ok(c) => {

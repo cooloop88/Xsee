@@ -319,18 +319,23 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
                     _ => (w as u32, h as u32, bgra),
                 }
             };
-            // 第一档：Bayer 机型——LibRaw 解 CFA + ART rcd + ART 色彩链。
-            let bayer_result = crate::art::cam_for(&make, &model).and_then(|cam| {
-                let (planes, w, h, wb) = crate::libraw::develop_planes(path).ok()?;
+            // ART 色彩链：机型表命中用表（保留 temp/arp WB），未命中则用 LibRaw
+            // 的 rgb_cam 动态构造 Cam（表里矩阵本就来自 LibRaw，逐位核对一致）。
+            // 这样任何机型（含 OM-5）都走真正的 ART 链，不再漏掉。
+            if let Ok((planes, w, h, wb, rgb_cam, cmatrix)) = crate::libraw::develop_planes(path) {
                 let sat = [1.0f32, 1.0, 1.0];
-                crate::art::render(path, cam, wb, sat, &planes, w, h)
-                    .map(|bgra| (w, h, bgra))
-            });
-            if let Some((w, h, bgra)) = bayer_result {
-                art_mark(path, true);
-                return Some(apply_libraw_dist(w, h, bgra));
+                let bgra = if let Some(cam) = crate::art::cam_for(&make, &model) {
+                    crate::art::render(path, cam, wb, sat, &planes, w, h)
+                } else {
+                    let dyn_cam = crate::art::cam_from_libraw(&rgb_cam, &cmatrix);
+                    crate::art::render(path, &dyn_cam, wb, sat, &planes, w, h)
+                };
+                if let Some(bgra) = bgra {
+                    art_mark(path, true);
+                    return Some(apply_libraw_dist(w, h, bgra));
+                }
             }
-            // 第二档：X-Trans / 其他——LibRaw 自带完整链（含 xtrans 去马赛克）。
+            // 兜底：LibRaw 自带完整链（正常机型不会走到这里）。
             if let Ok((w, h, bgra)) = crate::libraw::develop_bgra_full(path) {
                 dcp_mark(path, false);
                 art_mark(path, false);

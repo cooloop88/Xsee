@@ -970,6 +970,23 @@ static CAMS_EXT: &[Cam] = &[
     },
 ];
 
+/// 从 LibRaw 解出的 rgb_cam 动态构造 Cam（不依赖机型表）。
+/// 机型表里的 rgb_cam 本就来自 LibRaw（Canon 5D3/Fuji 等逐位核对一致），
+/// 中间查表纯属冗余——没进表的机型（如 OM-5）会漏掉 ART 链导致颜色偏差。
+pub fn cam_from_libraw(rgb_cam: &[[f32; 4]; 3], cmatrix: &[[f32; 4]; 3]) -> Cam {
+    let m3 = |a: &[[f32; 4]; 3]| -> M3 {
+        let mut o = [[0f64; 3]; 3];
+        for i in 0..3 { for j in 0..3 { o[i][j] = a[i][j] as f64; } }
+        o
+    };
+    Cam {
+        model: "libraw",
+        temp: 0.0,
+        rgb_cam: m3(rgb_cam),
+        cmatrix: m3(cmatrix),
+    }
+}
+
 pub fn cam_for(make: &str, model: &str) -> Option<&'static Cam> {
     let mut key = String::with_capacity(make.len() + model.len() + 1);
     for c in make.chars().chain(std::iter::once(' ')).chain(model.chars()) {
