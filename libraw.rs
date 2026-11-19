@@ -54,9 +54,11 @@ unsafe extern "C" {
 pub fn xtrans_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
     let (w, h) = (c.raw_width, c.raw_height);
     let n = w * h;
-    // X-Trans 黑电平：LibRaw cblack 对 Fuji 报逐位置值（含 1027），取非零最大值。
+    // X-Trans 黑电平：LibRaw cblack 对 Fuji 报逐位置值（含 1027），取显著最大值；
+    // 微小值（<16，如 Canon 的 [0,1,0,1]）是噪声，回退到 black。
     // rawler/ART 的 X-Trans rawData 是减黑后的，喂给 xtrans 前必须先减。
-    let xblack = c.cblack.iter().copied().max().unwrap_or(0) as f32;
+    let cb = c.cblack.iter().copied().max().unwrap_or(0) as f32;
+    let xblack = if cb > 16.0 { cb } else { c.black as f32 };
     let mut raw: Vec<f32> = match &c.data_u16 {
         Some(d) => d.iter().map(|&v| (v as f32 - xblack).max(0.0)).collect(),
         None => return Err("float CFA 暂不支持 xtrans".into()),
@@ -235,10 +237,18 @@ pub fn develop_planes(
         rcd_demosaic(&c)?
     };
     let rw = c.raw_width;
-    // 减黑、按 (white-black) 归一到 0..1（ART sensor 归一域），并裁到 active area。
+    // 黑电平来源：LibRaw 某些格式（尤其 DNG）把黑电平存在 cblack[] 而 black=0，
+    // 例如 Canon 5D3 lossless DNG 的 cblack=[0,0,0,0,2,2,2047,2047]。取非零最大值。
     // X-Trans 的 xtrans 输出已减黑，这里只除 span；Bayer 的 rcd 输出含黑电平，先减。
-    let black = if is_xtrans { 0.0 } else { c.black as f32 };
-    let span = (c.maximum as f32 - (if is_xtrans { xblack } else { c.black as f32 })).max(1.0);
+    // cblack 里的微小值（如 Canon CR2 的 [0,1,0,1]）是舍入噪声，要用 black；
+    // 只有显著大的 cblack（DNG 的 2047 / OM-5 的 1027）才是真黑电平。
+    let black_final = if xblack > 16.0 {
+        xblack
+    } else {
+        c.black as f32
+    };
+    let black = if is_xtrans { 0.0 } else { black_final };
+    let span = (c.maximum as f32 - black_final).max(1.0);
     let x0 = c.left_margin;
     let y0 = c.top_margin;
     let w = c.width.min(rw.saturating_sub(x0));

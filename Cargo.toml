@@ -226,6 +226,10 @@ name = "lrtest"
 path = "bin/lrtest.rs"
 
 [[bin]]
+name = "colcmp"
+path = "bin/colcmp.rs"
+
+[[bin]]
 name = "pathcmp"
 path = "bin/pathcmp.rs"
 
