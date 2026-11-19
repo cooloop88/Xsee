@@ -28,6 +28,12 @@ unsafe extern "C" {
     );
     fn artalgo_expcomp(rgb: *mut f32, exp_comp: f32, black: f32);
     fn artalgo_rec2020_to_srgb(rgb: *mut f32);
+    // ART histmatching.cc 原样搬过来的曲线生成算法
+    fn artalgo_histmatch_curve(
+        src_hist: *const i32, src_min: i32, src_max: i32,
+        tgt_hist: *const i32, tgt_min: i32, tgt_max: i32,
+        expcomp: f32, out_curve: *mut f64, out_cap: i32,
+    ) -> i32;
 }
 
 type M3 = [[f64; 3]; 3];
@@ -2888,23 +2894,26 @@ fn auto_matched_curve(
         eprintln!("art hist src: {}", pct(&scdf));
         eprintln!("art hist tgt: {}", pct(&tcdf));
     }
-    let mut mapping = Vec::with_capacity(256);
-    let mut j = 0usize;
+    // ART histmatching.cc 原样搬过来的算法：直接把 CDF 交给 C++ 生成曲线。
+    // scdf/tcdf.cdf 已是累积 CDF，min/max 是直方图的 min_val/max_val。
+    let mut src_hist = [0i32; 256];
+    let mut tgt_hist = [0i32; 256];
     for i in 0..256 {
-        j = find_match(tcdf.cdf[i], &scdf.cdf, j);
-        if (i as i32) >= tcdf.min_val
-            && (i as i32) <= tcdf.max_val
-            && (j as i32) >= scdf.min_val
-            && (j as i32) <= scdf.max_val
-        {
-            mapping.push(j as i32);
-        } else {
-            mapping.push(-1);
-        }
+        src_hist[i] = scdf.cdf[i] as i32;
+        tgt_hist[i] = tcdf.cdf[i] as i32;
     }
-    let mut curve = Vec::new();
-    mapping_to_curve(&mapping, &mut curve);
-    curve
+    let mut out = [0f64; 64];
+    let n = unsafe {
+        artalgo_histmatch_curve(
+            src_hist.as_ptr(), scdf.min_val, scdf.max_val,
+            tgt_hist.as_ptr(), tcdf.min_val, tcdf.max_val,
+            0.0, out.as_mut_ptr(), 64,
+        )
+    };
+    if n <= 0 {
+        return vec![DCT_LINEAR];
+    }
+    out[..n as usize].to_vec()
 }
 
 // ---------------------------------------------------------------- 主管道

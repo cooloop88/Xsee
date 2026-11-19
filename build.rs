@@ -101,7 +101,7 @@ fn build_libraw() {
         .collect();
     // C ABI 桥接层 + ART rcd 去马赛克，和 LibRaw 一起编进同一个静态库。
     let bridge_dir = manifest.join("third_party/libraw_bridge");
-    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp", "xtrans_demosaic.cc"] {
+    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp", "xtrans_demosaic.cc", "histmatch.cpp"] {
         let p = bridge_dir.join(name);
         if p.is_file() {
             files.push(p);
