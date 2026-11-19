@@ -7,6 +7,11 @@ fn main() {
     }
     let (make, model) = xsee_host::libraw::make_model(&path);
     println!("make={} model={}", make, model);
+    if let Ok(c) = xsee_host::libraw::decode_file(&path) {
+        let gm = c.cam_mul[1].max(1e-6);
+        println!("cam_mul={:?} wb_norm=[{:.3},{:.3},{:.3}] black={} cblack={:?} max={}",
+            c.cam_mul, c.cam_mul[0]/gm, 1.0, c.cam_mul[2]/gm, c.black, c.cblack, c.maximum);
+    }
     match xsee_host::libraw::decode_file(&path) {
         Ok(c) => {
             println!("raw={}x{} visible={}x{} margin=({},{}), colors={} max={} filters={:#x} float={}",
@@ -24,6 +29,19 @@ fn main() {
             }
             if let Some(d) = &c.data_f32 {
                 println!("f32 samples: {:?}", &d[..d.len().min(8)]);
+            }
+            // ART xtrans 去马赛克验证（原始三通道）
+            if c.filters < 1000 {
+                match xsee_host::libraw::xtrans_demosaic(&c) {
+                    Ok((r, g, b)) => {
+                        let y = c.top_margin + c.height / 2;
+                        let x = c.left_margin + c.width / 2;
+                        let idx = y * c.raw_width + x;
+                        println!("xtrans raw RGB: center=({:.1},{:.1},{:.1}) xt={:?} rgb_cam={:?}",
+                            r[idx], g[idx], b[idx], c.xtrans, c.rgb_cam);
+                    }
+                    Err(e) => println!("xtrans error: {}", e),
+                }
             }
             // ART rcd 去马赛克验证
             match xsee_host::libraw::rcd_demosaic(&c) {

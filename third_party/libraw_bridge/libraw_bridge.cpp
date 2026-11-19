@@ -13,7 +13,9 @@ typedef struct {
     int colors;
     unsigned maximum;
     unsigned black;
+    unsigned cblack[8];     // 逐通道黑电平（X-Trans 用）
     float cam_mul[4];       // as-shot white balance (green ~= 1)
+    float rgb_cam[3][4];    // camera RGB -> XYZ matrix (for xtrans CIE Lab)
     unsigned filters;       // LibRaw CFA bitfield
     char xtrans[6][6];      // X-Trans cameras
     unsigned short *raw_image; // malloc'd, caller frees via lr_image_free
@@ -32,7 +34,9 @@ static int lr_copy(LibRaw &p, LRImage *out) {
     out->colors = p.imgdata.idata.colors;
     out->maximum = p.imgdata.color.maximum;
     out->black = p.imgdata.color.black;
+    for (int i = 0; i < 8; ++i) out->cblack[i] = p.imgdata.color.cblack[i];
     for (int i = 0; i < 4; ++i) out->cam_mul[i] = p.imgdata.color.cam_mul[i];
+    std::memcpy(out->rgb_cam, p.imgdata.color.rgb_cam, sizeof(out->rgb_cam));
     out->filters = p.imgdata.idata.filters;
     std::memcpy(out->xtrans, p.imgdata.idata.xtrans, sizeof(out->xtrans));
 

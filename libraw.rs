@@ -16,7 +16,9 @@ pub struct LRImage {
     pub colors: i32,
     pub maximum: u32,
     pub black: u32,
+    pub cblack: [u32; 8],
     pub cam_mul: [f32; 4],
+    pub rgb_cam: [[f32; 4]; 3],
     pub filters: u32,
     pub xtrans: [[i8; 6]; 6],
     pub raw_image: *mut u16,
@@ -41,6 +43,38 @@ unsafe extern "C" {
                             out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
     fn lr_dcraw_bgra(path: *const c_char, out_w: *mut i32, out_h: *mut i32, out_data: *mut *mut u8) -> i32;
     fn lr_bgra_free(p: *mut u8);
+    // ART X-Trans 去马赛克（artalgo_xtrans_demosaic in xtrans_demosaic.cc）
+    fn artalgo_xtrans_demosaic(w: i32, h: i32, raw: *mut f32,
+                               xtrans: *const i32, rgb_cam: *const f32,
+                               out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
+}
+
+/// 对 X-Trans CFA 做 ART xtrans 去马赛克（4-pass, CIE Lab），返回 0..65535 三通道。
+pub fn xtrans_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    let (w, h) = (c.raw_width, c.raw_height);
+    let n = w * h;
+    // X-Trans 黑电平：LibRaw cblack 对 Fuji 报逐位置值（含 1027），取非零最大值。
+    // rawler/ART 的 X-Trans rawData 是减黑后的，喂给 xtrans 前必须先减。
+    let xblack = c.cblack.iter().copied().max().unwrap_or(0) as f32;
+    let mut raw: Vec<f32> = match &c.data_u16 {
+        Some(d) => d.iter().map(|&v| (v as f32 - xblack).max(0.0)).collect(),
+        None => return Err("float CFA 暂不支持 xtrans".into()),
+    };
+    // xtrans 矩阵：LibRaw 的 i8 → i32（ART 用 int[6][6]）
+    let mut xt = [[0i32; 6]; 6];
+    for i in 0..6 { for j in 0..6 { xt[i][j] = c.xtrans[i][j] as i32; } }
+    // rgb_cam: [[f32;4];3] → 连续 f32[12]
+    let mut rc = [0f32; 12];
+    for i in 0..3 { for j in 0..4 { rc[i * 4 + j] = c.rgb_cam[i][j]; } }
+    let mut r = vec![0f32; n];
+    let mut g = vec![0f32; n];
+    let mut b = vec![0f32; n];
+    unsafe {
+        artalgo_xtrans_demosaic(w as i32, h as i32, raw.as_mut_ptr(),
+            xt.as_ptr() as *const i32, rc.as_ptr(),
+            r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
+    }
+    Ok((r, g, b))
 }
 
 /// 用 LibRaw 完整链解码（含 xtrans）。返回 (w, h, BGRA)。给非 Bayer 机型用。
@@ -91,7 +125,9 @@ pub struct RawCfa {
     pub colors: usize,
     pub maximum: u32,
     pub black: u32,
+    pub cblack: [u32; 8],
     pub cam_mul: [f32; 4],
+    pub rgb_cam: [[f32; 4]; 3],
     pub filters: u32,
     pub xtrans: [[i8; 6]; 6],
     /// u16 CFA（is_float=0）或 f32 线性化后的值（is_float=1）
@@ -136,7 +172,9 @@ unsafe fn copy_out(mut img: LRImage) -> Result<RawCfa, String> {
         colors: img.colors as usize,
         maximum: img.maximum,
         black: img.black,
+        cblack: img.cblack,
         cam_mul: img.cam_mul,
+        rgb_cam: img.rgb_cam,
         filters: img.filters,
         xtrans: img.xtrans,
         data_u16,
@@ -171,15 +209,19 @@ pub fn decode_buffer(buf: &[u8]) -> Result<RawCfa, String> {
 /// 返回 (planes, width, height, wb_green_normalized)。
 pub fn develop_planes(path: &str) -> Result<(Vec<[f32; 3]>, usize, usize, [f32; 3]), String> {
     let c = decode_file(path)?;
-    // X-Trans（Fuji）filters < 1000，rcd 只支持 Bayer；回退 rawler 的 xtrans 去马赛克。
-    if c.filters < 1000 {
-        return Err("X-Trans 非 Bayer，回退 rawler".into());
-    }
-    let (r, g, b) = rcd_demosaic(&c)?;
+    // X-Trans（Fuji）filters < 1000：走 ART xtrans 去马赛克；Bayer 走 rcd。
+    let is_xtrans = c.filters < 1000;
+    let xblack = c.cblack.iter().copied().max().unwrap_or(0) as f32;
+    let (r, g, b) = if is_xtrans {
+        xtrans_demosaic(&c)? // 输出已减黑
+    } else {
+        rcd_demosaic(&c)?
+    };
     let rw = c.raw_width;
-    // 减黑、按 (white-black) 归一到 0..1（ART sensor 归一域），并裁到 active area
-    let black = c.black as f32;
-    let span = (c.maximum as f32 - black).max(1.0);
+    // 减黑、按 (white-black) 归一到 0..1（ART sensor 归一域），并裁到 active area。
+    // X-Trans 的 xtrans 输出已减黑，这里只除 span；Bayer 的 rcd 输出含黑电平，先减。
+    let black = if is_xtrans { 0.0 } else { c.black as f32 };
+    let span = (c.maximum as f32 - (if is_xtrans { xblack } else { c.black as f32 })).max(1.0);
     let x0 = c.left_margin;
     let y0 = c.top_margin;
     let w = c.width.min(rw.saturating_sub(x0));

@@ -101,7 +101,7 @@ fn build_libraw() {
         .collect();
     // C ABI 桥接层 + ART rcd 去马赛克，和 LibRaw 一起编进同一个静态库。
     let bridge_dir = manifest.join("third_party/libraw_bridge");
-    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp"] {
+    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp", "xtrans_demosaic.cc"] {
         let p = bridge_dir.join(name);
         if p.is_file() {
             files.push(p);
@@ -122,7 +122,8 @@ fn build_libraw() {
         .flag_if_supported("/W0")
         .flag_if_supported("/EHsc")
         .flag_if_supported("/MP")
-        .flag_if_supported("/utf-8");
+        .flag_if_supported("/utf-8")
+        .flag_if_supported("/std:c++17");
     for f in &files {
         b.file(f);
     }
