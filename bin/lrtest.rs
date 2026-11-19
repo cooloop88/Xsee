@@ -1,0 +1,31 @@
+//! LibRaw 解码验证：解码一张 RAW，打印 CFA 尺寸/颜色/像素样本。
+fn main() {
+    let path = std::env::args().nth(1).unwrap_or_default();
+    if path.is_empty() {
+        eprintln!("usage: lrtest <raw>");
+        return;
+    }
+    let (make, model) = xsee_host::libraw::make_model(&path);
+    println!("make={} model={}", make, model);
+    match xsee_host::libraw::decode_file(&path) {
+        Ok(c) => {
+            println!("raw={}x{} visible={}x{} margin=({},{}), colors={} max={} filters={:#x} float={}",
+                c.raw_width, c.raw_height, c.width, c.height,
+                c.left_margin, c.top_margin, c.colors, c.maximum, c.filters,
+                c.data_u16.is_none());
+            let n = c.raw_width * c.raw_height;
+            if let Some(d) = &c.data_u16 {
+                println!("u16 samples: {:?}", &d[..d.len().min(8)]);
+                let y = c.top_margin + c.height / 2;
+                let x = c.left_margin + c.width / 2;
+                let idx = y * c.raw_width + x;
+                println!("center CFA: val={} color_idx={}", d[idx], xsee_host::libraw::fc(c.filters, y as i32, x as i32));
+                println!("data len ok={} (need {} got {})", n == d.len(), n, d.len());
+            }
+            if let Some(d) = &c.data_f32 {
+                println!("f32 samples: {:?}", &d[..d.len().min(8)]);
+            }
+        }
+        Err(e) => eprintln!("decode error: {}", e),
+    }
+}

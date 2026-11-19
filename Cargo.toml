@@ -222,6 +222,10 @@ name = "geomcmp"
 path = "bin/geomcmp.rs"
 
 [[bin]]
+name = "lrtest"
+path = "bin/lrtest.rs"
+
+[[bin]]
 name = "pathcmp"
 path = "bin/pathcmp.rs"
 

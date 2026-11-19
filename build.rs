@@ -78,9 +78,57 @@ fn build_artalgo() {
     println!("cargo:rerun-if-changed={}", root.display());
 }
 
+/// 把 LibRaw 0.22.3 解码器编成静态库（路线 A：ART 同款解码）。
+/// 源文件严格按官方 Makefile.msvc 的 LIB_OBJECTS 精确清单（79 个），
+/// 由 work/artprobe/gen_libraw_sources.py 解析生成 libraw_bridge/sources.txt。
+/// 不再遍历目录自己猜——之前这么做把占位文件 postprocessing_ph.cpp 也编进来，
+/// 与 aspect_ratio.cpp 符号冲突（LNK2005 fuji_rotate 重复）。
+fn build_libraw() {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest.join("third_party/LibRaw-0.22.3");
+    let src = root.join("src");
+    if !src.is_dir() {
+        return;
+    }
+    let list_file = manifest.join("third_party/libraw_bridge/sources.txt");
+    let list = match std::fs::read_to_string(&list_file) {
+        Ok(s) => s,
+        Err(_) => panic!("缺少 {}", list_file.display()),
+    };
+    let mut files: Vec<PathBuf> = list.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(PathBuf::from)
+        .collect();
+    // C ABI 桥接层，和 LibRaw 一起编进同一个静态库。
+    let bridge = manifest.join("third_party/libraw_bridge/libraw_bridge.cpp");
+    if bridge.is_file() {
+        files.push(bridge);
+    }
+    println!("cargo:rerun-if-changed={}", list_file.display());
+    println!("cargo:warning=LibRaw: compiling {} cpp files", files.len());
+    let mut b = cc::Build::new();
+    b.cpp(true)
+        .include(&root)
+        .include(&src)
+        .include(root.join("libraw"))
+        .define("WIN32", None)
+        .define("LIBRAW_NODLL", None)
+        .define("_CRT_SECURE_NO_WARNINGS", None)
+        .warnings(false)
+        .flag_if_supported("/W0")
+        .flag_if_supported("/EHsc")
+        .flag_if_supported("/MP");
+    for f in &files {
+        b.file(f);
+    }
+    b.compile("libraw");
+    println!("cargo:rerun-if-changed={}", root.display());
+}
+
 fn main() {
     build_vc5();
     build_artalgo();
+    build_libraw();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=resources/xsee.rc");
     println!("cargo:rerun-if-changed=resources/xsee.ico");
