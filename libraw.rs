@@ -39,6 +39,22 @@ unsafe extern "C" {
     // ART rcd 去马赛克（artalgo_rcd_demosaic in rcd_demosaic.cpp）
     fn artalgo_rcd_demosaic(w: i32, h: i32, raw: *mut f32, filters: u32,
                             out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
+    fn lr_dcraw_bgra(path: *const c_char, out_w: *mut i32, out_h: *mut i32, out_data: *mut *mut u8) -> i32;
+    fn lr_bgra_free(p: *mut u8);
+}
+
+/// 用 LibRaw 完整链解码（含 xtrans）。返回 (w, h, BGRA)。给非 Bayer 机型用。
+pub fn develop_bgra_full(path: &str) -> Result<(usize, usize, Vec<u8>), String> {
+    let cpath = std::ffi::CString::new(path).map_err(|_| "路径含 NUL".to_string())?;
+    let (mut w, mut h) = (0i32, 0i32);
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let r = unsafe { lr_dcraw_bgra(cpath.as_ptr(), &mut w, &mut h, &mut data) };
+    if r != 0 || data.is_null() {
+        return Err(format!("LibRaw dcraw 失败: {}", r));
+    }
+    let out = unsafe { std::slice::from_raw_parts(data, w as usize * h as usize * 4).to_vec() };
+    unsafe { lr_bgra_free(data); }
+    Ok((w as usize, h as usize, out))
 }
 
 /// 对 LibRaw 解出的 CFA 做 ART rcd 去马赛克，返回三通道（0..65535 域）。

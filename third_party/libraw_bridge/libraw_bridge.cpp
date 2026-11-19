@@ -71,6 +71,39 @@ int lr_decode_buffer(const void *buf, size_t len, LRImage *out) {
     return lr_copy(p, out);
 }
 
+// 用 LibRaw 完整链（含自带 xtrans/rcd 去马赛克 + 白平衡 + sRGB）输出 8bit BGRA。
+// 给 X-Trans 等非 Bayer 机型用（rcd_demosaic 只支持 Bayer）。返回 0 成功。
+int lr_dcraw_bgra(const char *path, int *out_w, int *out_h, unsigned char **out_data) {
+    *out_w = *out_h = 0;
+    *out_data = nullptr;
+    LibRaw p;
+    if (p.open_file(path) != LIBRAW_SUCCESS) return -1;
+    p.imgdata.params.use_camera_wb = 1;   // as-shot 白平衡，和 ART 默认一致
+    p.imgdata.params.output_bps = 8;
+    p.imgdata.params.no_auto_bright = 1;  // ART 不做自动提亮
+    p.imgdata.params.output_color = 1;    // sRGB
+    if (p.dcraw_process() != LIBRAW_SUCCESS) return -2;
+    libraw_processed_image_t *img = p.dcraw_make_mem_image(nullptr);
+    if (!img || img->type != LIBRAW_IMAGE_BITMAP || img->bits != 8 || img->colors < 3) {
+        if (img) LibRaw::dcraw_clear_mem(img);
+        return -3;
+    }
+    int w = img->width, h = img->height;
+    unsigned char *bgra = (unsigned char *)std::malloc((size_t)w * h * 4);
+    const unsigned char *src = img->data;
+    for (int i = 0; i < w * h; ++i) {
+        bgra[i * 4 + 0] = src[i * img->colors + 2]; // B
+        bgra[i * 4 + 1] = src[i * img->colors + 1]; // G
+        bgra[i * 4 + 2] = src[i * img->colors + 0]; // R
+        bgra[i * 4 + 3] = 255;
+    }
+    LibRaw::dcraw_clear_mem(img);
+    *out_w = w; *out_h = h; *out_data = bgra;
+    return 0;
+}
+
+void lr_bgra_free(unsigned char *p) { std::free(p); }
+
 void lr_image_free(LRImage *img) {
     if (!img) return;
     std::free(img->raw_image);

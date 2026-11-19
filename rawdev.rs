@@ -294,38 +294,47 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
             // 后面 align_look 的 ±96 限幅根本压不回来。固定 0..1。
             return intermediate_to_bgra(inter, path, false, Some((0.0, 1.0)), None);
         }
-        // 路线 A：LibRaw 解码 + ART rcd 去马赛克 + ART 色彩链（完全照搬 ART）。
-        // 用 XSEE_LIBRAW 打开；机型常量命中时走它，未命中回退 rawler。
-        if std::env::var_os("XSEE_LIBRAW").is_some() {
+        // 路线 A（默认主线）：LibRaw 解码 + ART rcd 去马赛克 + ART 色彩链（完全照搬 ART）。
+        // rawler 降为备选：设 XSEE_USE_RAWLER 强制回退，或 LibRaw 两档都失败时才用。
+        if std::env::var_os("XSEE_USE_RAWLER").is_none() {
             let (make, model) = crate::libraw::make_model(path);
-            if let Some(cam) = crate::art::cam_for(&make, &model) {
-                if let Ok((planes, w, h, wb)) = crate::libraw::develop_planes(path) {
-                    // sat_our 在 C++ 色彩链里不参与（wb 有效时直接用 as-shot），
-                    // 传白电平跨度兜底即可。
-                    let sat = [1.0f32, 1.0, 1.0];
-                    if let Some(bgra) = crate::art::render(path, cam, wb, sat, &planes, w, h) {
-                        art_mark(path, true);
-                        if std::env::var_os("XSEE_NO_DISTORT").is_none() {
-                            if let Some(sd) = crate::lens::sony_distortion(&model) {
-                                distortion = Some(crate::lens::DistMode::Sony(sd));
-                            } else if let Some(fd) = crate::lens::fuji_distortion(&model) {
-                                distortion = Some(crate::lens::DistMode::Fuji(fd));
-                            }
-                        }
-                        let dm = distortion;
-                        return Some(match dm {
-                            Some(crate::lens::DistMode::Sony(sd)) => {
-                                let o = crate::lens::undistort_sony_bgra(w, h, &bgra, sd, sd.fill);
-                                (w as u32, h as u32, o)
-                            }
-                            Some(crate::lens::DistMode::Fuji(fd)) => {
-                                let o = crate::lens::undistort_fuji_bgra(w, h, &bgra, fd);
-                                (w as u32, h as u32, o)
-                            }
-                            _ => (w as u32, h as u32, bgra),
-                        });
-                    }
+            // 先按机型取畸变模式，供下面两条 LibRaw 出图路径共用。
+            if std::env::var_os("XSEE_NO_DISTORT").is_none() {
+                if let Some(sd) = crate::lens::sony_distortion(&model) {
+                    distortion = Some(crate::lens::DistMode::Sony(sd));
+                } else if let Some(fd) = crate::lens::fuji_distortion(&model) {
+                    distortion = Some(crate::lens::DistMode::Fuji(fd));
                 }
+            }
+            let apply_libraw_dist = |w: usize, h: usize, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
+                match distortion {
+                    Some(crate::lens::DistMode::Sony(sd)) => {
+                        let o = crate::lens::undistort_sony_bgra(w, h, &bgra, sd, sd.fill);
+                        (w as u32, h as u32, o)
+                    }
+                    Some(crate::lens::DistMode::Fuji(fd)) => {
+                        let o = crate::lens::undistort_fuji_bgra(w, h, &bgra, fd);
+                        (w as u32, h as u32, o)
+                    }
+                    _ => (w as u32, h as u32, bgra),
+                }
+            };
+            // 第一档：Bayer 机型——LibRaw 解 CFA + ART rcd + ART 色彩链。
+            let bayer_result = crate::art::cam_for(&make, &model).and_then(|cam| {
+                let (planes, w, h, wb) = crate::libraw::develop_planes(path).ok()?;
+                let sat = [1.0f32, 1.0, 1.0];
+                crate::art::render(path, cam, wb, sat, &planes, w, h)
+                    .map(|bgra| (w, h, bgra))
+            });
+            if let Some((w, h, bgra)) = bayer_result {
+                art_mark(path, true);
+                return Some(apply_libraw_dist(w, h, bgra));
+            }
+            // 第二档：X-Trans / 其他——LibRaw 自带完整链（含 xtrans 去马赛克）。
+            if let Ok((w, h, bgra)) = crate::libraw::develop_bgra_full(path) {
+                dcp_mark(path, false);
+                art_mark(path, false);
+                return Some(apply_libraw_dist(w, h, bgra));
             }
         }
         let raw = match rawler::decode_file(path) {
