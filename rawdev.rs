@@ -294,6 +294,40 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
             // 后面 align_look 的 ±96 限幅根本压不回来。固定 0..1。
             return intermediate_to_bgra(inter, path, false, Some((0.0, 1.0)), None);
         }
+        // 路线 A：LibRaw 解码 + ART rcd 去马赛克 + ART 色彩链（完全照搬 ART）。
+        // 用 XSEE_LIBRAW 打开；机型常量命中时走它，未命中回退 rawler。
+        if std::env::var_os("XSEE_LIBRAW").is_some() {
+            let (make, model) = crate::libraw::make_model(path);
+            if let Some(cam) = crate::art::cam_for(&make, &model) {
+                if let Ok((planes, w, h, wb)) = crate::libraw::develop_planes(path) {
+                    // sat_our 在 C++ 色彩链里不参与（wb 有效时直接用 as-shot），
+                    // 传白电平跨度兜底即可。
+                    let sat = [1.0f32, 1.0, 1.0];
+                    if let Some(bgra) = crate::art::render(path, cam, wb, sat, &planes, w, h) {
+                        art_mark(path, true);
+                        if std::env::var_os("XSEE_NO_DISTORT").is_none() {
+                            if let Some(sd) = crate::lens::sony_distortion(&model) {
+                                distortion = Some(crate::lens::DistMode::Sony(sd));
+                            } else if let Some(fd) = crate::lens::fuji_distortion(&model) {
+                                distortion = Some(crate::lens::DistMode::Fuji(fd));
+                            }
+                        }
+                        let dm = distortion;
+                        return Some(match dm {
+                            Some(crate::lens::DistMode::Sony(sd)) => {
+                                let o = crate::lens::undistort_sony_bgra(w, h, &bgra, sd, sd.fill);
+                                (w as u32, h as u32, o)
+                            }
+                            Some(crate::lens::DistMode::Fuji(fd)) => {
+                                let o = crate::lens::undistort_fuji_bgra(w, h, &bgra, fd);
+                                (w as u32, h as u32, o)
+                            }
+                            _ => (w as u32, h as u32, bgra),
+                        });
+                    }
+                }
+            }
+        }
         let raw = match rawler::decode_file(path) {
             Ok(r) => r,
             Err(e) => {

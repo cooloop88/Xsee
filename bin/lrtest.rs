@@ -25,6 +25,19 @@ fn main() {
             if let Some(d) = &c.data_f32 {
                 println!("f32 samples: {:?}", &d[..d.len().min(8)]);
             }
+            // ART rcd 去马赛克验证
+            match xsee_host::libraw::rcd_demosaic(&c) {
+                Ok((r, g, b)) => {
+                    let y = c.top_margin + c.height / 2;
+                    let x = c.left_margin + c.width / 2;
+                    let idx = y * c.raw_width + x;
+                    let mx = r.iter().copied().fold(0f32, f32::max);
+                    println!("rcd OK: center RGB=({:.1},{:.1},{:.1}) max_r={:.0} samples r={:?} g={:?} b={:?}",
+                        r[idx], g[idx], b[idx], mx,
+                        &r[idx..(idx+3).min(r.len())], &g[idx..(idx+3).min(g.len())], &b[idx..(idx+3).min(b.len())]);
+                }
+                Err(e) => println!("rcd skip: {}", e),
+            }
         }
         Err(e) => eprintln!("decode error: {}", e),
     }

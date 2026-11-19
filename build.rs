@@ -99,12 +99,16 @@ fn build_libraw() {
         .filter(|l| !l.trim().is_empty())
         .map(PathBuf::from)
         .collect();
-    // C ABI 桥接层，和 LibRaw 一起编进同一个静态库。
-    let bridge = manifest.join("third_party/libraw_bridge/libraw_bridge.cpp");
-    if bridge.is_file() {
-        files.push(bridge);
+    // C ABI 桥接层 + ART rcd 去马赛克，和 LibRaw 一起编进同一个静态库。
+    let bridge_dir = manifest.join("third_party/libraw_bridge");
+    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp"] {
+        let p = bridge_dir.join(name);
+        if p.is_file() {
+            files.push(p);
+        }
     }
     println!("cargo:rerun-if-changed={}", list_file.display());
+    println!("cargo:rerun-if-changed={}", bridge_dir.display());
     println!("cargo:warning=LibRaw: compiling {} cpp files", files.len());
     let mut b = cc::Build::new();
     b.cpp(true)
@@ -117,7 +121,8 @@ fn build_libraw() {
         .warnings(false)
         .flag_if_supported("/W0")
         .flag_if_supported("/EHsc")
-        .flag_if_supported("/MP");
+        .flag_if_supported("/MP")
+        .flag_if_supported("/utf-8");
     for f in &files {
         b.file(f);
     }

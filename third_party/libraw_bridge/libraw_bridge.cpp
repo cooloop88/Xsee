@@ -12,7 +12,9 @@ typedef struct {
     int width, height;
     int colors;
     unsigned maximum;
-    unsigned filters;       // LibRaw CFA bitfield (Rust implements FC macro)
+    unsigned black;
+    float cam_mul[4];       // as-shot white balance (green ~= 1)
+    unsigned filters;       // LibRaw CFA bitfield
     char xtrans[6][6];      // X-Trans cameras
     unsigned short *raw_image; // malloc'd, caller frees via lr_image_free
     int is_float;           // 1 = float_image, 0 = ushort raw_image
@@ -29,6 +31,8 @@ static int lr_copy(LibRaw &p, LRImage *out) {
     out->height = p.imgdata.sizes.height;
     out->colors = p.imgdata.idata.colors;
     out->maximum = p.imgdata.color.maximum;
+    out->black = p.imgdata.color.black;
+    for (int i = 0; i < 4; ++i) out->cam_mul[i] = p.imgdata.color.cam_mul[i];
     out->filters = p.imgdata.idata.filters;
     std::memcpy(out->xtrans, p.imgdata.idata.xtrans, sizeof(out->xtrans));
 

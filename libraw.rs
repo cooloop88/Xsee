@@ -15,6 +15,8 @@ pub struct LRImage {
     pub height: i32,
     pub colors: i32,
     pub maximum: u32,
+    pub black: u32,
+    pub cam_mul: [f32; 4],
     pub filters: u32,
     pub xtrans: [[i8; 6]; 6],
     pub raw_image: *mut u16,
@@ -34,6 +36,32 @@ unsafe extern "C" {
     fn lr_image_free(img: *mut LRImage);
     fn lr_strerror(code: i32) -> *const c_char;
     fn lr_make_model(path: *const c_char, make: *mut c_char, make_len: i32, model: *mut c_char, model_len: i32);
+    // ART rcd 去马赛克（artalgo_rcd_demosaic in rcd_demosaic.cpp）
+    fn artalgo_rcd_demosaic(w: i32, h: i32, raw: *mut f32, filters: u32,
+                            out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
+}
+
+/// 对 LibRaw 解出的 CFA 做 ART rcd 去马赛克，返回三通道（0..65535 域）。
+/// 只支持三色 Bayer（filters 有值）；X-Trans / 四色返回 Err。
+pub fn rcd_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    if c.filters == 0 {
+        return Err("无 CFA filters（非 Bayer）".into());
+    }
+    let (w, h) = (c.raw_width, c.raw_height);
+    let n = w * h;
+    // 把 u16 CFA 转成 0..65535 域的 float（ART rawData 就是这个域）。
+    let mut raw: Vec<f32> = match &c.data_u16 {
+        Some(d) => d.iter().map(|&v| v as f32).collect(),
+        None => return Err("float CFA 暂不支持 rcd".into()),
+    };
+    let mut r = vec![0f32; n];
+    let mut g = vec![0f32; n];
+    let mut b = vec![0f32; n];
+    unsafe {
+        artalgo_rcd_demosaic(w as i32, h as i32, raw.as_mut_ptr(), c.filters,
+                             r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
+    }
+    Ok((r, g, b))
 }
 
 /// 解码出的 raw CFA（Rust 自有内存）。
@@ -46,6 +74,8 @@ pub struct RawCfa {
     pub height: usize,
     pub colors: usize,
     pub maximum: u32,
+    pub black: u32,
+    pub cam_mul: [f32; 4],
     pub filters: u32,
     pub xtrans: [[i8; 6]; 6],
     /// u16 CFA（is_float=0）或 f32 线性化后的值（is_float=1）
@@ -77,7 +107,7 @@ unsafe fn copy_out(mut img: LRImage) -> Result<RawCfa, String> {
         None
     };
     if data_u16.is_none() && data_f32.is_none() {
-        lr_image_free(&mut img);
+        unsafe { lr_image_free(&mut img); }
         return Err("LibRaw 没有输出 CFA 数据".into());
     }
     let out = RawCfa {
@@ -89,12 +119,14 @@ unsafe fn copy_out(mut img: LRImage) -> Result<RawCfa, String> {
         height: img.height as usize,
         colors: img.colors as usize,
         maximum: img.maximum,
+        black: img.black,
+        cam_mul: img.cam_mul,
         filters: img.filters,
         xtrans: img.xtrans,
         data_u16,
         data_f32,
     };
-    lr_image_free(&mut img);
+    unsafe { lr_image_free(&mut img); }
     Ok(out)
 }
 
@@ -119,6 +151,40 @@ pub fn decode_buffer(buf: &[u8]) -> Result<RawCfa, String> {
     unsafe { copy_out(img) }
 }
 
+/// 完整解码→rcd→归一，产出可直接喂 art::render 的 planes（0..1 sensor 域）和 as-shot WB。
+/// 返回 (planes, width, height, wb_green_normalized)。
+pub fn develop_planes(path: &str) -> Result<(Vec<[f32; 3]>, usize, usize, [f32; 3]), String> {
+    let c = decode_file(path)?;
+    // X-Trans（Fuji）filters < 1000，rcd 只支持 Bayer；回退 rawler 的 xtrans 去马赛克。
+    if c.filters < 1000 {
+        return Err("X-Trans 非 Bayer，回退 rawler".into());
+    }
+    let (r, g, b) = rcd_demosaic(&c)?;
+    let rw = c.raw_width;
+    // 减黑、按 (white-black) 归一到 0..1（ART sensor 归一域），并裁到 active area
+    let black = c.black as f32;
+    let span = (c.maximum as f32 - black).max(1.0);
+    let x0 = c.left_margin;
+    let y0 = c.top_margin;
+    let w = c.width.min(rw.saturating_sub(x0));
+    let h = c.height.min(c.raw_height.saturating_sub(y0));
+    let mut planes = vec![[0f32; 3]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y + y0) * rw + (x + x0);
+            planes[y * w + x] = [
+                ((r[i] - black) / span).max(0.0),
+                ((g[i] - black) / span).max(0.0),
+                ((b[i] - black) / span).max(0.0),
+            ];
+        }
+    }
+    // as-shot WB：cam_mul 归一绿（LibRaw cam_mul 通常已是 green≈1，这里强制归一）
+    let gm = c.cam_mul[1].max(1e-6);
+    let wb = [c.cam_mul[0] / gm, 1.0, c.cam_mul[2] / gm];
+    Ok((planes, w, h, wb))
+}
+
 pub fn make_model(path: &str) -> (String, String) {
     let cpath = match std::ffi::CString::new(path) { Ok(p) => p, Err(_) => return (String::new(), String::new()) };
     let mut make = [0i8; 128];
@@ -131,5 +197,6 @@ pub fn make_model(path: &str) -> (String, String) {
 /// LibRaw FC 宏：从 filters 位域解出 (row,col) 的颜色索引（0=R,1=G,2=B）。
 #[inline]
 pub fn fc(filters: u32, row: i32, col: i32) -> usize {
-    ((filters >> ((((row << 1) & 14) + (col & 3)) << 1)) & 3) as usize
+    let v = (filters >> ((((row << 1) & 14) | (col & 1)) << 1)) & 3;
+    if v == 3 { 1 } else { v as usize } // LibRaw 颜色 3 = 第二绿，映射成绿
 }
