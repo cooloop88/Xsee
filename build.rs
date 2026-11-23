@@ -73,7 +73,9 @@ fn build_artalgo() {
         .file(&src)
         .warnings(false)
         .flag_if_supported("/W0")
-        .flag_if_supported("/EHsc");
+        .flag_if_supported("/EHsc")
+        // ART 算子的 OpenMP 行并行（stage_ops2 里 23 个 pragma 在此之前是死的）
+        .flag_if_supported("/openmp");
     b.compile("artalgo");
     println!("cargo:rerun-if-changed={}", root.display());
 }
@@ -101,7 +103,7 @@ fn build_libraw() {
         .collect();
     // C ABI 桥接层 + ART rcd 去马赛克，和 LibRaw 一起编进同一个静态库。
     let bridge_dir = manifest.join("third_party/libraw_bridge");
-    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp", "xtrans_demosaic.cc", "histmatch.cpp"] {
+    for name in ["libraw_bridge.cpp", "rcd_demosaic.cpp", "xtrans_demosaic.cc", "histmatch.cpp", "sharpen.cpp", "ca_correct.cpp", "lens_exif.cpp", "preprocess.cpp", "badpixels.cpp", "stage_ops.cpp", "stage_ops2.cpp"] {
         let p = bridge_dir.join(name);
         if p.is_file() {
             files.push(p);
@@ -123,7 +125,10 @@ fn build_libraw() {
         .flag_if_supported("/EHsc")
         .flag_if_supported("/MP")
         .flag_if_supported("/utf-8")
-        .flag_if_supported("/std:c++17");
+        .flag_if_supported("/std:c++17")
+        // stage_ops / stage_ops2 算子的 OpenMP（NLMeans/fattal/detail_mask 已带
+        // pragma，此前没开 flag 全在单线程跑）
+        .flag_if_supported("/openmp");
     for f in &files {
         b.file(f);
     }

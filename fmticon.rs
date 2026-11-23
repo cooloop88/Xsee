@@ -196,8 +196,13 @@ unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, small: 
     let u = sz as f64 / 24.0;
     let label = FMTS[idx].label;
     if !small {
-        // 1.6 是 24 网格里的笔宽，stroke_svg 会按 u 一起缩放。
-        crate::glyphs::stroke_svg(hdc, x, y, u, ink, 1.6, LUCIDE_FILE);
+        // 页框也跟着图标库走（file 槽），主题缺这枚才用内置那支折角页。
+        if let Some(g) = crate::glyphs::icon_named("file") {
+            crate::glyphs::paint(hdc, g, x, y, sz, ink, 0);
+        } else {
+            // 1.6 是 24 网格里的笔宽，stroke_svg 会按 u 一起缩放。
+            crate::glyphs::stroke_svg(hdc, x, y, u, ink, 1.6, LUCIDE_FILE);
+        }
     }
     // em24 = 字号（24 网格），pad = 左右留白，cy = 缩写墨迹中心高度。
     // 有页的档把字压到 15.4，正好落在折角下方；纯字标档回到整格中心。

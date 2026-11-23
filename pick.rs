@@ -1862,6 +1862,7 @@ fn txt_mid(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT) {
 unsafe fn icon_button(
     hdc: HDC,
     rect: RECT,
+    name: &str,
     path: &str,
     w: f64,
     skin: &Skin,
@@ -1887,6 +1888,13 @@ unsafe fn icon_button(
     let u = sz as f64 / 24.0;
     let x = (rect.left + rect.right) / 2 - (12.0 * u) as i32;
     let y = (rect.top + rect.bottom) / 2 - (12.0 * u) as i32;
+    if let Some(g) = crate::glyphs::icon_named(name) {
+        crate::glyphs::paint(hdc, g, x, y, sz, ink, bg);
+        return State {
+            hover: hov,
+            ..State::default()
+        };
+    }
     glyphs::stroke_svg(hdc, x, y, u, ink, w, path);
     State {
         hover: hov,
@@ -1894,11 +1902,15 @@ unsafe fn icon_button(
     }
 }
 
-/// 文件夹那一枚：实心两笔，颜色钉死在主题色本体（不跟图标主题走）。
+/// 文件夹那一枚：主题里写了 `dlg-folder` 就用主题那枚，没有才用下面这两笔。
 unsafe fn folder_icon(hdc: HDC, x: i32, y: i32, sz: i32, skin: &Skin) {
-    let u = sz as f64 / 24.0;
     let col = skin.accent(AccentRole::Base);
     let bg = skin.surface(Surface::Field);
+    if let Some(g) = crate::glyphs::icon_named("dlg-folder") {
+        crate::glyphs::paint(hdc, g, x, y, sz, col, bg);
+        return;
+    }
+    let u = sz as f64 / 24.0;
     glyphs::fill_svg(
         hdc,
         x,
@@ -1922,9 +1934,13 @@ unsafe fn folder_icon(hdc: HDC, x: i32, y: i32, sz: i32, skin: &Skin) {
 }
 
 unsafe fn drive_icon(hdc: HDC, x: i32, y: i32, sz: i32, skin: &Skin) {
-    let u = sz as f64 / 24.0;
     let col = skin.icon(IconRole::Default);
     let bg = skin.surface(Surface::Field);
+    if let Some(g) = crate::glyphs::icon_named("dlg-drive") {
+        crate::glyphs::paint(hdc, g, x, y, sz, col, bg);
+        return;
+    }
+    let u = sz as f64 / 24.0;
     glyphs::fill_svg(
         hdc,
         x,
@@ -1951,8 +1967,12 @@ unsafe fn file_icon(hdc: HDC, r: &RECT, name: &str, skin: &Skin, dir: &str) {
     if sysicon::draw(hdc, &path, r.left, r.top, sz, bg) {
         return;
     }
-    let u = sz as f64 / 24.0;
     let col = skin.icon(IconRole::Default);
+    if let Some(g) = crate::glyphs::icon_named("dlg-file") {
+        crate::glyphs::paint(hdc, g, r.left, r.top, sz, col, bg);
+        return;
+    }
+    let u = sz as f64 / 24.0;
     glyphs::fill_svg(hdc, r.left, r.top, u, col, bg, 0.35, "M6 3h8l4 4v14H6z");
     glyphs::stroke_svg(hdc, r.left, r.top, u, col, 1.6, "M14 3v4h4");
 }
@@ -1987,6 +2007,7 @@ unsafe fn paint_file(
     icon_button(
         hdc,
         up,
+        "dlg-up",
         "M12 5.1 6.5 10.9h3.15v5.6h4.7v-5.6H17.5z M5.8 19.7h12.4",
         1.6,
         skin,
@@ -1994,7 +2015,7 @@ unsafe fn paint_file(
         pt,
     );
     ui.push_hit((ID_UP, up));
-    icon_button(hdc, newdir, "M12 6v12M6 12h12", 1.7, skin, k, pt);
+    icon_button(hdc, newdir, "dlg-newdir", "M12 6v12M6 12h12", 1.7, skin, k, pt);
     ui.push_hit((ID_NEWDIR, newdir));
     let path_r = RECT {
         left: up.right + gap,

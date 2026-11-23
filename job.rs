@@ -1336,22 +1336,37 @@ fn bgra_to_box(sw: u32, sh: u32, bgra: &[u8], bw: u32, bh: u32) -> Option<(u32, 
     }
 }
 
-/// 查看档（非全屏）的 RAW 预览：**档里有预览就用，永远不显影**。
-/// 2026-11-16 用户定：普通查看一律显示档内预览，真解析只在「中键全屏」那一档做。
-/// 预览被放大到 1:1 是上采样——这是明知的取舍，换来的是「双击就到、色调永远一致」。
+/// 看图线（查看档与全屏档）的 RAW 预览：**档里有预览就用，不解全幅**。
+/// 2026-11-20 用户改定：两档同一口径，读不到预览（没有 / 过小 / 不代表原图）
+/// 才按屏幕盒子解码；预览被放大到 1:1 是上采样——明知取舍，换来「秒到、色调一致」。
 ///
 /// 只有两处让路，都不是"嫌它小"：
 /// ① `bw/bh == 0`（按原尺寸出图，编码/导出那条线）：要的是真 RAW 数据，必须显影；
 /// ② 这份预览根本不是原图那幅画（彩条/图标级，`preview_represents_raw` 判否）：
 ///    宁可显影，也不能把别的图当这张显示。
+/// 档内预览小到撑不起屏幕框就别用它——放大到窗口是一片糊（OM-5 这类档里
+/// 只塞了 160×120 的预览）。判据只比**屏幕框**，不掺原图尺寸：预览源长边
+/// 不到框长边一半（即放大超过 2 倍）就回落真解码。放在 `raw_dev_on` 之后，
+/// 真解码关着时预览仍是唯一来源，不能拦。
+fn preview_too_small(src_max: u32, bw: u32, bh: u32) -> bool {
+    if bw == 0 || bh == 0 {
+        return false;
+    }
+    src_max.saturating_mul(2) < bw.max(bh)
+}
+
 fn preview_view(path: &str, bw: u32, bh: u32) -> Option<View> {
     if bw == 0 || bh == 0 {
         return None;
     }
-    let (v, _src_max) = embedded_view_sized(path, bw, bh)?;
+    let (v, src_max) = embedded_view_sized(path, bw, bh)?;
     if !raw_dev_on() {
         // 真解码关着：预览就是唯一来源，彩条也照显示（否则整张空白）
         return Some(v);
+    }
+    // 小预览撑不起屏幕框：回落真解码（按屏幕尺寸出图，不解全幅）。
+    if preview_too_small(src_max, bw, bh) {
+        return None;
     }
     // 比例判据吃的是**预览自己的宽高**（`v.w/v.h` 就是预览的等比尺寸，
     // 只有缩小时会差一两像素，4% 的容差足够）。
@@ -1361,8 +1376,8 @@ fn preview_view(path: &str, bw: u32, bh: u32) -> Option<View> {
     Some(v)
 }
 
-/// 这条线是**唯一真解析 RAW 的地方**（只有「中键全屏」那一档会走到它）：
-/// 显影出全幅像素、按屏幕盒子缩好，摆正在这里做一次。nw/nh 必须跟 `open_size`
+/// 这条线是真解析 RAW 的地方（看图线读不到预览时才走，编辑/编码一律走）：
+/// 显影出像素、按屏幕盒子缩好，摆正在这里做一次。nw/nh 必须跟 `open_size`
 /// 同源（头里嗅的尺寸摆正口径），不能用显影输出那对——rawler 的 Best 裁切会比
 /// 头尺寸少几个像素，屏幕档的键两边各算各的就差一像素，档永远存不进也读不出。
 /// 显影中途先交低清 View 给 `emit`（摆正、口径与正片完全一致，粗帧和正片连
@@ -1498,12 +1513,13 @@ pub fn wic_size(path: &str) -> Result<(u32, u32)> {
 /// 看图用：按显示口径出图（RAW 预览优先、显影补位，见 [`decode_view_mode_emit`]）。
 /// bw/bh 传 0 表示按原图尺寸出图。
 pub fn decode_view(path: &str, bw: u32, bh: u32) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, false, &mut |_| {})
+    decode_view_mode_emit(path, bw, bh, None, false, false, &mut |_| {})
 }
 
-/// 同 [`decode_view`]，RAW 显影中途先交低清 View 给 `emit`（同一张脸，见
-/// [`rawler_view_emit`]）。非 RAW 的图 emit 不会被调用。force_raw=全屏/编辑
-/// 这类必须真显影的场合（显影观感已向预览标定，见 rawdev::align_look）。
+/// 同 [`decode_view`]，RAW 真解码中途先交低清 View 给 `emit`（同一张脸，见
+/// [`rawler_view_emit`]）。非 RAW 的图 emit 不会被调用。
+/// force_raw=true 表示跳过预览强制显影——看图线（含全屏）一律传 false，
+/// 只有编辑/编码与测速工具用它（那几处要真 RAW 数据，见 rawdev::align_look）。
 pub fn decode_view_emit(
     path: &str,
     bw: u32,
@@ -1511,13 +1527,13 @@ pub fn decode_view_emit(
     force_raw: bool,
     emit: &mut dyn FnMut(View),
 ) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, force_raw, emit)
+    decode_view_mode_emit(path, bw, bh, None, force_raw, false, emit)
 }
 
 /// 强制真显影出图（编辑/编码这条线）：RAW 一律显影（bw/bh=0 按原尺寸），
 /// 显影不出回落普通口径（预览）。给"要真 RAW 数据"的场合用。
 pub fn decode_view_raw(path: &str, bw: u32, bh: u32) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, true, &mut |_| {})
+    decode_view_mode_emit(path, bw, bh, None, true, false, &mut |_| {})
 }
 
 /// JPEG 的 DCT 降档：扫描数据照样整份读，但 IDCT 只做 1/2、1/4、1/8 里的一档。
@@ -1590,14 +1606,23 @@ pub fn decode_tier(path: &str, bw: u32, bh: u32) -> Option<View> {
     Some(View { w, h, nw, nh, px })
 }
 
-/// 同上，但可以指定缩放插值模式。
+/// 同 [`decode_view`]，可以指定缩放插值模式。
 pub fn decode_view_mode(
     path: &str,
     bw: u32,
     bh: u32,
     mode: Option<WICBitmapInterpolationMode>,
 ) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, mode, false, &mut |_| {})
+    decode_view_mode_emit(path, bw, bh, mode, false, false, &mut |_| {})
+}
+
+/// 看图线专用（2026-11-22 用户定）：没有可用预览的 RAW 一律半尺寸解码求快。
+/// 走到真显影那一步时盒子钳到原图一半，显影层见两轴都要缩一半以上就自动走
+/// 合桶半尺寸去马赛克（`rawdev::develop_bgra_core` 的 half 判据）。
+/// 有可用预览照旧走预览；编辑/编码（[`decode_view_raw`]）与工具（[`decode_view`]）
+/// 不受影响，仍按要的尺寸出图。放大态超过半分辨率的上采样发虚是接受的取舍。
+pub fn decode_view_fast(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(View)) -> Result<View> {
+    decode_view_mode_emit(path, bw, bh, None, false, true, emit)
 }
 
 /// 同 [`decode_view_mode`]，RAW 显影中途先交低清 View 给 `emit`。
@@ -1607,20 +1632,47 @@ pub fn decode_view_mode_emit(
     bh: u32,
     mode: Option<WICBitmapInterpolationMode>,
     force_raw: bool,
+    half: bool,
     emit: &mut dyn FnMut(View),
 ) -> Result<View> {
     if preview::is_raw(path) {
-        // RAW 显示口径定稿（2026-11-16 用户拍板，取代前几版）：
-        // ① **普通查看只用档内预览**，不问大小、不换帧、永不显影——双击进来多快就是多快；
-        // ② **只有中键全屏（`force_raw`）才真解析 RAW**，那条路上显影观感向预览看齐
-        //    （`calibrate_to_preview` + `display_finish`）；
-        // ③ 例外两处：编码/导出要原尺寸真数据（bw/bh=0）、档里没有预览段
-        //    （老 Canon CRW）或预览是别的画（彩条）——这几处显影补位。
+        // RAW 显示口径（2026-11-20 用户改定，取代 11-16 那版）：
+        // ① **看图一律预览优先**——查看档与全屏档同一口径：有档内预览就显示预览，
+        //    不问大小、不换帧、不解全幅，双击/中键进来都是多快就是多快；
+        // ② **读不到预览才解码**：没有预览段（老 Canon CRW）、预览过小撑不起
+        //    屏幕框、预览不是这幅画（彩条）——这几处才按 bw/bh 屏幕盒子解码，
+        //    不解原图全幅；显影观感向预览看齐（align_look + display_finish）。
+        // ③ **真解析全幅只在编辑/编码窗口**：decode_view_raw 传 force_raw=true、
+        //    bw/bh=0，要的就是原尺寸真数据；测速工具也走这条口径。
         if !force_raw {
             if let Some(v) = preview_view(path, bw, bh) {
                 return Ok(v);
             }
         }
+        // 走到这说明预览没接住（没有 / 过小 / 不是这幅画）：看图线（half=true）
+        // 把盒子钳到原图一半再显影，合桶去马赛克只算四分之一的像素。
+        // bw/bh 传 0（按原尺寸）同样钳。原图不到 800 万像素的显影本来就快
+        // （同 screen.rs 的不值得存线），钳半只白丢清晰度，不钳。
+        // 编辑/编码（force_raw）不经过这里。
+        let (bw, bh) = if half && !force_raw {
+            match open_size(path) {
+                Ok((nw, nh)) => {
+                    if nw as u64 * nh as u64 >= 8_000_000 {
+                        let (hw, hh) = ((nw / 2).max(1), (nh / 2).max(1));
+                        if bw == 0 || bh == 0 || bw.max(bh) > hw.max(hh) {
+                            (hw, hh)
+                        } else {
+                            (bw, bh)
+                        }
+                    } else {
+                        (bw, bh)
+                    }
+                }
+                Err(_) => (bw, bh),
+            }
+        } else {
+            (bw, bh)
+        };
         if let Some(v) = rawler_view_emit(path, bw, bh, emit) {
             return Ok(v);
         }
@@ -1845,6 +1897,20 @@ fn image_lib_view(path: &str, bw: u32, bh: u32) -> Option<View> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 小预览判据：预览源长边不到屏幕框一半就回落真解码。只比屏幕框，不掺原图尺寸。
+    #[test]
+    fn preview_too_small_half_screen_box() {
+        // OM-5 这张：预览 160，屏幕框 1920×1080 → 160*2=320 < 1920 → 回落
+        assert!(preview_too_small(160, 1920, 1080));
+        // 正常预览 1600×1200（长边 1600）对 1920 框：3200 >= 1920 → 用预览
+        assert!(!preview_too_small(1600, 1920, 1080));
+        // 恰好一半 = 960：不回落（严格小于才算小）
+        assert!(!preview_too_small(960, 1920, 1080));
+        assert!(preview_too_small(959, 1920, 1080));
+        // 框 0（调用方要求全幅）→ 不回落，交给别的判据
+        assert!(!preview_too_small(160, 0, 0));
+    }
 
     /// 现编一张 400×300 的 JPEG（不带 EXIF）。
     fn jpg_plain() -> Vec<u8> {

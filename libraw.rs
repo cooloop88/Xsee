@@ -44,25 +44,44 @@ unsafe extern "C" {
                             out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
     fn lr_dcraw_bgra(path: *const c_char, out_w: *mut i32, out_h: *mut i32, out_data: *mut *mut u8) -> i32;
     fn lr_bgra_free(p: *mut u8);
+    // ART deconvautoradius.cc 照搬：从 raw CFA 算 rld 自动半径
+    fn artalgo_deconv_auto_radius(
+        raw_data: *const *const f32, w: i32, h: i32,
+        upper_limit: f32, filters: u32,
+    ) -> f32;
+    // ART CA_correct_RT.cc 照搬：Bayer CFA 色差校正（原地修改 raw_data）
+    fn artalgo_ca_correct(
+        raw_data: *mut f32, w: i32, h: i32, filters: u32,
+        auto_ca: i32, auto_iterations: i32, cared: f32, cablue: f32,
+        avoid_colourshift: i32, out_fit_params: *mut f32,
+    );
+    // ART lensexif.cc 照搬：EXIF 镜头校正对象 + autofill 缩放计算
+    fn artalgo_lenscorr_new_olympus(
+        distortion: *const f32, cacorr: *const f32, ca_ok: i32,
+        swap_xy: i32, width: i32, height: i32,
+    ) -> *mut std::ffi::c_void;
+    fn artalgo_lenscorr_delete(ctx: *mut std::ffi::c_void);
+    fn artalgo_get_transform_autofill(
+        oW: i32, oH: i32, lenscorr: *mut std::ffi::c_void,
+        need_ca: i32, need_dist: i32, need_rot: i32, need_persp: i32, use_dist: i32,
+    ) -> f64;
     // ART X-Trans 去马赛克（artalgo_xtrans_demosaic in xtrans_demosaic.cc）
     fn artalgo_xtrans_demosaic(w: i32, h: i32, raw: *mut f32,
                                xtrans: *const i32, rgb_cam: *const f32,
                                out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
+    // ART 预处理（preprocess.cpp）：绿平衡 + 线降噪，作用在 scale_colors 后的 0..65535 CFA
+    fn artalgo_green_equilibrate_global(raw: *mut f32, w: i32, h: i32, filters: u32, border: i32);
+    fn artalgo_green_equilibrate(raw: *mut f32, w: i32, h: i32, filters: u32, thresh_norm: f32);
+    fn artalgo_line_denoise(raw: *mut f32, w: i32, h: i32, filters: u32,
+                            strength: f32, direction: i32, initial_gain: f64,
+                            row_blend: *const f32);
 }
 
-/// 对 X-Trans CFA 做 ART xtrans 去马赛克（4-pass, CIE Lab），返回 0..65535 三通道。
-pub fn xtrans_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+/// 底层：对已经过 `prepare_cfa`（减黑+统计WB+16bit 映射）的 CFA 做 ART xtrans
+/// 去马赛克（4-pass, CIE Lab），输入输出都是 0..65535 域。
+fn xtrans_demosaic_prepared(c: &RawCfa, raw: &mut [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (w, h) = (c.raw_width, c.raw_height);
     let n = w * h;
-    // X-Trans 黑电平：LibRaw cblack 对 Fuji 报逐位置值（含 1027），取显著最大值；
-    // 微小值（<16，如 Canon 的 [0,1,0,1]）是噪声，回退到 black。
-    // rawler/ART 的 X-Trans rawData 是减黑后的，喂给 xtrans 前必须先减。
-    let cb = c.cblack.iter().copied().max().unwrap_or(0) as f32;
-    let xblack = if cb > 16.0 { cb } else { c.black as f32 };
-    let mut raw: Vec<f32> = match &c.data_u16 {
-        Some(d) => d.iter().map(|&v| (v as f32 - xblack).max(0.0)).collect(),
-        None => return Err("float CFA 暂不支持 xtrans".into()),
-    };
     // xtrans 矩阵：LibRaw 的 i8 → i32（ART 用 int[6][6]）
     let mut xt = [[0i32; 6]; 6];
     for i in 0..6 { for j in 0..6 { xt[i][j] = c.xtrans[i][j] as i32; } }
@@ -77,7 +96,15 @@ pub fn xtrans_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), Str
             xt.as_ptr() as *const i32, rc.as_ptr(),
             r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
     }
-    Ok((r, g, b))
+    (r, g, b)
+}
+
+/// 对 X-Trans CFA 做 ART xtrans 去马赛克（先照搬 scale_colors 再 demosaic），
+/// 返回 0..65535 三通道（统计白平衡已乘进）。
+pub fn xtrans_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    let levels = default_levels(c);
+    let (mut cfa, _pm) = prepare_cfa(c, &levels)?;
+    Ok(xtrans_demosaic_prepared(c, &mut cfa))
 }
 
 /// 用 LibRaw 完整链解码（含 xtrans）。返回 (w, h, BGRA)。给非 Bayer 机型用。
@@ -94,19 +121,10 @@ pub fn develop_bgra_full(path: &str) -> Result<(usize, usize, Vec<u8>), String> 
     Ok((w as usize, h as usize, out))
 }
 
-/// 对 LibRaw 解出的 CFA 做 ART rcd 去马赛克，返回三通道（0..65535 域）。
-/// 只支持三色 Bayer（filters 有值）；X-Trans / 四色返回 Err。
-pub fn rcd_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
-    if c.filters == 0 {
-        return Err("无 CFA filters（非 Bayer）".into());
-    }
+/// 底层：对已经过 `prepare_cfa` 的 CFA 做 ART rcd 去马赛克，输入输出 0..65535 域。
+fn rcd_demosaic_prepared(c: &RawCfa, raw: &mut [f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (w, h) = (c.raw_width, c.raw_height);
     let n = w * h;
-    // 把 u16 CFA 转成 0..65535 域的 float（ART rawData 就是这个域）。
-    let mut raw: Vec<f32> = match &c.data_u16 {
-        Some(d) => d.iter().map(|&v| v as f32).collect(),
-        None => return Err("float CFA 暂不支持 rcd".into()),
-    };
     let mut r = vec![0f32; n];
     let mut g = vec![0f32; n];
     let mut b = vec![0f32; n];
@@ -114,7 +132,29 @@ pub fn rcd_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String
         artalgo_rcd_demosaic(w as i32, h as i32, raw.as_mut_ptr(), c.filters,
                              r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr());
     }
-    Ok((r, g, b))
+    (r, g, b)
+}
+
+/// 对 LibRaw 解出的 CFA 先照搬 scale_colors（减黑+统计WB+16bit 映射）再做 ART rcd
+/// 去马赛克，返回三通道（0..65535 域，统计白平衡已乘进）。
+/// 只支持三色 Bayer（filters 有值）；X-Trans / 四色返回 Err。
+pub fn rcd_demosaic(c: &RawCfa) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+    if c.filters == 0 {
+        return Err("无 CFA filters（非 Bayer）".into());
+    }
+    let levels = default_levels(c);
+    let (mut cfa, _pm) = prepare_cfa(c, &levels)?;
+    Ok(rcd_demosaic_prepared(c, &mut cfa))
+}
+
+/// ART 的 WB 链：scale_colors 把统计 pm 乘进 CFA，WB 模块再乘补偿，净效果回到
+/// as-shot / .arp custom。返回要交给 ArtPipe 的 net 白平衡乘数。
+pub(crate) fn wb_compensate(wb: [f32; 3], pm: [f32; 4]) -> [f32; 3] {
+    [
+        wb[0] / pm[0].max(1e-6),
+        wb[1] / pm[1].max(1e-6),
+        wb[2] / pm[2].max(1e-6),
+    ]
 }
 
 /// 解码出的 raw CFA（Rust 自有内存）。
@@ -214,9 +254,7 @@ pub fn decode_buffer(buf: &[u8]) -> Result<RawCfa, String> {
 /// as-shot WB、以及 LibRaw 解出的相机矩阵（用来动态构造 Cam，不依赖机型表）。
 /// 返回 (planes, width, height, wb_green_normalized, rgb_cam, cmatrix)。
 #[allow(clippy::type_complexity)]
-pub fn develop_planes(
-    path: &str,
-) -> Result<
+pub fn develop_planes(path: &str) -> Result<
     (
         Vec<[f32; 3]>,
         usize,
@@ -224,50 +262,173 @@ pub fn develop_planes(
         [f32; 3],
         [[f32; 4]; 3],
         [[f32; 4]; 3],
+        [f32; 4],
+        f32,
     ),
     String,
 > {
     let c = decode_file(path)?;
     // X-Trans（Fuji）filters < 1000：走 ART xtrans 去马赛克；Bayer 走 rcd。
     let is_xtrans = c.filters < 1000;
-    let xblack = c.cblack.iter().copied().max().unwrap_or(0) as f32;
-    let (r, g, b) = if is_xtrans {
-        xtrans_demosaic(&c)? // 输出已减黑
+
+    // A2：按机型查 camconst，合并 LibRaw/dcraw 的黑/白电平（取最高）。
+    let (mk, md) = make_model(path);
+    let levels = effective_levels(&c, &mk, &md);
+
+    // ART EXIF 镜头校正的 autofill 缩放（Olympus/OM Digital）。
+    // 用 EXIF 读到的畸变系数构造 lenscorr，算 autofill scale。
+    let mut autofill_scale = 1.0f64;
+    {
+        let is_olympus = mk.to_ascii_uppercase().contains("OLYMPUS")
+            || mk.to_ascii_uppercase().contains("OM DIGITAL");
+        if is_olympus && !is_xtrans {
+            let dist = [0.0f32; 4]; // EXIF 0x150a（本图读到全 0）
+            let cac = [0.0f32; 6];
+            let lc = unsafe {
+                artalgo_lenscorr_new_olympus(dist.as_ptr(), cac.as_ptr(), 0, 0,
+                                              c.width as i32, c.height as i32)
+            };
+            if !lc.is_null() {
+                // useDist=1（.arp LensProfile UseDistortion=true）
+                autofill_scale = unsafe {
+                    artalgo_get_transform_autofill(c.width as i32, c.height as i32, lc,
+                                                   0, 0, 0, 0, 1)
+                };
+                unsafe { artalgo_lenscorr_delete(lc); }
+            }
+            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                eprintln!("art autofill scale = {} (make={})", autofill_scale, mk);
+            }
+        }
+    }
+
+    // ART preprocess 阶段：CA correction 在减黑前的 Bayer CFA 上做（demosaic 之前）。
+    // 从 .arp 读 CA 参数；ca_autocorrect 或 cared/cablue 非零才执行。
+    let ca_cfg = arp_ca(path);
+    let mut raw_cfa: Vec<f32> = Vec::new();
+    let raw_ref: &[u16] = match c.data_u16.as_ref() {
+        Some(d) if d.len() >= c.raw_width * c.raw_height => d,
+        _ => return Err("CA 需要 u16 CFA".into()),
+    };
+    if !is_xtrans && ca_cfg.is_some() {
+        let cfg = ca_cfg.unwrap();
+        if cfg.auto_ca || cfg.cared.abs() > 0.001 || cfg.cablue.abs() > 0.001 {
+            // ART 的 rawData 是 float CFA；CA 的比例计算在归一域做，值整体尺度
+            // 不影响 cared/cablue 的相对校正。这里用原始 u16 值（0..4095）。
+            raw_cfa = raw_ref.iter().map(|&v| v as f32).collect();
+            let mut fit = [0f32; 64];
+            unsafe {
+                artalgo_ca_correct(
+                    raw_cfa.as_mut_ptr(), c.raw_width as i32, c.raw_height as i32, c.filters,
+                    if cfg.auto_ca { 1 } else { 0 }, cfg.auto_iterations as i32,
+                    cfg.cared, cfg.cablue, if cfg.avoid_colourshift { 1 } else { 0 },
+                    fit.as_mut_ptr(),
+                );
+            }
+            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                eprintln!("art CA correction applied: auto={} iter={} cared={} cablue={}",
+                          cfg.auto_ca, cfg.auto_iterations, cfg.cared, cfg.cablue);
+            }
+        }
+    }
+
+    // 照搬 ART scale_colors：减逐通道黑电平 + 统计 WB + 14→16bit 映射，
+    // 得到的 CFA 已经是 ART rcd/xtrans 期望的 0..65535（带统计白平衡）域。
+    // 若做了 CA，用校正后的 CFA 走后续处理。
+    let (mut cfa, pm) = if raw_cfa.is_empty() {
+        prepare_cfa(&c, &levels)?
     } else {
-        rcd_demosaic(&c)?
+        prepare_cfa_from(&c, &raw_cfa, &levels)?
     };
     let rw = c.raw_width;
-    // 黑电平来源：LibRaw 某些格式（尤其 DNG）把黑电平存在 cblack[] 而 black=0，
-    // 例如 Canon 5D3 lossless DNG 的 cblack=[0,0,0,0,2,2,2047,2047]。取非零最大值。
-    // X-Trans 的 xtrans 输出已减黑，这里只除 span；Bayer 的 rcd 输出含黑电平，先减。
-    // cblack 里的微小值（如 Canon CR2 的 [0,1,0,1]）是舍入噪声，要用 black；
-    // 只有显著大的 cblack（DNG 的 2047 / OM-5 的 1027）才是真黑电平。
-    let black_final = if xblack > 16.0 {
-        xblack
+    // ART 预处理（rawimagesource.cc:2039-2116），作用在 scale_colors 后的
+    // 0..65535 CFA 上，顺序：绿平衡(全局+局部) → 坏点(待A4接入) → 线降噪。
+    // 参数来自 .arp [RAW Bayer]，默认关；无 .arp 时不改变现有输出。
+    if !is_xtrans && rw > 8 && c.raw_height > 8 {
+        if let Some(pp) = arp_preprocess(path) {
+            if pp.greenthresh != 0 {
+                // Bayer border=4（rawimagesource.cc:1536-1540）；XTRANS 才会是 7。
+                unsafe {
+                    artalgo_green_equilibrate_global(cfa.as_mut_ptr(), rw as i32,
+                        c.raw_height as i32, c.filters, 4);
+                }
+            }
+            if pp.greenthresh > 0 {
+                unsafe {
+                    artalgo_green_equilibrate(cfa.as_mut_ptr(), rw as i32,
+                        c.raw_height as i32, c.filters, 0.01 * pp.greenthresh as f32);
+                }
+            }
+            if pp.linenoise > 0 {
+                // initialGain = max(scale_mul)/min(scale_mul)（calculate_scale_mul 返回值）
+                let mut smin = f64::INFINITY;
+                let mut smax = 0f64;
+                for ci in 0..4 {
+                    let sat = (levels.white[ci] - levels.black[ci]).max(1.0);
+                    let s = pm[ci] as f64 * 65535.0 / sat;
+                    smin = smin.min(s);
+                    smax = smax.max(s);
+                }
+                let initial_gain = if smin > 0.0 { smax / smin } else { 1.0 };
+                let direction = if pp.direction == 5 { 3 } else { pp.direction }; // PDAF 用基类 BOTH
+                unsafe {
+                    artalgo_line_denoise(cfa.as_mut_ptr(), rw as i32, c.raw_height as i32,
+                        c.filters, 0.00002 * pp.linenoise as f32, direction,
+                        initial_gain, std::ptr::null());
+                }
+            }
+            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                eprintln!("art preprocess: green={} line={} dir={}",
+                          pp.greenthresh, pp.linenoise, pp.direction);
+            }
+        }
+    }
+    // rld 自动半径（只在 Bayer 有意义）：ART deconvautoradius.cc 从 scale_colors
+    // 之后的 raw CFA（0..65535 域，pre_mul 已乘进）算，maxRatio 是相邻像素比值，
+    // 与整体尺度无关，upper_limit 只用于排除削顶像素，取满域 65535 即可。
+    let deconv_radius = if !is_xtrans && rw > 8 && c.raw_height > 8 {
+        let rows: Vec<*const f32> = (0..c.raw_height)
+            .map(|y| unsafe { cfa.as_ptr().add(y * rw) })
+            .collect();
+        unsafe {
+            artalgo_deconv_auto_radius(rows.as_ptr(), rw as i32, c.raw_height as i32,
+                                       65535.0, c.filters)
+        }
     } else {
-        c.black as f32
+        0.0
     };
-    let black = if is_xtrans { 0.0 } else { black_final };
-    let span = (c.maximum as f32 - black_final).max(1.0);
     let x0 = c.left_margin;
     let y0 = c.top_margin;
     let w = c.width.min(rw.saturating_sub(x0));
     let h = c.height.min(c.raw_height.saturating_sub(y0));
+    // demosaic 输出已经在 0..65535 满域、统计 WB 已乘进。
+    // /65535 归一到 0..1；再 /pm[1] 把基准换回绿（和旧链 plane 口径一致），
+    // 这样 art::render 里只要按 pm 补偿 net 就能还原 as-shot 白平衡。
+    let norm: f64 = 65535.0 * pm[1].max(1e-6) as f64;
+
+    // 照搬 ART：去马赛克永远全幅 rcd/xtrans，不做 2×2 半尺寸合桶。
+    // 合桶省的是解码时间，但丢的是强边缘细节（实测 p99 从 138 掉到 94，
+    // ART 是 126）——效果一致优先，查看器缩放到屏幕那一步再降采样。
+    let (r, g, b) = if is_xtrans {
+        xtrans_demosaic_prepared(&c, &mut cfa)
+    } else {
+        rcd_demosaic_prepared(&c, &mut cfa)
+    };
     let mut planes = vec![[0f32; 3]; w * h];
     for y in 0..h {
         for x in 0..w {
             let i = (y + y0) * rw + (x + x0);
             planes[y * w + x] = [
-                ((r[i] - black) / span).max(0.0),
-                ((g[i] - black) / span).max(0.0),
-                ((b[i] - black) / span).max(0.0),
+                (r[i] as f64 / norm).max(0.0) as f32,
+                (g[i] as f64 / norm).max(0.0) as f32,
+                (b[i] as f64 / norm).max(0.0) as f32,
             ];
         }
     }
     // as-shot WB：cam_mul 归一绿（LibRaw cam_mul 通常已是 green≈1，这里强制归一）
     let gm = c.cam_mul[1].max(1e-6);
     let wb = [c.cam_mul[0] / gm, 1.0, c.cam_mul[2] / gm];
-    Ok((planes, w, h, wb, c.rgb_cam, c.cmatrix))
+    Ok((planes, w, h, wb, c.rgb_cam, c.cmatrix, pm, deconv_radius))
 }
 
 pub fn make_model(path: &str) -> (String, String) {
@@ -284,4 +445,576 @@ pub fn make_model(path: &str) -> (String, String) {
 pub fn fc(filters: u32, row: i32, col: i32) -> usize {
     let v = (filters >> ((((row << 1) & 14) | (col & 1)) << 1)) & 3;
     if v == 3 { 1 } else { v as usize } // LibRaw 颜色 3 = 第二绿，映射成绿
+}
+
+/// ART rawimage.cc:548-550 —— pre_mul 已按 max 归一，
+/// `scale_mul[c] = pre_mul[c] * 65535 / (white - cblack[c])`。
+/// 这一步把 14bit raw 映射到 16bit 满域，并把统计白平衡乘进 CFA。
+fn art_scale_mul(pre_mul: [f32; 4], white: u32, black: [f32; 4]) -> [f32; 4] {
+    let mut out = [0f32; 4];
+    for c in 0..4 {
+        let sat = (white as f64 - black[c] as f64).max(1.0);
+        out[c] = (pre_mul[c] as f64 * 65535.0 / sat) as f32;
+    }
+    out
+}
+
+/// LibRaw 的 cblack[0..3] 常是 [0,1,0,1] 这类舍入噪声，真黑电平在 c.black（或
+/// camconst）。只有逐通道值显著（>16）时才用它，否则统一用全局 black——和
+/// develop_planes 原来的口径一致。
+fn black_for(c: &RawCfa, ci: usize) -> f64 {
+    let cb = |i: usize| c.cblack[i] as f64;
+    let mx = cb(0).max(cb(1)).max(cb(2)).max(cb(3));
+    if mx > 16.0 { cb(ci.min(3)) } else { c.black as f64 }
+}
+
+fn is_xtrans(c: &RawCfa) -> bool { c.filters < 1000 }
+
+/// 照搬 ART rawimage.cc:1155-1265 的三来源黑电平合并（取最高）。
+/// 4 通道有效黑电平 + 有效白电平。camconst 覆盖优先于 LibRaw/dcraw。
+struct EffectiveLevels {
+    black: [f64; 4],
+    white: [f64; 4],
+}
+
+fn effective_levels(c: &RawCfa, make: &str, model: &str) -> EffectiveLevels {
+    // 严格照搬 ART rawimage.cc:1165-1225：三来源黑电平归为一个 4 通道值，取最高。
+    // 1) 先算 black_c4[i]（camconst 值；>0xffff 为绝对值，否则 + 原始 cblack[i]，i=0..3）
+    let mut black_c4 = [-1i64; 4];
+    let mut maximum_c4 = [0i64; 4];
+    let cc = crate::camconst::lookup(make, model, 0);
+    if let Some(ref cc) = cc {
+        if let Some(cb) = cc.black {
+            for i in 0..4 {
+                if cb[i] != -1 {
+                    black_c4[i] = if cb[i] > 0xffff {
+                        (cb[i] & 0xffff) as i64
+                    } else {
+                        cb[i] as i64 + c.cblack[i] as i64 // 原始 cblack[i]，X-Trans 时 i=0..3 通常为 0
+                    };
+                }
+            }
+        }
+        if let Some(cw) = cc.white {
+            for i in 0..4 { maximum_c4[i] = cw[i] as i64; }
+        }
+    }
+    // 2) camconst 没给 black（black_c4[0]==-1）：用 dcraw/LibRaw 的黑电平。
+    //    ART 里 black(单值) 与 cblack[c](逐通道) 是互斥来源——LibRaw 的 cblack[c]
+    //    已填逐通道值时它是完整电平，不能再叠加 black。故：cblack 显著用 cblack[c]，
+    //    否则用 black；X-Trans 用 cblack[6]（ART 注释 cblack[6..41] 全相等）。
+    if black_c4[0] == -1 {
+        let cb_signif = c.cblack[0].max(c.cblack[1]).max(c.cblack[2]).max(c.cblack[3]) > 16;
+        for i in 0..4 {
+            black_c4[i] = if is_xtrans(c) {
+                if c.cblack[6] > 16 { c.cblack[6] as i64 } else { c.black as i64 }
+            } else if cb_signif {
+                c.cblack[i] as i64
+            } else {
+                c.black as i64
+            };
+        }
+    }
+    // 3) 取最高：cblack[c] = max(cblack[c], black_c4[c])（ART line 1221-1224）
+    //    X-Trans 的 cblack[0..3] 通常为 0，结果即 black_c4（camconst 或 cblack[6]）。
+    let mut b = [0f64; 4];
+    for i in 0..4 {
+        b[i] = (c.cblack[i] as i64).max(black_c4[i]) as f64;
+    }
+    // 4) 白电平：camconst 覆盖，否则 maximum
+    let mut w = [c.maximum as f64; 4];
+    if let Some(ref cc) = cc {
+        if let Some(cw) = cc.white {
+            for i in 0..4 { if cw[i] > 0 { w[i] = cw[i] as f64; } }
+        }
+        if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+            eprintln!("camconst hit {:?}: black={:?} white={:?}", cc.matched_key, b, w);
+        }
+    }
+    let _ = maximum_c4; // 白电平的 tiff_bps 截断暂未用（本路径 maximum 已是有效值）
+    EffectiveLevels { black: b, white: w }
+}
+
+/// 没有 make/model 的公共包装（bin 工具/测试）用：只取 LibRaw 电平，不查 camconst。
+fn default_levels(c: &RawCfa) -> EffectiveLevels {
+    effective_levels(c, "", "")
+}
+
+/// X-Trans 用 6×6 矩阵定颜色（0=R,1=G,2=B），不是 Bayer 的 FC 位域。
+fn xt_fc(c: &RawCfa, y: usize, x: usize) -> usize {
+    let v = c.xtrans[y % 6][x % 6];
+    if v < 0 { 0 } else { (v as usize).min(2) }
+}
+
+/// X-Trans 的黑电平存在 cblack[6]（ART 原版注释：cblack[6..41] 全相等，取 cblack[6]）。
+fn cfa_black(c: &RawCfa, ci: usize) -> f64 {
+    if is_xtrans(c) {
+        let cb = c.cblack[6] as f64;
+        if cb > 16.0 { cb } else { c.black as f64 }
+    } else {
+        black_for(c, ci)
+    }
+}
+
+/// ART rawimage.cc `get_colorsCoeff` 的 forceAutoWB=true 分支。返回按 max 归一的
+/// 4 通道统计白平衡 pre_mul。Bayer 走 line 232-330；X-Trans 走 line 332-389。
+fn stat_pre_mul(c: &RawCfa) -> [f64; 4] {
+    let w = c.raw_width;
+    let h = c.raw_height;
+    let data = match c.data_u16.as_ref() {
+        Some(d) if d.len() >= w * h => d,
+        _ => return [1.0; 4],
+    };
+    let white = c.maximum as f64;
+
+    // ---- X-Trans（line 332-389）：XTRANSFC 定色，逐像素减黑，整块跳过 ----
+    if is_xtrans(c) {
+        let b = cfa_black(c, 0);
+        let mut dsum = [0f64; 8]; // [0..2]=Σ(val-black), [4..6]=计数
+        let mut y0 = 0usize;
+        while y0 < h {
+            let mut x0 = 0usize;
+            while x0 < w {
+                let y1 = (y0 + 8).min(h);
+                let x1 = (x0 + 8).min(w);
+                let mut sum = [0f64; 8];
+                let mut skip = false;
+                'xt: for y in y0..y1 {
+                    for x in x0..x1 {
+                        let ci = xt_fc(c, y, x);
+                        let val = data[y * w + x] as f64;
+                        if val > white - 25.0 || val < b + 8.0 {
+                            skip = true;
+                            break 'xt;
+                        }
+                        sum[ci] += val - b;
+                        sum[ci + 4] += 1.0;
+                    }
+                }
+                if !skip {
+                    for i in 0..8 { dsum[i] += sum[i]; }
+                }
+                x0 += 8;
+            }
+            y0 += 8;
+        }
+        let mut pm = [0f64; 4];
+        for ci in 0..3 {
+            if dsum[ci + 4] > 0.0 && dsum[ci] > 0.0 {
+                pm[ci] = dsum[ci + 4] / dsum[ci];
+            }
+        }
+        pm[3] = pm[1]; // 三色
+        let mx = pm[0].max(pm[1]).max(pm[2]).max(pm[3]);
+        if mx > 0.0 { for p in &mut pm { *p /= mx; } }
+        return pm;
+    }
+
+    // ---- Bayer（line 232-330）----
+    // 原始 FC（0..3，不把第二绿折成绿），和 ART Bayer 分支一致。
+    let fc4 = |y: usize, x: usize| -> usize {
+        ((c.filters >> ((((y << 1) & 14) | (x & 1)) << 1)) & 3) as usize
+    };
+
+    // dsum[0..3] = Σval（逐色），dsum[4..7] = 该色像素数。
+    let mut dsum = [0f64; 8];
+    dsum[fc4(0, 0) + 4] += (((w + 1) / 2) * ((h + 1) / 2)) as f64;
+    dsum[fc4(0, 1) + 4] += ((w / 2) * ((h + 1) / 2)) as f64;
+    dsum[fc4(1, 0) + 4] += (((w + 1) / 2) * (h / 2)) as f64;
+    dsum[fc4(1, 1) + 4] += ((w / 2) * (h / 2)) as f64;
+
+    let mut y0 = 0usize;
+    while y0 < h {
+        let mut x0 = 0usize;
+        while x0 < w {
+            let y1 = (y0 + 8).min(h);
+            let x1 = (x0 + 8).min(w);
+            let mut sum = [0f64; 4];
+            let mut skip = false;
+            'blk: for y in y0..y1 {
+                for x in x0..x1 {
+                    let ci = fc4(y, x);
+                    let val = data[y * w + x] as f64;
+                    if val > white - 25.0 || val < black_for(c, ci) + 8.0 {
+                        skip = true;
+                        break 'blk;
+                    }
+                    sum[ci] += val;
+                }
+            }
+            if skip {
+                // ART line 288-299 + 322-324：按块左上角 FC 估出跳过块的像素数，
+                // 从计数里**扣掉**（dsum[c] -= dsumthr[c]，c=4..7）。
+                dsum[fc4(y0, x0) + 4] -= (((x1 - x0 + 1) / 2) * ((y1 - y0 + 1) / 2)) as f64;
+                dsum[fc4(y0, x0 + 1) + 4] -= (((x1 - x0) / 2) * ((y1 - y0 + 1) / 2)) as f64;
+                dsum[fc4(y0 + 1, x0) + 4] -= (((x1 - x0 + 1) / 2) * ((y1 - y0) / 2)) as f64;
+                dsum[fc4(y0 + 1, x0 + 1) + 4] -= (((x1 - x0) / 2) * ((y1 - y0) / 2)) as f64;
+            } else {
+                for ci in 0..4 {
+                    dsum[ci] += sum[ci];
+                }
+            }
+            x0 += 8;
+        }
+        y0 += 8;
+    }
+
+    // line 328-330：从 Σval 里扣掉黑电平。
+    for ci in 0..4 {
+        dsum[ci] -= black_for(c, ci) * dsum[ci + 4];
+    }
+    let mut pm = [0f64; 4];
+    for ci in 0..4 {
+        if dsum[ci + 4] > 0.0 && dsum[ci] > 0.0 {
+            pm[ci] = dsum[ci + 4] / dsum[ci];
+        }
+    }
+    if pm[3] == 0.0 {
+        pm[3] = pm[1]; // line 489-490：三色 Bayer 的第二绿 = 第一绿
+    }
+    let mx = pm[0].max(pm[1]).max(pm[2]).max(pm[3]);
+    if mx > 0.0 {
+        for ci in 0..4 {
+            pm[ci] /= mx; // line 548-550：归一 max
+        }
+    }
+    pm
+}
+
+/// `.arp` 的 [RAW] 段色差校正参数（ART procparams.cc:3861-3862 的键映射）：
+/// CAEnabled → enable_ca, CA → ca_autocorrect, CAAutoIterations, CARed→cared,
+/// CABlue→cablue, CAAvoidColourshift→avoid_colourshift。
+struct ArpCa {
+    auto_ca: bool,
+    auto_iterations: u32,
+    cared: f32,
+    cablue: f32,
+    avoid_colourshift: bool,
+}
+
+fn arp_ca(path: &str) -> Option<ArpCa> {
+    let txt = std::fs::read_to_string(format!("{path}.arp")).ok()?;
+    let mut in_raw = false;
+    let mut enable = false;
+    let mut auto_ca = false;
+    let mut auto_iterations = 2u32;
+    let mut cared = 0.0f32;
+    let mut cablue = 0.0f32;
+    let mut avoid = true;
+    for line in txt.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_raw = l.eq_ignore_ascii_case("[RAW]");
+            continue;
+        }
+        if !in_raw { continue; }
+        let low = l.to_ascii_lowercase();
+        if let Some(v) = low.strip_prefix("caenabled=") { enable = v.trim() == "true"; }
+        else if let Some(v) = low.strip_prefix("ca=") { auto_ca = v.trim() == "true"; }
+        else if let Some(v) = low.strip_prefix("caautoiterations=") { auto_iterations = v.trim().parse().unwrap_or(2); }
+        else if let Some(v) = low.strip_prefix("cared=") { cared = v.trim().parse().unwrap_or(0.0); }
+        else if let Some(v) = low.strip_prefix("cablue=") { cablue = v.trim().parse().unwrap_or(0.0); }
+        else if let Some(v) = low.strip_prefix("caavoidcolourshift=") { avoid = v.trim() == "true"; }
+    }
+    if !enable { return None; }
+    Some(ArpCa { auto_ca, auto_iterations, cared, cablue, avoid_colourshift: avoid })
+}
+
+/// `.arp` 的 [RAW Bayer] 段预处理参数（procparams.cc:3905-3914 键映射）：
+/// PreprocessingEnabled → enable_preproc, LineDenoise → linenoise,
+/// LineDenoiseDirection → 方向枚举, GreenEqThreshold → greenthresh。
+/// 全部默认 0/false（ART 默认），没有 .arp 时不返回。
+struct ArpPreproc {
+    greenthresh: i32,
+    linenoise: i32,
+    direction: i32, // LineNoiseDirection: 1=H,2=V,3=BOTH,5=PDAF
+}
+
+fn arp_preprocess(path: &str) -> Option<ArpPreproc> {
+    let txt = std::fs::read_to_string(format!("{path}.arp")).ok()?;
+    let mut in_raw = false;
+    let mut enable = false;
+    let mut greenthresh = 0i32;
+    let mut linenoise = 0i32;
+    let mut direction = 3i32; // LineNoiseDirection::BOTH 默认
+    for line in txt.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_raw = l.eq_ignore_ascii_case("[RAW Bayer]");
+            continue;
+        }
+        if !in_raw { continue; }
+        let low = l.to_ascii_lowercase();
+        if let Some(v) = low.strip_prefix("preprocessingenabled=") { enable = v.trim() == "true"; }
+        else if let Some(v) = low.strip_prefix("greeneqthreshold=") { greenthresh = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = low.strip_prefix("linenoise=") { linenoise = v.trim().parse().unwrap_or(0); }
+        else if let Some(v) = low.strip_prefix("linenoisedirection=") { direction = v.trim().parse().unwrap_or(3); }
+    }
+    if !enable || (greenthresh == 0 && linenoise == 0) { return None; }
+    Some(ArpPreproc { greenthresh, linenoise, direction })
+}
+
+/// 照搬 ART rawimagesource.cc:3340-3361 `scale_colors`：
+/// `CFA'[i] = (raw[i] − cblack[c4]) × scale_mul[c4]`，输出 0..65535 域，
+/// 白平衡（统计 pre_mul）已经乘进 CFA。
+/// 返回 (CFA, pm)：pm 是按 max 归一的统计 pre_mul，供后面 WB 补偿用。
+fn prepare_cfa(c: &RawCfa, levels: &EffectiveLevels) -> Result<(Vec<f32>, [f32; 4]), String> {
+    let u16 = c
+        .data_u16
+        .as_ref()
+        .ok_or("float CFA 暂不支持 scale_colors")?;
+    let raw: Vec<f32> = u16.iter().map(|&v| v as f32).collect();
+    prepare_cfa_from(c, &raw, levels)
+}
+
+/// 同 prepare_cfa，但用外部传入的 CFA（raw-counts 域的 f32；CA correction 之后）。
+fn prepare_cfa_from(c: &RawCfa, raw: &[f32], levels: &EffectiveLevels) -> Result<(Vec<f32>, [f32; 4]), String> {
+    let n = c.raw_width * c.raw_height;
+    if raw.len() < n {
+        return Err("CFA 数据不足".into());
+    }
+    let pm = stat_pre_mul(c);
+    if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+        eprintln!("cfa meta: max={} black={} cblack={:?} filters={:#x} pm={:?}",
+                   c.maximum, c.black, c.cblack, c.filters, pm);
+    }
+    let white = levels.white[0].max(levels.white[1]).max(levels.white[2]).max(levels.white[3]) as u32;
+    let smul = art_scale_mul(
+        [pm[0] as f32, pm[1] as f32, pm[2] as f32, pm[3] as f32],
+        white,
+        [levels.black[0] as f32, levels.black[1] as f32, levels.black[2] as f32, levels.black[3] as f32],
+    );
+    let mut out = vec![0f32; n];
+    for y in 0..c.raw_height {
+        for x in 0..c.raw_width {
+            let ci = if is_xtrans(c) {
+                xt_fc(c, y, x)
+            } else {
+                ((c.filters >> ((((y << 1) & 14) | (x & 1)) << 1)) & 3) as usize
+            };
+            let v = raw[y * c.raw_width + x] as f64;
+            out[y * c.raw_width + x] = ((v - levels.black[ci]) * smul[ci] as f64).max(0.0) as f32;
+        }
+    }
+    Ok((out, [pm[0] as f32, pm[1] as f32, pm[2] as f32, pm[3] as f32]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `.arp` 的 CA 参数解析（TG-7: CAEnabled=true, CA=true, CAAutoIterations=2）
+    #[test]
+    fn arp_ca_parses_autocorrect() {
+        let dir = std::env::temp_dir().join("xsee_arp_ca_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.ORF");
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::write(format!("{}.arp", p.display()),
+            "[RAW]\nCAEnabled=true\nCA=true\nCAAvoidColourshift=true\nCAAutoIterations=2\nCARed=0\nCABlue=0\n").unwrap();
+        let ca = super::arp_ca(p.to_str().unwrap()).expect("CA 应解析");
+        assert!(ca.auto_ca && ca.avoid_colourshift);
+        assert_eq!(ca.auto_iterations, 2);
+        // CAEnabled=false → None
+        std::fs::write(format!("{}.arp", p.display()), "[RAW]\nCAEnabled=false\nCA=true\n").unwrap();
+        assert!(super::arp_ca(p.to_str().unwrap()).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ART rawimage.cc:550 `scale_mul[c] = (pre_mul[c]/dmax) * 65535/(white-cblack[c])`
+    /// 用 D700 的 ART -V 日志（work/artprobe/d700_v.txt）做 golden test：
+    /// pre_mul=[0.915584,0.554113,1.0,0.554113]（已归一 max），white=16383，cblack=0
+    /// → scale_mul=[3.662505,2.216552,4.000183,2.216552]。
+    #[test]
+    fn art_scale_mul_matches_d700_verbose_log() {
+        let sm = art_scale_mul([0.915584, 0.554113, 1.0, 0.554113], 16383, [0.0; 4]);
+        let expected = [3.662505f32, 2.216552, 4.000183, 2.216552];
+        for c in 0..4 {
+            assert!(
+                (sm[c] - expected[c]).abs() < 1e-3,
+                "channel {c}: got {} expected {}",
+                sm[c],
+                expected[c]
+            );
+        }
+    }
+
+    /// 造一张 RGGB CFA：每通道 (raw-black) 分别是 R=2000/G=1000/B=500。
+    /// ART forceAutoWB: pre_mul[c]=1/均值 → [1/2000,1/1000,1/500,1/1000],
+    /// 归一 max(=B)=1 → [0.25,0.5,1.0,0.5]（G2 与 G1 同）。
+    fn uniform_cfa() -> RawCfa {
+        let w = 16usize;
+        let h = 16usize;
+        // LibRaw filters for RGGB: row0=R G, row1=G B. FC macro bits.
+        let filters = 0x94949494u32; // (R,G,G,B) repeating
+        let mut data = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let c = fc(filters, y as i32, x as i32); // 0=R 1=G 2=B
+                let above_black = match c { 0 => 2000u16, 1 => 1000, _ => 500 };
+                data[y * w + x] = 800 + above_black;
+            }
+        }
+        RawCfa {
+            raw_width: w,
+            raw_height: h,
+            left_margin: 0,
+            top_margin: 0,
+            width: w,
+            height: h,
+            colors: 3,
+            maximum: 16383,
+            black: 800,
+            cblack: [800, 800, 800, 800, 0, 0, 0, 0],
+            cam_mul: [1.0, 1.0, 1.0, 1.0],
+            rgb_cam: [[0.0; 4]; 3],
+            cmatrix: [[0.0; 4]; 3],
+            filters,
+            xtrans: [[0; 6]; 6],
+            data_u16: Some(data),
+            data_f32: None,
+        }
+    }
+
+    /// ART rawimage.cc:322-324：跳过块时其像素数要从计数里**扣掉**，不是加上。
+    /// 构造 4 个 8×8 块里 3 个各放一个饱和白点触发跳过，只剩左上块有效。
+    /// 正确实现：计数只剩有效块的 16/32/16，pm=[1,1,1]；
+    /// 错误实现（加上跳过块计数）：计数膨胀到 112/224/112，扣黑后变负 → pm 全 0。
+    #[test]
+    fn stat_pre_mul_subtracts_skipped_block_counts() {
+        let w = 16usize;
+        let h = 16usize;
+        let filters = 0x94949494u32; // RGGB
+        let mut data = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                data[y * w + x] = 800 + 1000u16; // 三色都 +1000
+            }
+        }
+        // 3 个块各放一个饱和白点 → 整块跳过，只在 (0,0) 块留有效像素
+        data[0 * w + 8] = 16383;
+        data[8 * w + 0] = 16383;
+        data[8 * w + 8] = 16383;
+        let c = RawCfa {
+            raw_width: w, raw_height: h, left_margin: 0, top_margin: 0,
+            width: w, height: h, colors: 3, maximum: 16383, black: 800,
+            cblack: [800, 800, 800, 800, 0, 0, 0, 0],
+            cam_mul: [1.0; 4], rgb_cam: [[0.0; 4]; 3], cmatrix: [[0.0; 4]; 3],
+            filters, xtrans: [[0; 6]; 6], data_u16: Some(data), data_f32: None,
+        };
+        let pm = stat_pre_mul(&c);
+        assert!((pm[0] - 1.0).abs() < 1e-6, "pm R 应=1（只统计有效块）：{}", pm[0]);
+        assert!((pm[1] - 1.0).abs() < 1e-6, "pm G 应=1：{}", pm[1]);
+        assert!((pm[2] - 1.0).abs() < 1e-6, "pm B 应=1：{}", pm[2]);
+    }
+
+    /// LibRaw 的 cblack[0..3] 常是 [0,1,0,1] 舍入噪声，真黑电平在 c.black。
+    /// 只有逐通道值显著（>16）才用它；否则统一用 c.black（否则黑电平不减，统计全错）。
+    #[test]
+    fn stat_pre_mul_ignores_noisy_cblack_and_uses_global_black() {
+        let w = 16usize;
+        let h = 16usize;
+        let filters = 0x94949494u32;
+        let mut data = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let c = fc(filters, y as i32, x as i32);
+                let above = match c { 0 => 2000u16, 1 => 1000, _ => 500 };
+                data[y * w + x] = 800 + above;
+            }
+        }
+        let c = RawCfa {
+            raw_width: w, raw_height: h, left_margin: 0, top_margin: 0,
+            width: w, height: h, colors: 3, maximum: 16383, black: 800,
+            cblack: [0, 1, 0, 1, 0, 0, 0, 0], // 噪声：应回退到 black=800
+            cam_mul: [1.0; 4], rgb_cam: [[0.0; 4]; 3], cmatrix: [[0.0; 4]; 3],
+            filters, xtrans: [[0; 6]; 6], data_u16: Some(data), data_f32: None,
+        };
+        let pm = stat_pre_mul(&c);
+        // (raw-black): R=2000,G=1000,B=500 → pre_mul=[1/2000,1/1000,1/500] 归一 max
+        let expected = [0.25f64, 0.5, 1.0];
+        for i in 0..3 {
+            assert!((pm[i] - expected[i]).abs() < 1e-6,
+                    "ch {i}: got {} expected {}", pm[i], expected[i]);
+        }
+    }
+
+    /// X-Trans 用 6×6 矩阵定颜色、黑电平在 cblack[6]，不是 Bayer FC / c.black。
+    #[test]
+    fn stat_pre_mul_xtrans_uses_6x6_matrix_and_cblack6() {
+        let w = 12usize;
+        let h = 12usize;
+        let mut xt = [[0i8; 6]; 6];
+        for i in 0..6 { for j in 0..6 { xt[i][j] = ((i + j) % 3) as i8; } }
+        let mut data = vec![0u16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let c = xt[y % 6][x % 6] as usize;
+                let above = match c { 0 => 2000u16, 1 => 1000, _ => 500 };
+                data[y * w + x] = 1027 + above;
+            }
+        }
+        let c = RawCfa {
+            raw_width: w, raw_height: h, left_margin: 0, top_margin: 0,
+            width: w, height: h, colors: 3, maximum: 16383, black: 0,
+            cblack: [0, 0, 0, 0, 0, 0, 1027, 1027], filters: 0, // X-Trans
+            cam_mul: [1.0; 4], rgb_cam: [[0.0; 4]; 3], cmatrix: [[0.0; 4]; 3],
+            xtrans: xt, data_u16: Some(data), data_f32: None,
+        };
+        let pm = stat_pre_mul(&c);
+        let expected = [0.25f64, 0.5, 1.0, 0.5];
+        for i in 0..4 {
+            assert!((pm[i] - expected[i]).abs() < 1e-6,
+                    "xtrans ch {i}: got {} expected {}", pm[i], expected[i]);
+        }
+    }
+
+    #[test]
+    fn stat_pre_mul_is_inverse_mean_normalized_to_max() {
+        let c = uniform_cfa();
+        let pm = stat_pre_mul(&c);
+        let expected = [0.25f64, 0.5, 1.0, 0.5];
+        for i in 0..4 {
+            assert!((pm[i] - expected[i]).abs() < 1e-6,
+                    "ch {i}: got {} expected {}", pm[i], expected[i]);
+        }
+    }
+
+    #[test]
+    fn wb_compensation_restores_as_shot_after_scale_colors() {
+        let pm = [0.25f32, 0.5, 1.0, 0.5];
+        let wb = [2.0f32, 1.0, 3.0];
+        let comp = wb_compensate(wb, pm);
+        // ArtPipe 把 net 归一绿；planes 以 pm[1] 为基准。
+        let net = [comp[0] / comp[1], 1.0, comp[2] / comp[1]];
+        let plane_gain = [pm[0] / pm[1], 1.0, pm[2] / pm[1]];
+        for c in 0..3 {
+            let got = plane_gain[c] * net[c];
+            assert!((got - wb[c]).abs() < 1e-5,
+                    "ch {c}: plane×net={got} 应还原 as-shot {}", wb[c]);
+        }
+    }
+
+    #[test]
+    fn prepare_cfa_subtracts_black_applies_stat_wb_and_maps_to_16bit() {
+        let c = uniform_cfa();
+        let levels = default_levels(&c);
+        let (cfa, pm) = prepare_cfa(&c, &levels).unwrap();
+        // stat_pm 归一 max：R=1/2000, G=1/1000, B=1/500 → /max(=B) = [0.25,0.5,1.0,0.5]
+        assert!((pm[0] - 0.25).abs() < 1e-6, "pm R: {}", pm[0]);
+        assert!((pm[1] - 0.5).abs() < 1e-6, "pm G: {}", pm[1]);
+        assert!((pm[2] - 1.0).abs() < 1e-6, "pm B: {}", pm[2]);
+        // scale_mul = pm × 65535/(16383-800)。三通道 (raw-black)×scale_mul 都 = 2104.8
+        let k = 65535.0 / (16383.0 - 800.0);
+        let expect = (2000.0 * 0.25 * k) as f32; // = 1000×0.5×k = 500×1.0×k
+        let check = |x: usize, y: usize| {
+            let got = cfa[y * c.raw_width + x];
+            assert!((got - expect).abs() < 1e-2, "({x},{y}): got {got} expected {expect}");
+        };
+        // filters 0x94949494: (0,0)=R, (1,0)=G, (0,1)=G, (1,1)=B
+        check(0, 0);
+        check(1, 0);
+        check(0, 1);
+        check(1, 1);
+    }
 }

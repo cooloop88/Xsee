@@ -756,8 +756,8 @@ impl Visual {
         check: Some(13),
         sb_w: Some(8),
         sb_min: Some(24),
-        slider_track: Some(6),
-        slider_thumb: Some(3),
+        slider_track: Some(3),
+        slider_thumb: Some(5),
         tree_row_h: Some(26),
         card_pad: Some(3),
         icon: Some(18.0),
@@ -790,7 +790,7 @@ impl Visual {
         blank_mode: Some(0),
         hair: Some(0x000000),
         sel_bg_mode: Some(1),
-        tab_style: Some(0),
+        tab_style: Some(4),
     };
 }
 
@@ -1002,14 +1002,14 @@ static VISUAL_KEYS: [VKey; 46] = [
         key: "g.slider_track",
         cn: "滑条轨厚",
         kind: VKind::Int,
-        def: VVal::I(6),
+        def: VVal::I(3),
     },
     VKey {
         group: "几何",
         key: "g.slider_thumb",
         cn: "滑块头宽",
         kind: VKind::Int,
-        def: VVal::I(3),
+        def: VVal::I(5),
     },
     VKey {
         group: "几何",
@@ -1247,9 +1247,9 @@ static VISUAL_KEYS: [VKey; 46] = [
     VKey {
         group: "状态",
         key: "sf.tab_style",
-        cn: "右栏页签样式（现状/实底/浮卡）",
+        cn: "右栏页签样式（现状/实底/浮卡/容器）",
         kind: VKind::Int,
-        def: VVal::I(0),
+        def: VVal::I(4),
     },
 ];
 
@@ -1424,7 +1424,7 @@ fn visual_apply(v: &mut Visual, key: &str, s: &str) {
         "sf.blank_mode" => v.blank_mode = i32_range(s, 0, 2),
         "sf.hair" => v.hair = parse_hex(s).ok().filter(|c| *c != 0),
         "sf.sel_bg_mode" => v.sel_bg_mode = i32_range(s, 0, 2),
-        "sf.tab_style" => v.tab_style = i32_range(s, 0, 2),
+        "sf.tab_style" => v.tab_style = i32_range(s, 0, 4),
         _ => {}
     }
 }
@@ -3649,8 +3649,8 @@ mod tests {
         assert_eq!(v.check(), 13);
         assert_eq!(v.sb_w(), 8);
         assert_eq!(v.sb_min(), 24);
-        assert_eq!(v.slider_track(), 6);
-        assert_eq!(v.slider_thumb(), 3);
+        assert_eq!(v.slider_track(), 3);
+        assert_eq!(v.slider_thumb(), 5);
         assert_eq!(v.tree_row_h(), 26);
         assert_eq!(v.card_pad(), 3);
         assert_eq!(v.icon(), 18.0);

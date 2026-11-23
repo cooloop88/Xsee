@@ -33,7 +33,16 @@ void rcd_demosaic_cpu(int W, int H, const unsigned int cfarray[2][2],
     constexpr float epssq = 1e-10f;
     constexpr float scale = 65536.f;
 
-    {
+    // tile 间完全独立（每 tile 自带缓冲；输出写入按 border 所有权互不相交）
+    // ——天然并行单元。原版整图共享一套缓冲 + 逐 tile memset，并行化后改
+    // 每线程逐 tile 分配（分配占比可忽略）。
+    const int numTiles = numTh * numTw;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
+    for (int tileIdx = 0; tileIdx < numTiles; ++tileIdx) {
+        const int tr = tileIdx / numTw;
+        const int tc = tileIdx % numTw;
         float *const cfa = (float *)calloc(tileSize * tileSize, sizeof *cfa);
         float *rgbStore[3] = {
             (float *)malloc((size_t)tileSize * tileSize * sizeof(float)),
@@ -48,8 +57,7 @@ void rcd_demosaic_cpu(int W, int H, const unsigned int cfarray[2][2],
         float *const bufferVFlat = (float *)malloc(3 * (size_t)(tileSize - 8) * sizeof(float));
         float *const bufferH = (float *)malloc((size_t)(tileSize - 6) * sizeof(float));
 
-        for (int tr = 0; tr < numTh; ++tr) {
-            for (int tc = 0; tc < numTw; ++tc) {
+        {
                 const int rowStart = tr * tileSizeN;
                 const int rowEnd = std::min(rowStart + tileSize, H);
                 if (rowStart + tileBorder == rowEnd - tileBorder) continue;
@@ -266,9 +274,7 @@ void rcd_demosaic_cpu(int W, int H, const unsigned int cfarray[2][2],
                         blue[o] = std::max(0.f, rgb[2][idx] * scale);
                     }
                 }
-            }
         }
-
         free(cfa);
         free(rgbStore[0]);
         free(rgbStore[1]);

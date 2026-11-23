@@ -197,3 +197,5 @@ surface=0x0e141d
 border=0x18202a
 sf.blank_img=
 
+
+sf.tab_style=4

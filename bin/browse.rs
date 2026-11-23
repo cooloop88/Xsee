@@ -293,6 +293,8 @@ const C_UP: usize = 855;
 const C_RESET: usize = 856;
 /// 转换后改名那个勾选。
 const C_RN_ON: usize = 857;
+/// 批量转换页四张手风琴卡的折叠命中（860..864：卡序）。
+const C_FOLD: usize = 860;
 /// 锐化半径（编辑窗口那页的第一个参数）。
 const C_SHARP_R: usize = 853;
 
@@ -1949,6 +1951,9 @@ struct App {
     conv_w_auto: bool,
     conv_scroll: i32,
     conv_max_scroll: i32,
+    /// 批量转换页四张手风琴卡的折叠态（卡序：0 输出 / 1 调整 / 2 水印 / 3 重命名）。
+    /// 点卡头切换，折叠的整段内容跳画、命中不登记，滚动高度随实画内容走。
+    conv_fold: [bool; 4],
     conv_drag: Option<(i32, i32, i32, i32)>,
     /// 转换页滑块的悬停档。滑块画在右栏玻璃外缘（`z.insp.right`），不在 `z.org` 里，
     /// 得单独记一档才知道什么时候要重绘那一条（不然"指着"这一档永远不出现）。
@@ -3154,6 +3159,7 @@ fn app() -> &'static Mutex<App> {
             conv_w_auto: false,
             conv_scroll: 0,
             conv_max_scroll: 0,
+            conv_fold: [false; 4],
             conv_drag: None,
             conv_sb_hot: false,
             conv_sdrag: None,
@@ -5553,6 +5559,7 @@ fn zones(a: &App, rc: RECT, _menu_h: i32) -> Zones {
         rail_open: rail_open_w(a.rail_lab_w, k),
         rail_t: a.rail_t,
         insp_t: a.insp_t,
+        insp_linear: false,
         org_w: a.org_w,
         dock_w: a.dock_w,
         pill_need: a.pill_need(),
@@ -6497,16 +6504,10 @@ fn ik_slot(k: Ik) -> Option<usize> {
     })
 }
 
-thread_local! {
-    /// 这一帧工具栏图标用哪套开源图标库；None = 内置那一套。
-    /// 画图标的那一层手上没有 Theme，所以每帧开头把选中的集合记在这儿。
-    static ICON_SET: std::cell::Cell<Option<&'static glyphs::Set>> = const { std::cell::Cell::new(None) };
-}
-
 /// 工具栏那十枚图标按当前选中的开源库画：图形是库里的原件，只按网格单位换算到
 /// sz 大小。fill 走多边形填充（evenodd 用 ALTERNATE），stroke 用库自带线宽。
 unsafe fn set_icon(hdc: HDC, k: Ik, x: i32, y: i32, sz: i32, col: u32, bg: u32) -> bool {
-    let Some(set) = ICON_SET.with(|c| c.get()) else {
+    let Some(set) = glyphs::current() else {
         return false;
     };
     let Some(g) = ik_slot(k).and_then(|i| set.glyphs[i]) else {
@@ -6518,7 +6519,7 @@ unsafe fn set_icon(hdc: HDC, k: Ik, x: i32, y: i32, sz: i32, col: u32, bg: u32) 
 
 /// 同 [`set_icon`]，画进不等边格子（果冻按压那档）。
 unsafe fn set_icon_box(hdc: HDC, k: Ik, x: i32, y: i32, w: i32, h: i32, col: u32, bg: u32) -> bool {
-    let Some(set) = ICON_SET.with(|c| c.get()) else {
+    let Some(set) = glyphs::current() else {
         return false;
     };
     let Some(g) = ik_slot(k).and_then(|i| set.glyphs[i]) else {
@@ -6535,7 +6536,8 @@ unsafe fn set_icon_box(hdc: HDC, k: Ik, x: i32, y: i32, w: i32, h: i32, col: u32
 /// 现在这几枚**跟着图标主题换**（他 2026-11-02 点的：换了图标主题，这几枚不动）：
 /// 先取当前这套里 `[n=名字]` 那一格，这套里没有这个名字，才退回固定的 Tabler·线
 /// （`menuicons::named`）——主题缺哪一枚，界面也不会开天窗。
-/// 唯一的例外是文件夹：钉死在固定那一枚，换主题也不换（见下面那一条）。
+/// 十槽与具名之外的 Ik 都从这张表取名字。所有名字都走同一条链：
+/// 当前图标库 → 固定 Tabler 表 → 调用方手绘兜底。
 fn named_icon(k: Ik) -> Option<&'static glyphs::Glyph> {
     named_key(match k {
         Ik::Get => "screenshot",
@@ -6546,10 +6548,8 @@ fn named_icon(k: Ik) -> Option<&'static glyphs::Glyph> {
         Ik::VSm => "view-small",
         Ik::VList => "view-list",
         Ik::VDetail => "view-detail",
-        // 文件夹这一枚钉死在固定那枚线稿上，不跟图标主题走（他 2026-11-03 定）：
-        // 四档列表、目录树、预览里都是同一枚，换主题只换别的，不再出现"切一套图标
-        // 满屏文件夹跟着改笔"。上游那套（radix）本来就没有 folder 这一格。
-        Ik::Folder => return menuicons::named("folder"),
+        Ik::Folder => "folder",
+        Ik::Color => "rail-color",
         Ik::Drive => "drive",
         Ik::Pc => "pc",
         Ik::Star => "star",
@@ -6557,7 +6557,7 @@ fn named_icon(k: Ik) -> Option<&'static glyphs::Glyph> {
         Ik::Pic => "pic",
         Ik::File => "file",
         Ik::Clock => "clock",
-        // 命令号那几枚直接用右键菜单同一份图：`MAP` 里一个命令一条，菜单和坞不会画出两种。
+        // 命令号那几枚和右键菜单共用同一个名字（cmd-<id>），菜单和坞不会再画出两种。
         Ik::Ctx(id) => return menuicons::find(id),
         _ => return None,
     })
@@ -6574,16 +6574,7 @@ fn named_key(key: &str) -> Option<&'static glyphs::Glyph> {
 /// `menuicons` = 档位没有、退回固定的 Tabler·线那一套，`hand` = 两套都没有。
 /// 缩放 −/+ 用它把「到底走字形还是手绘」写进 trace，免得再靠肉眼猜。
 fn named_key_route(key: &str) -> (Option<&'static glyphs::Glyph>, &'static str) {
-    if let Some(g) = ICON_SET
-        .with(|c| c.get())
-        .and_then(|set| set.glyph_named(key))
-    {
-        return (Some(g), "pack");
-    }
-    match menuicons::named(key) {
-        Some(g) => (Some(g), "menuicons"),
-        None => (None, "hand"),
-    }
+    glyphs::icon_named_route(key)
 }
 
 /// 临时诊断开关：`XSEE_ICON_TRACE` 有值才记一笔。查一次就缓存，常态没有开销。
@@ -7161,6 +7152,18 @@ unsafe fn icon_hand(hdc: HDC, k: Ik, x: i32, y: i32, sz: i32, col: u32, bg: u32)
 /// 动作，直接复用那套 Ik；幻灯、缩放、大图、刷新没有现成的，按同一 24 网格的线稿现画。
 /// 这一层收 `(x, y, 宽, 高)`：果冻按压那档图标长宽会不等，字形的拉伸、手绘的变换都在
 /// 这里分好路，查看器那边只把盒子原样递进来画。
+/// 查看器那四枚纯手绘图（幻灯/缩放±/全屏）的具名槽：主题里写了就换主题那枚。
+fn view_hand_name(k: xsee_host::viewer::Icon) -> Option<&'static str> {
+    use xsee_host::viewer::Icon as I;
+    match k {
+        I::Slide => Some("view-slide"),
+        I::ZoomOut => Some("view-zoomout"),
+        I::ZoomIn => Some("view-zoomin"),
+        I::Big => Some("view-big"),
+        _ => None,
+    }
+}
+
 unsafe fn view_icon(
     hdc: HDC,
     k: xsee_host::viewer::Icon,
@@ -7203,8 +7206,14 @@ unsafe fn view_icon(
             Some(g) => draw_glyph_box(hdc, g, x, y, w, h, col, bg),
             None => icon_box(hdc, Ik::File, x, y, w, h, col, bg),
         },
-        // 幻灯/缩放/全屏是纯手绘的几枚：套世界变换压扁。
+        // 幻灯/缩放/全屏：主题有同名槽就贴字形，没有才走原来的手绘压扁。
         I::Slide | I::ZoomOut | I::ZoomIn | I::Big => {
+            if let Some(name) = view_hand_name(k) {
+                if let Some(g) = glyphs::icon_named(name) {
+                    draw_glyph_box(hdc, g, x, y, w, h, col, bg);
+                    return;
+                }
+            }
             glyphs::vector_box(hdc, x, y, w, h, |dc, gx, gy, s| {
                 view_icon_sq(dc, k, gx, gy, s, col, bg)
             })
@@ -7224,6 +7233,13 @@ unsafe fn view_icon_sq(
 ) {
     use xsee_host::viewer::Icon as I;
     let u = sz as f64 / 24.0;
+    // 手绘那四枚也先看图标库：主题写了 view-* 就用主题那枚，没写才落到下面手绘。
+    if let Some(name) = view_hand_name(k) {
+        if let Some(g) = glyphs::icon_named(name) {
+            draw_glyph(hdc, g, x, y, sz, col, bg);
+            return;
+        }
+    }
     match k {
         I::Browse => match menuicons::find(301) {
             Some(g) => draw_glyph(hdc, g, x, y, sz, col, bg),
@@ -10577,7 +10593,7 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         // 没有这个键时触发（现在 `min`/`plus` 在 menuicons 里都有，是保底），
         // 触发原因写进 `%TEMP%\xsee_icon_trace.txt`（`XSEE_ICON_TRACE` 开着才记）。
         let key = if plus { "plus" } else { "min" };
-        let pack = ICON_SET.with(|c| c.get()).map(|set| set.key).unwrap_or("-");
+        let pack = glyphs::current().map(|set| set.key).unwrap_or("-");
         match named_key_route(key) {
             (Some(g), route) => {
                 draw_glyph_box(hdc, g, gx, gy, gw, gh, ink, pane);
@@ -11366,7 +11382,7 @@ unsafe fn paint_dock_tabs(hdc: HDC, a: &mut App, s: &Theme, head: &RECT, active:
         ..*head
     };
     // 皮肤键 sf.tab_style：0 = 现状（保持逐像素原样），1/2/3 = 三套新样式。
-    let tab_style = crate::theme::visual().tab_style().clamp(0, 3);
+    let tab_style = crate::theme::visual().tab_style().clamp(0, 4);
     if tab_style != 0 {
         paint_dock_tabs_styled(hdc, a, s, &head, active, tab_style, tab_tm);
         return;
@@ -11709,6 +11725,65 @@ unsafe fn paint_dock_tabs_styled(
 ) {
     let k = s.scale;
     let tk = Tokens::new(k);
+    if style == 4 {
+        // 2026-11-21 版式稿：field 内衬容器 + 等分文字页签，选中走中性 seg 底
+        // ——与编辑页右栏同一段 `ui::kit::tab_strip`，两栏页签条是同一份代码。
+        // 主题色实底仍只留给按钮/分段那一族，页签不再抢这一档。
+        let all: [(usize, &str, bool); 4] = [
+            (C_TAB_PV, "信息", a.pane_pv),
+            (C_TAB_ORG, "分类", a.org_open),
+            (C_TAB_CONV, "转换", a.conv_open),
+            (C_TAB_SEARCH, "搜图", a.search_open),
+        ];
+        let defs: Vec<(usize, &str)> = all
+            .iter()
+            .filter(|(_, _, open)| *open)
+            .map(|&(id, label, _)| (id, label))
+            .collect();
+        let labels: Vec<&str> = defs.iter().map(|d| d.1).collect();
+        let cells = ui::kit::tab_strip_cells(&tk, *head, labels.len());
+        let hot_ix = cells
+            .iter()
+            .position(|r| over(r, a.pt.0, a.pt.1))
+            .unwrap_or(usize::MAX);
+        let act_ix = defs
+            .iter()
+            .position(|(id, _)| {
+                let ti = match *id {
+                    C_TAB_PV => 2,
+                    C_TAB_ORG => 0,
+                    C_TAB_CONV => 1,
+                    _ => 3,
+                };
+                ti == active as usize
+            })
+            .unwrap_or(usize::MAX);
+        ui::kit::tab_strip(
+            hdc,
+            &tk,
+            &s.skin,
+            *head,
+            &labels,
+            act_ix,
+            hot_ix,
+            a.font_tab,
+            s.skin.pane_head,
+        );
+        for (i, &(id, _)) in defs.iter().enumerate() {
+            a.ui.add(
+                id,
+                ui::control::Role::Tab,
+                ui::control::Variant::Plain,
+                cells[i],
+                ui::control::State {
+                    hover: i == hot_ix,
+                    selected: i == act_ix,
+                    ..ui::control::State::default()
+                },
+            );
+        }
+        return;
+    }
     // 四档一律用页签自己的字号档（`font_tab`），与 0 档同源；这里不再按干净/老版式分字。
     let tsl = s.layout.slots.right.item("tabs");
     let pad = tsl
@@ -12134,6 +12209,43 @@ fn conv_pad(k: f64) -> i32 {
     (9.0 * k).round() as i32
 }
 
+/// 手风琴卡展开时卡体（卡头以下）的收口 y。
+/// 底色块必须画在控件之前——画在之后会把刚画好的控件全盖掉
+/// （2026-11-21「批量转换页面没有显示文件和选项」）。而控件是边画边推进 y 的，
+/// 收口要等画完才知道，所以这里按各卡的排布先算一遍，和编辑页右栏先算
+/// `body_h` 再铺 field 底色同一口径。各项与 `paint_conv` 里各卡的 y 推进逐行对应，
+/// 改控件排布时这里要同步。
+fn conv_card_bot(
+    top: i32,
+    folded: bool,
+    card: usize,
+    cap_h: i32,
+    rh: i32,
+    eh: i32,
+    gap: i32,
+    in_top: i32,
+    slh: i32,
+    tail: i32,
+) -> i32 {
+    if folded {
+        return top;
+    }
+    let mut h = in_top;
+    match card {
+        // 卡 0：格式 / 质量 / 输出目录 / 同名文件
+        0 => h += cap_h + rh + gap + cap_h + slh + gap + cap_h + eh + gap + cap_h + rh + gap,
+        // 卡 1：缩放 / 目标尺寸 / 允许放大 / 旋转 / 水平·垂直翻转 / 锐化半径·强度
+        1 => h += cap_h + rh + gap + cap_h + eh + gap + rh + gap + cap_h
+                + rh + gap + rh + gap + rh + gap + cap_h + slh + gap + cap_h + slh + gap,
+        // 卡 2：水印开关 / 位置 / 水印文字 / 字号 / 不透明度
+        2 => h += cap_h + rh + gap + rh + gap + cap_h + eh + gap + cap_h + slh + gap + cap_h + slh + gap,
+        // 卡 3：转换后改名 / 模板 / 起始编号
+        3 => h += rh + gap + cap_h + eh + gap + cap_h + rh + gap,
+        _ => {}
+    }
+    (top + h - gap + tail).max(top)
+}
+
 /// 横向分隔线唯一的取色口：批量转换页的分组线、右栏页签条底边共用这一支。
 /// 干净版式（`sf.frame=0`）取皮肤结构线 `line`，老版式取玻璃调色板 `ink2`——
 /// 原来两处各算一次，现在只在这里选一次，页签那条线不可能再和转换页的灰分家。
@@ -12172,37 +12284,65 @@ unsafe fn conv_rule(hdc: HDC, s: &Theme, r: &RECT, y: i32) {
 /// 线色和这一页页脚那条同档（本体往白 6%），第一组顶着页签条所以不给线。
 /// 返回标题字身实测高度：调用方按「缝 + 标题高 + gap」推进 y，标题下的缝才和
 /// 别的行距同一个数（cap_h 比字身高出的一截不再混进间距里）。
-unsafe fn conv_sec(hdc: HDC, a: &App, s: &Theme, r: RECT, label: &str, rule: bool) -> i32 {
-    let p = glass::pal(&s.skin);
-    let k = s.scale;
-    let pad = conv_pad(k);
-    // 标题到上面的缝：有线 = 线到标题一道缝；第一组没有线，标题就贴着矩形顶
-    // （矩形顶已经让过 body 的统一间距）。这一页所有竖向缝只有一个数：conv_sec_head。
-    let above = if rule { conv_sec_head(k) } else { 0 };
-    if rule {
-        // 线压在分组条上沿，上下各留 `conv_sec_head`：上一块内容和这一组标题到线的缝一样宽。
-        conv_rule(hdc, s, &r, r.top);
-    }
-    // 标题格按字身实测高度摆，不再给一条固定的 cap_h：那多出来的半个行距会让线下的缝
-    // 比线上的缝宽出一截（他 2026-11-02 点的"横线上下没有等距"）。
-    let th = text_sz(hdc, label, a.font_sec).1;
-    let tr = RECT {
-        // 稿子 .sec 和它下面那条 .seg 同一条左线：控件让了 9 的内衬，标题也得让。
-        left: r.left + pad,
-        top: r.top + above,
-        right: r.right,
-        bottom: r.top + above + th,
-    };
-    // 批量转换页的分组标题：文案紧凑，字与字之间不加额外字距。
-    txt(
-        hdc,
-        &tr,
-        label,
-        p.ink,
-        a.font_sec,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+/// 批量转换页的手风琴卡头（2026-11-21：整页按编辑页右栏的手风琴形式重排）：
+/// 图标 + 标题 + 右端箭头，整条可点折叠。形式与编辑页的卡头同一套
+/// （悬停雾、皮肤 g.icon 档的线性图标、次级字），尺寸随本页；底色不铺主题色——
+/// 转换页的卡没有「选中」语义，展开/折叠只由箭头方向表达。
+unsafe fn conv_card_head(
+    hdc: HDC,
+    a: &mut App,
+    s: &Theme,
+    r: RECT,
+    icon: &'static str,
+    // 当前图标主题里按语义名取到的那一枚；有就画它（跟主题换），没有才退回手画的 `icon`。
+    icon_key: &str,
+    title: &str,
+    folded: bool,
+    n: usize,
+) {
+    // 与编辑页右栏同一支卡头（kit::accordion_header）：展开态底变主题色、字取
+    // 反差墨；卡头图标走 iconzoom（悬停放大 + 头顶名字），与底坞图标同一套互动。
+    let tk = Tokens::new(s.scale);
+    let hot = over(&r, a.pt.0, a.pt.1);
+    // 图标尺寸走皮肤 g.icon，与底坞/菜单/树同一档（不再写死 15）。
+    let isz = tk.icon();
+    let ix = r.left + tk.px(10.0);
+    let iy = r.top + (r.bottom - r.top - isz) / 2;
+    let (gx, gy, gw, _gh) = iconzoom::hook(
+        &mut a.zoom, hdc, &s.skin, iconzoom::GRP_TABS, (C_FOLD + n) as u64,
+        // 名字传空：只放大不冒泡（卡上已有标题文字，同编辑页卡头）。
+        (ix, iy, isz), "", a.font, s.scale, iconzoom::Side::Below, &a.client, hot,
     );
-    th
+    a.zoom.hit_box(iconzoom::key(iconzoom::GRP_TABS, (C_FOLD + n) as u64), r);
+    // 点卡头折叠/展开：命中登记不能少（iconzoom 的 hit_box 只管悬停，不管点击）。
+    a.ui.add(
+        C_FOLD + n,
+        ui::control::Role::Button,
+        ui::control::Variant::Plain,
+        r,
+        ui::control::State {
+            hover: hot,
+            ..ui::control::State::default()
+        },
+    );
+    let cg = s.art.and_then(|set| set.glyph_named(icon_key));
+    ui::kit::accordion_header(
+        hdc,
+        &tk,
+        &s.skin,
+        r,
+        icon,
+        cg,
+        (gx, gy, gw),
+        title,
+        None,
+        !folded,
+        hot,
+        a.font,
+        a.font_sec,
+        s.skin.pane_head,
+        None,
+    );
 }
 
 /// 控件前面的小标题，右边可以跟一个当前值。
@@ -12320,9 +12460,19 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let gap = conv_sec_head(k);
     // 统一控件高度：格式/同名/缩放按钮、目录框、输入框、页脚「开始转换/重置」全取这一处。
     let ctrl_h = Tokens::new(k).ctrl_h();
+    // 手风琴卡（2026-11-21：整页按编辑页右栏的手风琴形式重排）：内衬与卡头高度
+    // 与编辑页同一档；卡框是透明体只描一圈 hairline 圆角，内容坐标不动。
+    let tkc = Tokens::new(k);
+    let in_x = tkc.px(10.0);
+    let in_top = tkc.px(6.0);
+    let head_h = tkc.px(38.0).max(ctrl_h);
+    let card_gap = tkc.px(8.0);
+    let pc = glass::pal(&s.skin);
     let rh = ctrl_h;
     let cap_h = s.row.max(16);
     let eh = ctrl_h;
+    let slh = (14.0 * k) as i32; // 滑杆轨道高，各卡滑杆都取这一档
+    let tail = tkc.px(6.0); // 卡体底部内衬
     let c3 = (cw - gap * 2) / 3;
     let c4 = (cw - gap * 3) / 4;
     let c5 = (cw - gap * 4) / 5;
@@ -12332,21 +12482,49 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     // 这一页从这里起推进命中表的矩形，到页脚前一段好整条挑出来裁（见下面 split_off）
     let hit_mark = a.ui.controls.len();
 
-    // —— 输出 ——
-    let th = conv_sec(
+    // —— 卡 0：输出 ——
+    let fold0 = a.conv_fold[0];
+    // 卡片左右各外扩 in_x，但要钳在正文裁剪区内——和右边同一个道理：
+    // 右边 xr 已让出 pad+sbw，外扩 10k 后被 sbw 吸收，始终落在 body 内；
+    // 左边 x0 只让出 pad(9k) < in_x(10k)，不钳就会越过 body.left 被裁掉
+    // （卡头左边框/圆角显示不全）。左右都钳一次，外扩只在余量允许的范围内生效。
+    let card_l = (x0 - in_x).max(body.left);
+    let card_r = (xr + in_x).min(body.right);
+    let c0_top = y;
+    let hdr0 = RECT {
+        left: card_l,
+        top: c0_top,
+        right: card_r,
+        bottom: c0_top + head_h,
+    };
+    // 卡体底色先铺（编辑页右栏同一支 Surface::Field）：必须在控件之前落笔，
+    // 否则会把刚画好的控件盖掉。收口 y 由排布预先算出，和下面实际推进一致。
+    let c0_bot = conv_card_bot(hdr0.bottom, fold0, 0, cap_h, rh, eh, gap, in_top, slh, tail);
+    if !fold0 {
+        let bh = c0_bot - hdr0.bottom;
+        let top_r = tkc.px(6.0).min((bh / 2).max(1));
+        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        glass::fill_round(
+            hdc,
+            &RECT { left: card_l, top: hdr0.bottom, right: card_r, bottom: c0_bot },
+            top_r, bot_r, s.skin.surface(Surface::Field), 255,
+        );
+        hline(hdc, card_l, card_r, hdr0.bottom, s.skin.border(BorderRole::Hair));
+    }
+    conv_card_head(
         hdc,
         a,
         s,
-        RECT {
-            left: g.left,
-            top: y,
-            right: g.right,
-            bottom: y + cap_h,
-        },
+        hdr0,
+        "M12 3v12 M7 10l5 5 5-5 M4 21h16",
+        "conv-output",
         "输出",
-        false,
+        fold0,
+        0,
     );
-    y += th + gap;
+    y = hdr0.bottom + in_top;
+    probe_line(&format!("CV0 top={} hdr={:?} fold={}", y, hdr0, fold0));
+    if !fold0 {
     conv_cap(
         hdc,
         a,
@@ -12361,6 +12539,7 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         "",
     );
     y += cap_h;
+    probe_line(&format!("CV0 mid y={} cap_h={} rh={}", y, cap_h, rh));
     // 名单和对话框那份同源：`encode::FORMATS` 是唯一出处，增删格式只改一处。
     // 与下面「同名文件 / 缩放 / 旋转」同一套：每枚独立按钮，段与段之间留 gap，
     // 不再坐在一条连体胶囊底上。格宽按当前格式数均分。
@@ -12474,25 +12653,59 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             a.conv_overwrite == *val,
         );
     }
-    // 到分割线的那条缝 = 统一间距；线到「调整」标题同宽。
     y += rh + gap;
+    }
+    // 卡 0 收口：底色已在卡头前铺好，这里只描一圈 hairline 圆角。
+    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
+    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
+    glass::ring(
+        hdc,
+        &RECT {
+            left: card_l,
+            top: c0_top,
+            right: card_r,
+            bottom: c0_bot,
+        },
+        tkc.radius(head_h),
+        pc.edge,
+    );
+    y = c0_bot + card_gap;
+    probe_line(&format!("CV0 bot={} y={}", c0_bot, y));
 
-    // —— 调整 ——
-    let sec_h = cap_h + conv_sec_head(k);
-    let th = conv_sec(
+    // —— 卡 1：调整 ——
+    let fold1 = a.conv_fold[1];
+    let c1_top = y;
+    let hdr1 = RECT {
+        left: card_l,
+        top: c1_top,
+        right: card_r,
+        bottom: c1_top + head_h,
+    };
+    let c1_bot = conv_card_bot(hdr1.bottom, fold1, 1, cap_h, rh, eh, gap, in_top, slh, tail);
+    if !fold1 {
+        let bh = c1_bot - hdr1.bottom;
+        let top_r = tkc.px(6.0).min((bh / 2).max(1));
+        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        glass::fill_round(
+            hdc,
+            &RECT { left: card_l, top: hdr1.bottom, right: card_r, bottom: c1_bot },
+            top_r, bot_r, s.skin.surface(Surface::Field), 255,
+        );
+        hline(hdc, card_l, card_r, hdr1.bottom, s.skin.border(BorderRole::Hair));
+    }
+    conv_card_head(
         hdc,
         a,
         s,
-        RECT {
-            left: g.left,
-            top: y,
-            right: g.right,
-            bottom: y + sec_h,
-        },
+        hdr1,
+        "M4 7h16 M4 12h16 M4 17h16 M9 5v4 M15 10v4 M11 15v4",
+        "conv-adjust",
         "调整",
-        true,
+        fold1,
+        1,
     );
-    y += conv_sec_head(k) + th + gap;
+    y = hdr1.bottom + in_top;
+    if !fold1 {
     conv_cap(
         hdc,
         a,
@@ -12705,23 +12918,58 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     };
     conv_slider(hdc, a, s, sr, C_SHARP, a.conv_sharp as i32, 0, 30);
     y += sr.bottom - sr.top + gap;
+    }
+    // 卡 1 收口：底色已在卡头前铺好，这里只描边。
+    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
+    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
+    glass::ring(
+        hdc,
+        &RECT {
+            left: card_l,
+            top: c1_top,
+            right: card_r,
+            bottom: c1_bot,
+        },
+        tkc.radius(head_h),
+        pc.edge,
+    );
+    y = c1_bot + card_gap;
 
-    // —— 水印 ——
-    let th = conv_sec(
+    // —— 卡 2：水印 ——
+    let fold2 = a.conv_fold[2];
+    let c2_top = y;
+    let hdr2 = RECT {
+        left: card_l,
+        top: c2_top,
+        right: card_r,
+        bottom: c2_top + head_h,
+    };
+    let c2_bot = conv_card_bot(hdr2.bottom, fold2, 2, cap_h, rh, eh, gap, in_top, slh, tail);
+    if !fold2 {
+        let bh = c2_bot - hdr2.bottom;
+        let top_r = tkc.px(6.0).min((bh / 2).max(1));
+        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        glass::fill_round(
+            hdc,
+            &RECT { left: card_l, top: hdr2.bottom, right: card_r, bottom: c2_bot },
+            top_r, bot_r, s.skin.surface(Surface::Field), 255,
+        );
+        hline(hdc, card_l, card_r, hdr2.bottom, s.skin.border(BorderRole::Hair));
+    }
+    conv_card_head(
         hdc,
         a,
         s,
-        RECT {
-            left: g.left,
-            top: y,
-            right: g.right,
-            bottom: y + sec_h,
-        },
+        hdr2,
+        "M12 3c3 4 6 7 6 11a6 6 0 0 1-12 0c0-4 3-7 6-11Z",
+        "conv-watermark",
         "水印",
-        true,
+        fold2,
+        2,
     );
+    y = hdr2.bottom + in_top;
+    if !fold2 {
     // 单位说明单独一行，和这一页其它文字同一个左内衬起点。
-    y += conv_sec_head(k) + th + gap;
     txt(
         hdc,
         &RECT {
@@ -12834,22 +13082,57 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     };
     conv_slider(hdc, a, s, sr, C_WM_OPAC, a.conv_wm_opac as i32, 0, 100);
     y += sr.bottom - sr.top + gap;
+    }
+    // 卡 2 收口：底色已在卡头前铺好，这里只描边。
+    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
+    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
+    glass::ring(
+        hdc,
+        &RECT {
+            left: card_l,
+            top: c2_top,
+            right: card_r,
+            bottom: c2_bot,
+        },
+        tkc.radius(head_h),
+        pc.edge,
+    );
+    y = c2_bot + card_gap;
 
-    // —— 重命名 ——
-    let th = conv_sec(
+    // —— 卡 3：重命名 ——
+    let fold3 = a.conv_fold[3];
+    let c3_top = y;
+    let hdr3 = RECT {
+        left: card_l,
+        top: c3_top,
+        right: card_r,
+        bottom: c3_top + head_h,
+    };
+    let c3_bot = conv_card_bot(hdr3.bottom, fold3, 3, cap_h, rh, eh, gap, in_top, slh, tail);
+    if !fold3 {
+        let bh = c3_bot - hdr3.bottom;
+        let top_r = tkc.px(6.0).min((bh / 2).max(1));
+        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        glass::fill_round(
+            hdc,
+            &RECT { left: card_l, top: hdr3.bottom, right: card_r, bottom: c3_bot },
+            top_r, bot_r, s.skin.surface(Surface::Field), 255,
+        );
+        hline(hdc, card_l, card_r, hdr3.bottom, s.skin.border(BorderRole::Hair));
+    }
+    conv_card_head(
         hdc,
         a,
         s,
-        RECT {
-            left: g.left,
-            top: y,
-            right: g.right,
-            bottom: y + sec_h,
-        },
+        hdr3,
+        "M4 5h16v3H4Z M4 12h10v3H4Z M4 19h16v3H4Z",
+        "conv-rename",
         "重命名",
-        true,
+        fold3,
+        3,
     );
-    y += conv_sec_head(k) + th + gap;
+    y = hdr3.bottom + in_top;
+    if !fold3 {
     conv_check(
         hdc,
         a,
@@ -12939,6 +13222,23 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         false,
     );
     y += rh + gap;
+    }
+    // 卡 3 收口（页脚在滚动区外，最后一张卡的框也画在裁剪里，滚出部分自然裁掉）：
+    // 底色已在卡头前铺好，这里只描边。
+    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
+    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
+    glass::ring(
+        hdc,
+        &RECT {
+            left: card_l,
+            top: c3_top,
+            right: card_r,
+            bottom: c3_bot,
+        },
+        tkc.radius(head_h),
+        pc.edge,
+    );
+    y = c3_bot + card_gap;
 
     let content_h = (y + a.conv_scroll - top0 + pad).max(1);
     let body_h = (body.bottom - body.top).max(1);
@@ -13323,6 +13623,16 @@ unsafe fn close_conv_panel(hwnd: HWND) {
 /// 退页、还自动加宽这些口径都跟原先点 ✕ 一字不差。
 unsafe fn conv_command(hwnd: HWND, id: usize, x: i32, r: &RECT, dbl: bool) -> bool {
     match id {
+        // 手风琴卡头：点一下折叠/展开那一卡；双击同单击（折叠不认手势）。
+        id if (C_FOLD..C_FOLD + 4).contains(&id) => {
+            let n = id - C_FOLD;
+            let mut g = app_lock();
+            g.conv_fold[n] = !g.conv_fold[n];
+            g.conv_max_scroll = 0; // 内容高度变了，滚动先归零兜底
+            drop(g);
+            refresh(hwnd);
+            return true;
+        }
         C_TAB_ORG => {
             if dbl {
                 command(hwnd, M_ORG_CLOSE);
@@ -27653,7 +27963,7 @@ unsafe fn toast_tick(hwnd: HWND) {
 
 unsafe fn paint(hwnd: HWND) {
     // 工具栏图标用哪套开源库，画图标的那几层手上没有 Theme，一帧开头记一次就够。
-    ICON_SET.set(app_lock().th.art);
+    glyphs::set_current(app_lock().th.art);
     // 顶条胶囊的宽度是按**上一帧**量出来的内容宽排的（`zones` 跑在 `paint_path` 前面，
     // 那时候还没有 hdc 去量字）。换目录时路径长短一变，这一帧仍按旧宽度排：面包屑
     // 缩成 …、查找胶囊被挤成一截，要等下一条鼠标消息才恢复——看着就是"进目录路径
@@ -28073,7 +28383,7 @@ unsafe fn paint_now(hwnd: HWND) {
     // 中间就多一帧网格——"进软件闪一下"闪的就是这一帧。首帧必须和 `paint()`
     // 的查看器分支画同一套东西。
     if xsee_host::viewer::is_open() && !xsee_host::viewer::is_leaving() {
-        ICON_SET.set(app_lock().th.art);
+        glyphs::set_current(app_lock().th.art);
         let mem = CreateCompatibleDC(Some(hdc));
         let (bmp, _) = back_bmp(
             hdc,
@@ -28131,11 +28441,11 @@ unsafe fn paint_now(hwnd: HWND) {
         PAINTED.store(true, Ordering::Relaxed);
     } else {
         // 悬停预览换图标档走的就是这条同步直画：`paint` 开头会把当帧图标库记进
-        // `ICON_SET`，这里漏了这一句，画图标的那几层还按上一套库出图，指上去
+        // `glyphs::set_current`，这里漏了这一句，画图标的那几层还按上一套库出图，指上去
         // 看着纹丝不动；`refresh_ctx_pop_backdrop` 随后又把排队的 WM_PAINT
         // 核销掉，新库一直等不到下一次整帧——只有点中（`restyle` 重排一次）
         // 才换成新的。必须和 `paint` 同一口径在这里也记一次。
-        ICON_SET.set(app_lock().th.art);
+        glyphs::set_current(app_lock().th.art);
         render_into(hwnd, hdc, false, &rc);
     }
     let _ = ReleaseDC(Some(hwnd), hdc);
@@ -38897,6 +39207,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 fn main() {
+    // MSVC vcomp 的空闲线程默认在屏障上自旋烧核（数百毫秒），把交错其间的
+    // 串行算子段拖慢 20-40%。PASSIVE=空闲即睡眠，唤醒开销微秒级——实测编辑
+    // 算子全线提速（guided 123→81ms、defringe 75→49ms）。必须在首个 OpenMP
+    // 区域（RAW 解码/编辑算子）之前设置，放在 main 第一行。
+    unsafe { std::env::set_var("OMP_WAIT_POLICY", "PASSIVE"); }
     // 启动探针：设了 XSEE_PROBE=<日志路径> 就不显示窗口，只把各阶段耗时写进去再退出。
     // 测试启动慢用，正常双击不受影响。
     let probe_path = std::env::var_os("XSEE_PROBE");

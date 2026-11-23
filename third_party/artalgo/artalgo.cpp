@@ -44,8 +44,11 @@ inline M3 inverse(const M3&a){
 // iccmatrices.h 常量表
 static const M3 M_XYZ_REC2020={{{0.6734241f,0.1656411f,0.1251286f},{0.2790177f,0.6753402f,0.0456377f},{-0.0019300f,0.0299784f,0.7973330f}}};
 static const M3 M_REC2020_XYZ={{{1.6473376f,-0.3935675f,-0.2359961f},{-0.6826036f,1.6475887f,0.0128190f},{0.0296524f,-0.0628993f,1.2531279f}}};
-static const M3 M_XYZ_SRGB={{{0.4360747f,0.3850649f,0.1430804f},{0.2225045f,0.7168786f,0.0606169f},{0.0139322f,0.0971045f,0.7141733f}}};
-static const M3 M_SRGB_XYZ={{{3.1338561f,-1.6168667f,-0.4906146f},{-0.9787684f,1.9161415f,0.0334540f},{0.0719453f,-0.2289914f,1.4052427f}}};
+// ART 输出 profile 是 RTv2_sRGB，不是标准 sRGB：用它的 ICC matrix (RTv2_OM,
+// iccstore.cc:1259) 替代 iccmatrices.h 的 xyz_sRGB。Rust 侧 art.rs RTv2_OM / inv3 同值，
+// 保证 neutral_state 的 to_out/to_work 与 rec2020_to_srgb 用同一个输出矩阵。
+static const M3 M_XYZ_SRGB={{{0.43603516f,0.38511658f,0.14305115f},{0.22248840f,0.71690369f,0.06060791f},{0.01391602f,0.09706116f,0.71391296f}}};
+static const M3 M_SRGB_XYZ={{{3.13427431f,-1.61727402f,-0.49073480f},{-0.97879557f,1.91616160f,0.03345405f},{0.07197855f,-0.22898989f,1.40574837f}}};
 
 // color.cc:38-78
 inline void XYZ_D50_to_D65(float&X,float&Y,float&Z){static const M3 M={{{0.9555766f,-0.0230393f,0.0631636f},{-0.0282895f,1.0099416f,0.0210077f},{0.0122982f,-0.0204830f,1.3299098f}}};V3 r=dot(M,V3(X,Y,Z));X=r[0];Y=r[1];Z=r[2];}
@@ -185,6 +188,9 @@ extern "C" void artalgo_neutral_state(float*ws_o,float*iws_o,float*to_out_o,floa
 extern "C" void artalgo_neutral(float*rgb,const float*curve_lut,
         const float*to_out_v,const float*to_work_v,const float*iws_v,
         float rhue,float bhue,float yhue,float rrange,float brange,float yrange){
+    // 严格按 ART curves.cc:1014-1110 NeutralToneCurve::BatchApply：
+    // 输入 rgb 为 0..65535（调用方 *65535），内部统一归一到 0..1 域运算，末尾乘回。
+    // 之前本函数漏了入口归一，全程在 0..65535 域算，LUT 索引溢出→全黑/崩溃。
     M3 to_out,to_work,iws,ws=M_XYZ_REC2020;
     for(int i=0;i<3;i++)for(int j=0;j<3;j++){to_out[i][j]=to_out_v[i*3+j];to_work[i][j]=to_work_v[i*3+j];iws[i][j]=iws_v[i*3+j];}
     static const float dl[3]={1.1f,1.2f,1.5f}, th[3]={0.85f,0.75f,0.95f};
@@ -193,18 +199,30 @@ extern "C" void artalgo_neutral(float*rgb,const float*curve_lut,
     auto compr=[&](float x,int i){return s[i]*sqrtf(x-th[i]+SQR(s[i])/4.f)-s[i]*sqrtf(SQR(s[i])/4.f)+th[i];};
     auto gauss=[](float x,float b,float c){return expf(-SQR(x-b)/(2.f*SQR(c)));};
 
-    float r0=amax(rgb[0],0.f),g0=amax(rgb[1],0.f),b0=amax(rgb[2],0.f);
-    float jz,cz,hue;rgb2jzczhz(r0,g0,b0,jz,cz,hue,ws);
-    float ilum=jz, iy=(r0+g0+b0)/3.f;
-    V3 rv=dot(to_out,V3(r0,g0,b0));float r=rv[0],g=rv[1],b=rv[2];
+    // ART: rgb[j] = max(in[j]/65535, 0) —— 0..1 域
+    float r=amax(rgb[0]/65535.f,0.f), g=amax(rgb[1]/65535.f,0.f), b=amax(rgb[2]/65535.f,0.f);
+    float jz,cz,hue;rgb2jzczhz(r,g,b,jz,cz,hue,ws);
+    float ilum=jz, iy=(r+g+b)/3.f;
+    V3 rv=dot(to_out,V3(r,g,b));r=rv[0];g=rv[1];b=rv[2];
     float ac=amax(r,amax(g,b)),aac=fabsf(ac);
     float d[3]={0,0,0};if(ac!=0.f){d[0]=(ac-r)/aac;d[1]=(ac-g)/aac;d[2]=(ac-b)/aac;}
     float cd[3]={d[0]<th[0]?d[0]:compr(d[0],0),d[1]<th[1]?d[1]:compr(d[1],1),d[2]<th[2]?d[2]:compr(d[2],2)};
     r=ac-cd[0]*aac;g=ac-cd[1]*aac;b=ac-cd[2]*aac;
     rv=dot(to_work,V3(r,g,b));r=rv[0];g=rv[1];b=rv[2];
     float oy=(r+g+b)/3.f;
-    if(oy>0.f){float f=iy/oy;r*=f;g*=f;b*=f;filmlike_clip(&r,&g,&b,65535.f);}
-    auto lut=[&](float v){float nt=v*65535.f;int idx=(int)amax(nt,0.f);if(idx>65535)idx=65535;return curve_lut[idx]/65535.f;};
+    if(oy>0.f){float f=iy/oy;r*=f;g*=f;b*=f;filmlike_clip(&r,&g,&b,65535.f);} // ART Lmax=whitept，0..1 域不触发
+    // ART curves::setLutVal: nt=rgb*65535（rgb∈0..1 → nt∈0..65535），
+    // val=lut[nt]（值域 0..65535），再 nt/65535 回到 0..1。带线性插值 + 安全 clamp。
+    auto lut=[&](float v){
+        float nt=v*65535.f;
+        if(!(nt>0.f)) return 0.f;             // NaN 或 <=0
+        if(nt>=65535.f) return curve_lut[65535]/65535.f;
+        int idx=(int)nt;                       // 0..65534，安全
+        float d=nt-(float)idx;
+        float a=curve_lut[idx]/65535.f;
+        float b=curve_lut[idx+1]/65535.f;
+        return a+(b-a)*d;                      // 线性插值
+    };
     r=lut(r);g=lut(g);b=lut(b);
     float jz2,cz2,h2;rgb2jzczhz(r,g,b,jz2,cz2,h2,ws);
     float hue2=hue;
@@ -214,7 +232,8 @@ extern "C" void artalgo_neutral(float*rgb,const float*curve_lut,
     float ccf=ilum>1e-5f?(1.f-(LIM01((olum/ilum)-1.f)*0.2f)):1.f;
     ccf=LIM01(ccf+0.5f*gauss(hue2,yhue,yrange));sat*=ccf;
     jzczhz2rgb(jz2,sat,hue2,r,g,b,iws);
-    rgb[0]=LIM01(r);rgb[1]=LIM01(g);rgb[2]=LIM01(b);
+    // ART: rc = LIM(rgb*65535, 0, whitept) —— 回 0..65535
+    rgb[0]=amax(r*65535.f,0.f);rgb[1]=amax(g*65535.f,0.f);rgb[2]=amax(b*65535.f,0.f);
 }
 
 extern "C" void artalgo_expcomp(float*rgb,float exp_comp,float black){
@@ -223,8 +242,10 @@ extern "C" void artalgo_expcomp(float*rgb,float exp_comp,float black){
 }
 
 extern "C" unsigned char artalgo_srgb_encode(float linear){
+    // ART color.h:692-694 gamma2：连续版 sRGB，阈值 0.003040/斜率 12.92310
+    // （不是标准 sRGB 的 0.0031308/12.92）。sRGBGammaCurve=2.4。
     float c=LIM01(linear);
-    float s=c<=0.0031308f?12.92f*c:1.055f*powf(c,1.f/2.4f)-0.055f;
+    float s=c<=0.003040f?12.92310f*c:1.055f*expf(logf(c)/2.4f)-0.055f;
     return (unsigned char)(LIM01(s)*255.f+0.5f);
 }
 

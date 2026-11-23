@@ -913,7 +913,10 @@ pub struct RoundScope {
     old: HGDIOBJ,
     bits: *mut u32,
     r: RECT,
-    rad: i32,
+    /// 上 / 下两角的圆角半径。相等时就是普通四角圆；只有下角要收时传 `(0, rad)`。
+    /// 分开存是为了让「内栏下边两角」这类只收半边的调用点也能走覆盖率这一支。
+    ra: i32,
+    rb: i32,
     /// 底图抄到了没有；抄不到就只还原裁剪，不要拿黑面去盖。
     painted: bool,
     /// 这块的离屏面是从池里借的：round_end 还池不销毁。池命中时零分配。
@@ -929,7 +932,13 @@ thread_local! {
 }
 
 /// 开一块圆角作用域。内部把这块底图抄进离屏面，并把裁剪区收成 `r` 的矩形。
+/// 四角同半径；只收下角用 [`round_begin2`]。
 pub unsafe fn round_begin(hdc: HDC, r: &RECT, rad: i32) -> RoundScope {
+    round_begin2(hdc, r, rad, rad)
+}
+
+/// 同 [`round_begin`]，但上 / 下两角半径分开给：`ra=0, rb=rad` 就只收下边两角。
+pub unsafe fn round_begin2(hdc: HDC, r: &RECT, ra: i32, rb: i32) -> RoundScope {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     // 旧裁剪先存着：GDI 的裁剪区没有栈。
     let keep = CreateRectRgn(0, 0, 0, 0);
@@ -1006,7 +1015,8 @@ pub unsafe fn round_begin(hdc: HDC, r: &RECT, rad: i32) -> RoundScope {
         old,
         bits: bits as *mut u32,
         r: *r,
-        rad,
+        ra,
+        rb,
         painted,
         pooled,
     }
@@ -1025,16 +1035,19 @@ pub unsafe fn round_end(hdc: HDC, sc: RoundScope) {
     }
     let (w, h) = (sc.r.right - sc.r.left, sc.r.bottom - sc.r.top);
     if sc.painted && !sc.bmp.is_invalid() && !sc.bits.is_null() && w > 0 && h > 0 {
-        // 覆盖率只在四角 rad×rad 里小于 255：直边和中间全是全盖（还原 alpha=0，
-        // 逐像素预乘了也是白写）。预乘和回写都只做四角——一屏几十张卡每圈省下
-        // 几万像素的无效循环，像素结果与整卡处理逐位一致。
-        let rad = sc.rad.min(w / 2).min(h / 2).max(0);
-        if rad > 0 {
-            let cov = cov_mask(w, h, sc.rad, sc.rad);
+        // 覆盖率只在有圆角的那两角 rr×rr 里小于 255：直边和中间全是全盖（还原 alpha=0，
+        // 逐像素预乘了也是白写）。预乘和回写都只做需要收的那几角——一屏几十张卡每圈省下
+        // 几万像素的无效循环，像素结果与整卡处理逐位一致。上/下半径分开后，只收下角的
+        // 调用点上边两角 alpha 恒为 0，直接跳过。
+        let cap = w.min(h) / 2;
+        let ra = sc.ra.clamp(0, cap);
+        let rb = sc.rb.clamp(0, cap);
+        if ra > 0 || rb > 0 {
+            let cov = cov_mask(w, h, ra, rb);
             let px = sc.bits;
-            let premul = |cx: i32, cy: i32| {
-                for y in cy..cy + rad {
-                    for x in cx..cx + rad {
+            let premul = |cx: i32, cy: i32, rr: i32| {
+                for y in cy..cy + rr {
+                    for x in cx..cx + rr {
                         let i = (y * w + x) as usize;
                         let a = 255 - cov[i] as u32;
                         let v = *px.add(i);
@@ -1049,30 +1062,42 @@ pub unsafe fn round_end(hdc: HDC, sc: RoundScope) {
                     }
                 }
             };
-            premul(0, 0);
-            premul(w - rad, 0);
-            premul(0, h - rad);
-            premul(w - rad, h - rad);
+            if ra > 0 {
+                premul(0, 0, ra);
+                premul(w - ra, 0, ra);
+            }
+            if rb > 0 {
+                premul(0, h - rb, rb);
+                premul(w - rb, h - rb, rb);
+            }
             let bf = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            for (cx, cy) in [(0, 0), (w - rad, 0), (0, h - rad), (w - rad, h - rad)] {
+            let mut corner = |cx: i32, cy: i32, rr: i32| {
                 let _ = AlphaBlend(
                     hdc,
                     sc.r.left + cx,
                     sc.r.top + cy,
-                    rad,
-                    rad,
+                    rr,
+                    rr,
                     sc.mem,
                     cx,
                     cy,
-                    rad,
-                    rad,
+                    rr,
+                    rr,
                     bf,
                 );
+            };
+            if ra > 0 {
+                corner(0, 0, ra);
+                corner(w - ra, 0, ra);
+            }
+            if rb > 0 {
+                corner(0, h - rb, rb);
+                corner(w - rb, h - rb, rb);
             }
         }
     }
@@ -4545,6 +4570,20 @@ mod tests {
         let _ = ring_mask(w, h, rad, 1);
         let (_, misses3) = cov_cache_stats();
         assert!(misses3 >= 2, "描边内圈也要走缓存，不该每次重算");
+    }
+
+    #[test]
+    fn cov_mask_bottom_only_leaves_top_square() {
+        // 编辑页右栏内栏只收下边两角：ra=0 的上角必须全盖，rb=rad 的下角要收圆。
+        let (w, h, rad) = (40, 30, 10);
+        let m = cov_mask(w, h, 0, rad);
+        assert_eq!(m[0], 255, "左上角不该收");
+        assert_eq!(m[(w - 1) as usize], 255, "右上角不该收");
+        let bl = m[((h - 1) * w) as usize];
+        let br = m[((h - 1) * w + (w - 1)) as usize];
+        assert!(bl < 255, "左下角应收圆：{bl}");
+        assert!(br < 255, "右下角应收圆：{br}");
+        assert_eq!(m[((h - 1) * w + w / 2) as usize], 255, "下边直段仍全盖");
     }
 
     #[test]

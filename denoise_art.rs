@@ -947,7 +947,7 @@ fn calculate_subsampling(w: usize, h: usize, r: usize) -> usize {
 }
 
 /// guidedFilter（guidedfilter.cc:175，Fast Guided Filter）
-fn guided_filter(
+pub(crate) fn guided_filter(
     guide: &[f32],
     src: &[f32],
     dst: &mut [f32],
@@ -1099,6 +1099,19 @@ pub struct Params {
     pub aggressive: bool,
     pub smoothing: bool,
     pub guided_radius: usize,
+    /// ART [Denoise] Gamma（1..3，默认 1.7）：去噪前进 gamma 编码、出去逆 gamma。
+    pub gamma: f32,
+    /// false = RGB 工作矩阵（Rec2020），true = Lab（D50 XYZ）。两者共用同一套
+    /// rgb2yuv/yuv2rgb 往返，只是工作矩阵不同 → 色度分离口径不同。
+    pub lab_mode: bool,
+    /// Detail recovery（0..100，默认 50）：把小波缩限抹掉的细节按强度加回。
+    pub luminance_detail: f32,
+    /// Detail threshold（0..100，默认 0）：残差结构低于此阈值不加回，防把噪声加回。
+    pub detail_threshold: f32,
+    /// false = Manual（用 chrominance* 三参），true = Automatic（MAD 从图像估色度噪声）。
+    pub chroma_auto: bool,
+    /// Automatic reduction strength（0..1，默认 1）：自动估计值的整体缩放。
+    pub auto_strength: f32,
 }
 
 impl Default for Params {
@@ -1111,8 +1124,39 @@ impl Default for Params {
             aggressive: true,
             smoothing: true,
             guided_radius: 3,
+            gamma: GAMMA,
+            lab_mode: false,
+            luminance_detail: 50.0,
+            detail_threshold: 0.0,
+            chroma_auto: false,
+            auto_strength: 1.0,
         }
     }
+}
+
+/// Chrominance=Automatic 的等效简化：从半分辨率采样的 a/b 通道算 MAD，
+/// 换算成与 Manual 口径一致的 noisevar 根值（realred/realblue），再乘
+/// reduction strength。ART 的 denoiseComputeParams 是带 crop 分析的完整实现，
+/// 这里取其核心（色度噪声的鲁棒估计）而不搬 GUI 的裁剪交互。
+fn auto_chroma(img: &[[f32; 3]], w: usize, h: usize, m: &M3, strength: f32) -> (f32, f32) {
+    let mut a_vals = Vec::with_capacity((w / 2) * (h / 2));
+    let mut b_vals = Vec::with_capacity((w / 2) * (h / 2));
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(2) {
+            let px = img[y * w + x];
+            let xyz = rgbxyz(m, px[0] * MAXVALF, px[1] * MAXVALF, px[2] * MAXVALF);
+            let (aa, bb) = xyz2lab_ab(xyz[0], xyz[1], xyz[2]);
+            a_vals.push(aa);
+            b_vals.push(bb);
+        }
+    }
+    // MAD（已 /0.6745 归一化成标准差量纲）→ 与 manual 的 /10 口径对齐。
+    // Lab a/b 量程约 ±12800，中等纹理 MAD 常在几十~几百，映射到 0..100 的
+    // chrominance 尺度时按 /64 缩放，再 /10 得 noisevar 根值。
+    let mad_a = mad_rgb(&a_vals) / 64.0;
+    let mad_b = mad_rgb(&b_vals) / 64.0;
+    let s = strength.clamp(0.0, 1.0);
+    ((mad_a / 10.0 * s).max(0.001), (mad_b / 10.0 * s).max(0.001))
 }
 
 /// noiseCCurve（ipdenoise.cc:1886 Set）：FlatCurve 两点
@@ -1218,22 +1262,28 @@ pub fn run(img: &mut [[f32; 3]], w: usize, h: usize, m: &M3, p: &Params) {
 
     let noisevar_l = sqr((p.luminance / 125.0) * (1.0 + p.luminance / 25.0));
     let denoise_luminance = noisevar_l > 0.00001;
-    let interm_med = p.chrominance / 10.0;
-    let interm_red = if p.chrominance_rg > 0.0 {
-        p.chrominance_rg / 10.0
+
+    // Chrominance Method：Manual 用三参；Automatic 用半分辨率 a/b 的 MAD 估计
+    // 色度噪声（ART denoiseComputeParams 的等效简化口径），再乘 reduction strength。
+    let (mut realred, mut realblue) = if p.chroma_auto {
+        auto_chroma(img, w, h, m, p.auto_strength)
     } else {
-        p.chrominance_rg / 7.0
+        let interm_med = p.chrominance / 10.0;
+        let interm_red = if p.chrominance_rg > 0.0 {
+            p.chrominance_rg / 10.0
+        } else {
+            p.chrominance_rg / 7.0
+        };
+        let interm_blue = if p.chrominance_by > 0.0 {
+            p.chrominance_by / 10.0
+        } else {
+            p.chrominance_by / 7.0
+        };
+        (interm_med + interm_red, interm_med + interm_blue)
     };
-    let interm_blue = if p.chrominance_by > 0.0 {
-        p.chrominance_by / 10.0
-    } else {
-        p.chrominance_by / 7.0
-    };
-    let mut realred = interm_med + interm_red;
     if realred <= 0.0 {
         realred = 0.001;
     }
-    let mut realblue = interm_med + interm_blue;
     if realblue <= 0.0 {
         realblue = 0.001;
     }
@@ -1241,7 +1291,7 @@ pub fn run(img: &mut [[f32; 3]], w: usize, h: usize, m: &M3, p: &Params) {
     let noisevar_ab_b = sqr(realblue);
     let levwav = wavelet_levels(realred, realblue, nr_high, scale, w, h);
 
-    let gam = GAMMA;
+    let gam = p.gamma.clamp(1.0, 3.0);
     let gamthresh = GAMMA_THRESH;
     let gamslope = ((gamthresh.ln() as f64 / gam as f64).exp() as f32) / gamthresh;
     let gamcurve = gamma_lut(gam, gamthresh, gamslope);
@@ -1307,6 +1357,10 @@ pub fn run(img: &mut [[f32; 3]], w: usize, h: usize, m: &M3, p: &Params) {
             });
     }
 
+    // detail recovery 需要未去噪的 L 平面：在重建覆盖 pl 前留一份快照。
+    let detail_recover = p.luminance_detail > 0.0 && denoise_luminance;
+    let l_orig = if detail_recover { Some(pl.clone()) } else { None };
+
     // phases 2-6：L 分解 → madL → a/b 分解缩限重建 → L 缩限重建
     let mut ldec = decomposition(&pl, w, h, levwav);
     mark!("fill yuv+L dec");
@@ -1367,6 +1421,28 @@ pub fn run(img: &mut [[f32; 3]], w: usize, h: usize, m: &M3, p: &Params) {
         denoise_all_l(&mut ldec, &noisevarlum, &mad_l, scale, eps);
         let out = reconstruct(&mut ldec);
         pl.copy_from_slice(&out);
+    }
+
+    // Detail recovery（ipsharpen 无关，属 ipdenoise phase 7）：小波缩限把高频
+    // 细节连同噪声一起抹掉，这里把"原始 L - 去噪 L"的残差按结构门控加回。
+    // ART 用 sliding-window 64×64 DCT + 邻域平均权重做鲁棒结构估计；等效写法
+    // 在空间域做：box blur 残差得结构邻域 nbr，再用 1-exp(-nbr²/nv) 门控，
+    // 只有成片的结构才加回、孤立噪声被压住。detail=强度，threshold=门控阈值。
+    if let Some(ref orig) = l_orig {
+        let gain = (p.luminance_detail / 100.0).clamp(0.0, 1.0);
+        let mut resid = vec![0.0f32; n];
+        resid.par_iter_mut().zip(orig.par_iter()).zip(pl.par_iter())
+            .for_each(|((r, o), d)| { *r = o - d; });
+        let mut nbr = vec![0.0f32; n];
+        boxblur(&resid, &mut nbr, 2, 2, w, h);
+        // 阈值 0..100 → 噪声方差 (thr*20)^2；thr=0 时取很小值近似全通。
+        let tv = p.detail_threshold.clamp(0.0, 100.0) * 20.0;
+        let nv = (tv * tv).max(16.0);
+        pl.par_iter_mut().zip(resid.par_iter()).zip(nbr.par_iter())
+            .for_each(|((d, r), nb)| {
+                let factor = 1.0f32 - (-nb * nb / nv).exp();
+                *d += r * factor * gain;
+            });
     }
     mark!("L shrink+recon");
 

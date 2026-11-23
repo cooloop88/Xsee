@@ -1,9 +1,13 @@
 // 图形由 work/qc/xicon_add.py 从 Iconify 的 tabler 数据包取回摊平；
 // 补一枚就是往那张表里加一行再跑一次，别手改图形本体。
 //
-// 菜单（顶部菜单、右键菜单、子菜单）左边那一列图标。固定用 Tabler·线这一套，
-// 不跟着版式换：菜单是密排的文字列表，图标粗细随版式跳会变乱。
-// 图形原样取自 tabler，命令已摊平成运行时解析器认识的那几种。
+// 菜单（顶部菜单、右键菜单、子菜单）左边那一列图标。这一份 Tabler·线是**兜底**：
+// 现在所有取图口都先走 `glyphs::icon_named` 问当前图标库，这一套只在主题缺名字时顶上，
+// 免得老皮肤或某套上游缺图时界面开天窗。图形原样取自 tabler，
+// 命令已摊平成运行时解析器认识的那几种。
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use crate::glyphs::{Glyph, Part};
 
@@ -1418,6 +1422,130 @@ static G_zoom_scan: Glyph = Glyph {
     }],
 };
 
+// 图标互动这一组：固定 Tabler·线，取自 tabler 数据包摊平（见 work/qc/xicon_menu_fx.py）。
+// 图标互动（标题） = tabler/sparkles
+static G_icons_fx: Glyph = Glyph {
+    grid: 24.0,
+    parts: &[
+    Part {
+        d: "M 16 18 A 2 2 0 0 1 18 20 A 2 2 0 0 1 20 18 A 2 2 0 0 1 18 16 A 2 2 0 0 1 16 18 M 16 6 A 2 2 0 0 1 18 8 A 2 2 0 0 1 20 6 A 2 2 0 0 1 18 4 A 2 2 0 0 1 16 6 M 9 18 A 6 6 0 0 1 15 12 A 6 6 0 0 1 9 6 A 6 6 0 0 1 3 12 A 6 6 0 0 1 9 18",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }
+    ],
+};
+
+// 磁吸浮起 = tabler/magnet
+static G_magnet: Glyph = Glyph {
+    grid: 24.0,
+    parts: &[
+    Part {
+        d: "M 4 13 V 5 A 2 2 0 0 1 6 3 H 7 A 2 2 0 0 1 9 5 V 13 A 2 2 0 0 0 15 13 V 5 A 2 2 0 0 1 17 3 H 18 A 2 2 0 0 1 20 5 V 13 A 8 8 0 0 1 4 13 M 4 8 H 9 M 15 8 H 19",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }
+    ],
+};
+
+// 果冻按压 = tabler/hand-click
+static G_press: Glyph = Glyph {
+    grid: 24.0,
+    parts: &[
+    Part {
+        d: "M 8 13 V 4.5 A 1.5 1.5 0 0 1 11 4.5 V 12 M 11 11.5 V 9.5 A 1.5 1.5 0 0 1 14 9.5 V 12 M 14 10.5 A 1.5 1.5 0 0 1 17 10.5 V 12",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    },
+    Part {
+        d: "M 17 11.5 A 1.5 1.5 0 0 1 20 11.5 V 16 A 6 6 0 0 1 14 22 H 12 H 12.21 A 6 6 0 0 1 7.2 19.3 L 7 19 C 6.69 18.52 5.59 16.61 3.71 13.27 A 1.5 1.5 0 0 1 4.25 11.25 A 1.87 1.87 0 0 1 6.53 11.53 L 8 13 M 5 3 L 4 2 M 4 7 H 3 M 14 3 L 15 2 M 15 6 H 16",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }
+    ],
+};
+
+// 立体倾斜 = tabler/rotate-3d
+static G_tilt: Glyph = Glyph {
+    grid: 24.0,
+    parts: &[
+    Part {
+        d: "M 12 3 A 7 7 0 0 1 19 10 V 14 L 16 11 M 22 11 L 19 14 M 8 15.5 L 3 12.5 L 8 9.5 L 13 12.5 V 18 L 8 21 Z",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    },
+    Part {
+        d: "M 3 12.5 V 18 L 8 21 M 8 15.54 L 13 12.52",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }
+    ],
+};
+
+// 连锁弹跳 = tabler/bounce-right
+static G_bounce: Glyph = Glyph {
+    grid: 24.0,
+    parts: &[
+    Part {
+        d: "M 4 15.5 C 7 14.5 9.5 15 12 20 C 12.5 17 13.5 14.5 15 12 M 18 9 A 2 2 0 1 1 18 5 A 2 2 0 0 1 18 9",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }
+    ],
+};
+
+// 橡皮筋拖拽 = tabler/hand-grab
+static G_rubber: Glyph = Glyph {
+    grid: 24.0,
+    parts: &[
+    Part {
+        d: "M 8 11 V 7.5 A 1.5 1.5 0 0 1 11 7.5 V 10 M 11 9.5 V 6.5 A 1.5 1.5 0 0 1 14 6.5 V 10 M 14 7.5 A 1.5 1.5 0 0 1 17 7.5 V 10",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    },
+    Part {
+        d: "M 17 9.5 A 1.5 1.5 0 0 1 20 9.5 V 14 A 6 6 0 0 1 14 20 H 12 H 12.21 A 6 6 0 0 1 7.2 17.3 L 7 17 C 6.69 16.52 5.59 14.61 3.71 11.27 A 1.5 1.5 0 0 1 4.25 9.25 A 1.87 1.87 0 0 1 6.53 9.53 L 8 11",
+        fill: false,
+        even: false,
+        alpha: 1.0,
+        w: 2.0,
+        dx: 0.0,
+        dy: 0.0,
+    }
+    ],
+};
+
 pub static MAP: &[(usize, &Glyph)] = &[
     (101, &G_folder_open),
     (102, &G_folder_search),
@@ -1513,33 +1641,61 @@ pub static MAP: &[(usize, &Glyph)] = &[
     (354, &G_restore),
     (441, &G_rotate_clockwise),
     (442, &G_rotate_2),
+    // 图标互动后五档（M_IFX+1..+5）：此前空着，按动作各补一枚
+    // （磁吸/按压/倾斜/弹跳/拖拽）；放大那枚（230）沿用上面的 frame，没动。
+    (231, &G_magnet),
+    (232, &G_press),
+    (233, &G_tilt),
+    (234, &G_bounce),
+    (235, &G_rubber),
     (851, &G_search_off),
     (6999, &G_command),
 ];
 
-pub static SUBS: &[(&str, &Glyph)] = &[
-    ("主工具栏", &G_layout_navbar),
-    ("图标", &G_apps),
-    ("壁纸", &G_device_desktop),
-    ("密度", &G_line_height),
-    ("排列图标", &G_arrows_sort),
-    ("查看", &G_eye),
-    ("浏览器窗格", &G_layout_sidebar),
-    ("皮肤", &G_brush),
-    ("转到", &G_arrow_forward_up),
-    ("边框", &G_frame),
-    ("过滤", &G_filter),
+/// 子菜单那几行没有命令号，按名字前缀认。第二列是具名槽：主题里写了这枚就换主题那枚。
+pub static SUBS: &[(&str, &str, &Glyph)] = &[
+    ("主工具栏", "menu-main", &G_layout_navbar),
+    ("图标", "menu-icons", &G_apps),
+    ("壁纸", "menu-wallpaper", &G_device_desktop),
+    ("密度", "menu-density", &G_line_height),
+    ("排列图标", "menu-arrange", &G_arrows_sort),
+    ("查看", "menu-view", &G_eye),
+    ("浏览器窗格", "menu-pane", &G_layout_sidebar),
+    ("皮肤", "menu-skin", &G_brush),
+    ("转到", "menu-goto", &G_arrow_forward_up),
+    ("边框", "menu-frame", &G_frame),
+    ("过滤", "menu-filter", &G_filter),
+    ("图标互动", "menu-icons-fx", &G_icons_fx),
 ];
 
-/// 按命令号取图标；没登记的号返回 None，那一行就空着。
-pub fn find(id: usize) -> Option<&'static Glyph> {
+/// 固定表里按命令号取图（不查主题），回退链的最末一环才用它。
+pub fn find_fixed(id: usize) -> Option<&'static Glyph> {
     MAP.iter().find(|(k, _)| *k == id).map(|(_, g)| *g)
+}
+
+/// 命令号对应的具名槽（`cmd-<id>`）。名字按 id 缓存成 &'static，各窗口共用同一串。
+pub fn name_of(id: usize) -> &'static str {
+    static CACHE: OnceLock<Mutex<HashMap<usize, &'static str>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(s) = map.lock().unwrap().get(&id) {
+        return *s;
+    }
+    let s: &'static str = Box::leak(format!("cmd-{id}").into_boxed_str());
+    map.lock().unwrap().insert(id, s);
+    s
+}
+
+/// 按命令号取图标：先问当前图标库的 `cmd-<id>`，缺则退回固定表。
+pub fn find(id: usize) -> Option<&'static Glyph> {
+    crate::glyphs::icon_named(name_of(id)).or_else(|| find_fixed(id))
 }
 
 /// 带子菜单的那几行没有命令号，按名字前缀认。
 pub fn find_label(label: &str) -> Option<&'static Glyph> {
     let head = label.split('(').next().unwrap_or(label);
-    SUBS.iter().find(|(k, _)| *k == head).map(|(_, g)| *g)
+    SUBS.iter()
+        .find(|(k, _, _)| *k == head)
+        .and_then(|(_, name, g)| crate::glyphs::icon_named(name).or(Some(*g)))
 }
 
 /// 按语义名取图形：底坞、左栏、☰ 那几枚不带命令号的按钮用这一张。
@@ -1573,17 +1729,25 @@ pub static NAMED: &[(&str, &Glyph)] = &[
 ];
 
 /// 顶层菜单架那三条（工具/数据库/帮助）的图形。
-pub static TOPS: &[(&str, &Glyph)] = &[
-    ("工具", &G_tools),
-    ("数据库", &G_database),
-    ("帮助", &G_help_circle),
+pub static TOPS: &[(&str, &str, &Glyph)] = &[
+    ("工具", "top-tools", &G_tools),
+    ("数据库", "top-database", &G_database),
+    ("帮助", "top-help", &G_help_circle),
 ];
 
-pub fn named(key: &str) -> Option<&'static Glyph> {
+/// 固定表里按语义名取图（不查主题），回退链的最末一环。
+pub fn named_fixed(key: &str) -> Option<&'static Glyph> {
     NAMED.iter().find(|(k, _)| *k == key).map(|(_, g)| *g)
+}
+
+/// 按语义名取图：先问当前图标库，缺则退回固定 Tabler 表。
+pub fn named(key: &str) -> Option<&'static Glyph> {
+    crate::glyphs::icon_named(key)
 }
 
 pub fn top(name: &str) -> Option<&'static Glyph> {
     let head = name.split('(').next().unwrap_or(name);
-    TOPS.iter().find(|(k, _)| *k == head).map(|(_, g)| *g)
+    TOPS.iter()
+        .find(|(k, _, _)| *k == head)
+        .and_then(|(_, key, g)| crate::glyphs::icon_named(key).or(Some(*g)))
 }

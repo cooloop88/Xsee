@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>编辑页右栏 · 三方案（皮肤 / 主题色可切换）</title>
+<style>
+/* ============================================================
+   口径：整页颜色一律走 CSS 变量，不写死。
+   变量 ↔ 皮肤槽位 的对照见页尾表格。换皮肤 / 换主题色时三版一起变。
+   ============================================================ */
+*{box-sizing:border-box}
+html{background:#0d1014}
+body{margin:0;padding:0 0 60px;color:var(--ink2);
+  font:13px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+:root{
+  /* 下面这组会被 JS 按皮肤整体改写 */
+  --bg:#0a0c0f; --pane:rgba(255,255,255,.055); --card:#12151a; --field:#0e1116;
+  --ink:#e9edf2; --ink2:#9aa5b0; --ink3:#65707b;
+  --acc:#c8f050; --accInk:#0a0c0f; --accSoft:rgba(200,240,80,.14); --accDeep:#86a136;
+  --edge:rgba(255,255,255,.11); --ctlEdge:rgba(255,255,255,.10); --segOn:rgba(255,255,255,.15);
+  --r-panel:20px; --r-card:12px; --r-pill:999px; --blur:26px;
+  --shPane:0 22px 44px -22px rgba(0,0,0,.95);
+  --shCard:0 10px 26px -16px rgba(0,0,0,.9);
+  --t-fast:.12s; --t-in:.16s; --e:cubic-bezier(.16,1,.3,1);
+}
+
+/* ---------- 顶部说明 + 控制台 ---------- */
+.head{max-width:1140px;margin:0 auto;padding:28px 0 10px}
+.head h1{font:600 24px/1.3 Bahnschrift,"Segoe UI Semibold",sans-serif;color:#eef2f6;margin:0 0 8px}
+.head p{margin:0 0 4px;color:#8d9aa8;font-size:13px;line-height:1.85}
+.head b{color:#dbe3eb}
+.ctlbar{position:sticky;top:0;z-index:50;background:rgba(13,16,20,.94);
+  backdrop-filter:blur(12px);border-bottom:1px solid #232a33;margin-top:18px}
+.ctlbar .inner{max-width:1140px;margin:0 auto;padding:11px 0;display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.grp{display:flex;align-items:center;gap:8px}
+.grp>label{font-size:11px;color:#6f7c8a;letter-spacing:.6px;min-width:52px}
+.btn{border:1px solid #2c3540;background:#171c23;color:#9aa5b0;border-radius:8px;
+  padding:5px 11px;font:12px/1 "Segoe UI";cursor:pointer;transition:all var(--t-in) var(--e)}
+.btn:hover{border-color:#485563;color:#e9edf2}
+.btn.on{border-color:var(--acc);background:var(--accSoft);color:var(--acc)}
+.sw{width:22px;height:22px;border-radius:999px;border:2px solid transparent;cursor:pointer;
+  box-shadow:0 0 0 1px rgba(255,255,255,.14) inset;transition:transform var(--t-fast) var(--e)}
+.sw:hover{transform:scale(1.15)}
+.sw.on{border-color:#fff;box-shadow:0 0 0 2px #0d1014,0 0 0 3px currentColor}
+.readout{max-width:1140px;margin:10px auto 0;font:11px/1.6 Consolas,monospace;color:#61707e}
+.readout b{color:#93a1af;font-weight:400}
+
+/* ---------- 方案标题 ---------- */
+.board{max-width:1140px;margin:34px auto 0}
+.bhead{display:flex;align-items:baseline;gap:14px;margin-bottom:12px}
+.bhead .no{font:700 12px/1 Consolas,monospace;color:var(--acc);border:1px solid var(--acc);
+  border-radius:6px;padding:5px 8px;background:var(--accSoft)}
+.bhead h2{margin:0;font:600 18px/1.3 "Segoe UI";color:#e9edf2}
+.bhead .why{font:12px/1.5 Consolas,monospace;color:#6f7c8a}
+.bnote{max-width:1140px;margin:6px auto 0;color:#8493a2;font-size:12px;line-height:1.8}
+.bnote b{color:#c3cdd7}
+
+/* ---------- 模拟编辑窗 ---------- */
+.win{position:relative;width:1140px;height:660px;margin:12px auto 0;overflow:hidden;
+  background:var(--bg);border-radius:var(--r-panel);box-shadow:var(--shPane)}
+.win .tag{position:absolute;left:0;top:-22px;font:11px/1 Consolas,monospace;color:#5d6a78}
+.topbar{position:absolute;left:0;right:0;top:0;height:48px;display:flex;align-items:center;gap:14px;
+  padding:0 18px;border-bottom:1px solid var(--edge);color:var(--ink3);font-size:12px}
+.topbar .pill{display:flex;align-items:center;gap:8px;height:32px;padding:0 14px;border-radius:var(--r-pill);
+  background:var(--pane);border:1px solid var(--ctlEdge);color:var(--ink2)}
+.topbar .pill b{color:var(--ink);font-weight:600}
+.topbar .seg{margin-left:auto;display:flex;gap:2px;padding:3px;border-radius:10px;background:var(--pane);border:1px solid var(--ctlEdge)}
+.topbar .seg i{display:grid;place-items:center;width:30px;height:24px;border-radius:7px;font-style:normal;color:var(--ink3)}
+.topbar .seg i.on{background:var(--segOn);color:var(--ink)}
+.canvas{position:absolute;left:0;right:0;top:48px;bottom:44px;overflow:hidden;
+  background:linear-gradient(175deg,#16222e 0%,#33495a 34%,#5c6f72 48%,#7a6244 49%,#2b2118 100%)}
+.canvas::before{content:"";position:absolute;left:6%;top:8%;width:46%;height:62%;border-radius:50%;
+  background:radial-gradient(ellipse at 34% 32%,rgba(210,228,238,.75),rgba(60,86,105,.25) 62%,transparent 72%);
+  filter:blur(12px)}
+.canvas::after{content:"";position:absolute;right:-6%;top:30%;width:48%;height:70%;border-radius:50%;
+  background:radial-gradient(ellipse at 60% 40%,rgba(180,140,86,.35),transparent 70%);filter:blur(16px)}
+.canvas .badge{position:absolute;left:24px;bottom:18px;font:11px/1 Consolas,monospace;color:#d9e2ea;
+  background:rgba(6,9,12,.62);padding:7px 11px;border-radius:8px;letter-spacing:.3px}
+.canvas .cmp{position:absolute;left:50%;top:0;bottom:0;width:1px;background:rgba(255,255,255,.32)}
+.canvas .cmp::before{content:"原图";position:absolute;left:-34px;top:14px;font:11px/1 Consolas,monospace;color:rgba(255,255,255,.6)}
+.canvas .cmp::after{content:"当前";position:absolute;right:-34px;top:14px;font:11px/1 Consolas,monospace;color:rgba(255,255,255,.6)}
+.dock{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);height:34px;display:flex;align-items:center;
+  gap:3px;padding:0 8px;border-radius:var(--r-pill);background:var(--pane);border:1px solid var(--ctlEdge);
+  box-shadow:var(--shPane);backdrop-filter:blur(var(--blur))}
+.dock i{display:grid;place-items:center;width:28px;height:28px;border-radius:var(--r-pill);color:var(--ink3);font-style:normal}
+.dock i.on{background:var(--segOn);color:var(--acc)}
+.dock s{width:1px;height:18px;background:var(--edge);margin:0 6px}
+.dock em{font:11px/1 Consolas,monospace;color:var(--ink3);font-style:normal;padding:0 8px}
+.dock em b{color:var(--ink)}
+
+/* ---------- 右栏外壳 ---------- */
+.insp{position:absolute;right:14px;top:62px;bottom:60px;width:346px;display:flex;flex-direction:column;
+  border-radius:var(--r-panel);border:1px solid var(--edge);background:var(--pane);overflow:hidden;
+  box-shadow:var(--shPane);backdrop-filter:blur(var(--blur)) saturate(170%)}
+.tabs{display:flex;gap:2px;margin:12px 12px 8px;padding:4px;border-radius:12px;
+  background:var(--pane);border:1px solid var(--ctlEdge);flex:none}
+.tab{flex:1;display:flex;align-items:center;justify-content:center;gap:5px;height:30px;border-radius:8px;
+  font-size:12px;color:var(--ink3);cursor:pointer;transition:all var(--t-in) var(--e);white-space:nowrap}
+.tab svg{width:15px;height:15px}
+.tab:hover{color:var(--ink)}
+.tab.on{color:var(--ink);background:var(--segOn)}
+.tabs.solid .tab.on{background:var(--acc);color:var(--accInk)}
+.pg{flex:1;min-height:0;overflow:auto;padding:0 12px 12px;scrollbar-width:thin;
+  scrollbar-color:var(--edge) transparent}
+.pg::-webkit-scrollbar{width:5px}
+.pg::-webkit-scrollbar-thumb{background:var(--edge);border-radius:9px}
+.pghead{display:flex;align-items:baseline;gap:9px;padding:4px 2px 10px}
+.pghead b{font-size:15px;color:var(--ink);font-weight:600}
+.pghead span{font:11px/1 Consolas,monospace;color:var(--ink3)}
+.pghead .mini{margin-left:auto;font:11px/1 "Segoe UI";color:var(--ink3);background:none;border:0;cursor:pointer}
+.pghead .mini:hover{color:var(--acc)}
+
+/* ---------- 通用控件 ---------- */
+.ctl{display:flex;align-items:center;gap:8px;height:31px;min-width:0}
+.clab{width:82px;flex:none;font-size:12px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ctrack{position:relative;flex:1;min-width:34px;height:3px;border-radius:2px;background:var(--ctlEdge);cursor:pointer}
+.ctrack i{position:absolute;top:0;bottom:0;border-radius:2px;background:var(--ink3)}
+.ctrack b{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:var(--ink);
+  transform:translate(-50%,-50%);box-shadow:0 2px 6px -2px rgba(0,0,0,.8)}
+.ctl:hover .ctrack i{background:var(--acc)}
+.ctl:hover .ctrack b{background:var(--acc)}
+.cnum{display:flex;align-items:center;flex:none;height:24px;border:1px solid var(--ctlEdge);border-radius:7px;
+  background:var(--field);overflow:hidden}
+.cnum button{width:19px;height:100%;border:0;background:none;color:var(--ink3);font-size:12px;cursor:pointer}
+.cnum button:hover{color:var(--acc);background:var(--segOn)}
+.cnum span{width:42px;text-align:center;font:11px/1 Consolas,monospace;color:var(--ink2)}
+.ctl.chg .cnum span{color:var(--ink);font-weight:600}
+.crst{flex:none;width:19px;height:19px;border:0;border-radius:6px;background:none;color:var(--ink3);
+  font-size:14px;line-height:1;cursor:pointer;opacity:0}
+.ctl.chg .crst{opacity:1}
+.crst:hover{color:var(--acc);background:var(--segOn)}
+.ctl.ck{cursor:pointer}
+.cbox{display:grid;place-items:center;width:16px;height:16px;flex:none;border-radius:5px;
+  border:1px solid var(--ctlEdge);background:var(--field);color:transparent;font-size:11px}
+.ck.on .cbox{background:var(--acc);border-color:var(--acc);color:var(--accInk)}
+.cbo{display:flex;align-items:center;justify-content:space-between;flex:1;height:26px;padding:0 9px;
+  border:1px solid var(--ctlEdge);border-radius:7px;background:var(--field);color:var(--ink2);font-size:12px;cursor:pointer}
+.cbo .car{color:var(--ink3)}
+.ctl.info{height:auto;min-height:26px;padding:7px 9px;border-radius:8px;background:var(--field);
+  color:var(--ink3);font-size:11px;line-height:1.6;white-space:normal;border-left:2px solid var(--accDeep)}
+
+/* ===== 方案 A：手风琴，一次只开一组 ===== */
+.acc{margin-bottom:8px;border:1px solid var(--edge);border-radius:var(--r-card);overflow:hidden;
+  background:var(--card);box-shadow:var(--shCard)}
+.acc .ah{position:relative;display:flex;align-items:center;gap:9px;width:100%;height:40px;padding:0 11px;
+  border:0;background:transparent;color:var(--ink2);font:12.5px/1 "Segoe UI";text-align:left;cursor:pointer;
+  transition:background var(--t-in) var(--e),color var(--t-in) var(--e)}
+.acc .ah:hover{background:var(--segOn);color:var(--ink)}
+.acc .ah .ico,.wc .ico,.scard .ico{display:grid;place-items:center;width:24px;height:24px;flex:none;
+  border-radius:7px;background:var(--field);color:var(--ink3)}
+.acc .ah .ico svg,.wc .ico svg,.scard .ico svg{width:15px;height:15px}
+.acc .ah .ttl{font-weight:600}
+.acc .ah .badge{font:10px/1 Consolas,monospace;color:var(--acc);background:var(--accSoft);
+  padding:3px 6px;border-radius:5px}
+.acc .ah .chev{margin-left:auto;color:var(--ink3);font-size:14px;transition:transform var(--t-in) var(--e)}
+.acc.open{border-color:var(--accSoft)}
+.acc.open .ah{background:var(--accSoft);color:var(--acc)}
+.acc.open .ah .ico{color:var(--acc);background:var(--card)}
+.acc.open .ah .chev{color:var(--acc);transform:rotate(90deg)}
+.acc.open .ah::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--acc)}
+.acc .ab{padding:9px 11px 11px;background:var(--field);border-top:1px solid var(--edge)}
+
+/* ===== 方案 B：二级胶囊导航 + 单组工作区 ===== */
+.subnav{display:flex;gap:5px;overflow-x:auto;padding:0 0 10px;scrollbar-width:none}
+.subnav::-webkit-scrollbar{display:none}
+.spill{flex:none;height:28px;padding:0 12px;border-radius:var(--r-pill);border:1px solid var(--ctlEdge);
+  background:var(--pane);color:var(--ink3);font-size:12px;display:grid;place-items:center;cursor:pointer;
+  transition:all var(--t-in) var(--e)}
+.spill:hover{color:var(--ink);border-color:var(--edge)}
+.spill.on{background:var(--acc);border-color:var(--acc);color:var(--accInk);font-weight:600}
+.wc{flex:1;min-height:0;display:flex;flex-direction:column;border:1px solid var(--edge);
+  border-radius:var(--r-card);background:var(--card);overflow:hidden;box-shadow:var(--shCard)}
+.wc .wh{display:flex;align-items:center;gap:9px;height:44px;flex:none;padding:0 12px;
+  border-bottom:1px solid var(--edge);background:var(--pane)}
+.wc .wh b{font-size:13px;color:var(--ink)}
+.wc .wh small{font:11px/1 Consolas,monospace;color:var(--ink3);margin-left:auto}
+.wc .wb{flex:1;min-height:0;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:2px;
+  scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
+
+/* ===== 方案 C：分区标题 + 可并存卡片 + 底部状态条 ===== */
+.sec{margin-bottom:14px}
+.sech{display:flex;align-items:center;gap:8px;padding:2px 2px 7px}
+.sech .dot{width:6px;height:6px;border-radius:999px;background:var(--acc);box-shadow:0 0 0 3px var(--accSoft)}
+.sech b{font-size:11px;letter-spacing:1.2px;color:var(--ink2);font-weight:600}
+.sech i{flex:1;height:1px;background:var(--edge)}
+.sech span{font:10px/1 Consolas,monospace;color:var(--ink3)}
+.scard{border:1px solid var(--edge);border-radius:var(--r-card);background:var(--card);overflow:hidden;
+  margin-bottom:8px;box-shadow:var(--shCard)}
+.scard .sh{display:flex;align-items:center;gap:9px;width:100%;height:39px;padding:0 11px;border:0;
+  background:transparent;color:var(--ink2);font:12.5px/1 "Segoe UI";text-align:left;cursor:pointer}
+.scard .sh .ttl{font-weight:600}
+.scard .sh .cnt{font:10px/1 Consolas,monospace;color:var(--ink3)}
+.scard .sh .chev{margin-left:auto;color:var(--ink3);transition:transform var(--t-in) var(--e)}
+.scard.open .sh{color:var(--ink)}
+.scard.open .sh .chev{transform:rotate(90deg);color:var(--acc)}
+.scard.open .sh::after{content:"";position:absolute}
+.scard.open{border-color:var(--accSoft)}
+.scard .sb{padding:9px 11px 11px;background:var(--field);border-top:1px solid var(--edge);
+  box-shadow:inset 0 6px 12px -10px rgba(0,0,0,.9)}
+.status{position:sticky;bottom:-12px;display:flex;align-items:center;gap:8px;margin:2px -12px -12px;
+  height:34px;padding:0 13px;background:var(--pane);border-top:1px solid var(--edge);
+  backdrop-filter:blur(var(--blur));font:11px/1 Consolas,monospace;color:var(--ink3)}
+.status .cdot{width:6px;height:6px;border-radius:999px;background:var(--acc)}
+.status b{color:var(--acc);font-weight:600}
+.status button{margin-left:auto;border:0;background:none;color:var(--ink2);font:11px/1 "Segoe UI";cursor:pointer}
+.status button:hover{color:var(--acc)}
+
+/* ---------- 页尾对照表 ---------- */
+.map{max-width:1140px;margin:46px auto 0;border:1px solid #232a33;border-radius:12px;overflow:hidden}
+.map h3{margin:0;padding:14px 18px;font:600 14px/1 "Segoe UI";color:#dbe3eb;background:#141920;border-bottom:1px solid #232a33}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{padding:9px 14px;text-align:left;border-bottom:1px solid #1b222a;color:#8493a2}
+th{color:#61707e;font-weight:400;font-size:11px}
+td code{font:11px/1 Consolas,monospace;color:#c8f050}
+tr:last-child td{border-bottom:0}
+.map p{padding:12px 18px;margin:0;color:#71808e;font-size:12px;line-height:1.8;background:#11161c}
+</style>
+</head>
+<body>
+
+<div class="head">
+  <h1>编辑页右栏 · 三套布局方案</h1>
+  <p>三版用<b>同一份工具数据、同一套皮肤变量</b>渲染，只有「分组与折叠的组织方式」不同。顶部可换<b>皮肤</b>与<b>主题色</b>，三版会一起变——所以看到的差异只来自布局，不来自配色。</p>
+  <p>右栏宽度、页签高、圆角沿用皮肤 <b>L.right / L.right.tabs_h / g.radius</b>；控件全部是现有的 slider / combo / checkbox，没有引入新控件。</p>
+</div>
+
+<div class="ctlbar"><div class="inner">
+  <div class="grp"><label>皮肤</label><span id="skinBtns"></span></div>
+  <div class="grp"><label>主题色</label><span id="accBtns"></span></div>
+  <div class="grp"><label>页签样式</label>
+    <button class="btn on" data-act="tabstyle" data-v="fog">雾底选中</button>
+    <button class="btn" data-act="tabstyle" data-v="solid">主题色实底</button>
+  </div>
+  <div class="grp" style="margin-left:auto"><label>当前皮肤读数</label><span class="readout" id="readout" style="margin:0"></span></div>
+</div></div>
+
+<!-- ============ 方案 A ============ -->
+<div class="board">
+  <div class="bhead"><span class="no">A</span><h2>手风琴 · 单组展开</h2><span class="why">一次只开一组，展开组就是「当前工具」</span></div>
+  <div class="bnote"><b>解决的痛点：</b>折叠态与展开态用「主题色左立条 + 主题色浅底 + 主题色图标/标题」三重区分，一眼看出当前在调哪组；其余组收成一条标题带。像 ART 的工具面板，但不占额外宽度。</div>
+  <div class="win">
+    <span class="tag">编辑窗 · 1280×720 等比示意</span>
+    <div class="topbar"><div class="pill">DSC_0417.CR3 <b>·</b> 编辑</div><div class="seg"><i class="on">▦</i><i>▧</i><i>◫</i><i>⊞</i></div></div>
+    <div class="canvas"><span class="badge">DSC_0417.CR3 &nbsp; 6000×4000</span><span class="cmp"></span></div>
+    <div class="dock"><i>↶</i><i>↷</i><s></s><i class="on">✎</i><i>◧</i><i>⤢</i><s></s><em>预览 <b>100%</b></em></div>
+    <div class="insp" id="insp-A"></div>
+  </div>
+</div>
+
+<!-- ============ 方案 B ============ -->
+<div class="board">
+  <div class="bhead"><span class="no">B</span><h2>二级胶囊导航 · 单组工作区</h2><span class="why">页签选大类，胶囊选工具，正文只放当前工具</span></div>
+  <div class="bnote"><b>解决的痛点：</b>把「有哪些工具」全部摆在第二排胶囊上，分类一眼看全；正文区不再堆叠多张卡，不用滚动找参数。选中胶囊用<b>主题色实底</b>，和页签的灰底选中形成层级差。</div>
+  <div class="win">
+    <span class="tag">编辑窗 · 1280×720 等比示意</span>
+    <div class="topbar"><div class="pill">DSC_0417.CR3 <b>·</b> 编辑</div><div class="seg"><i class="on">▦</i><i>▧</i><i>◫</i><i>⊞</i></div></div>
+    <div class="canvas"><span class="badge">DSC_0417.CR3 &nbsp; 6000×4000</span><span class="cmp"></span></div>
+    <div class="dock"><i>↶</i><i>↷</i><s></s><i class="on">✎</i><i>◧</i><i>⤢</i><s></s><em>预览 <b>100%</b></em></div>
+    <div class="insp" id="insp-B"></div>
+  </div>
+</div>
+
+<!-- ============ 方案 C ============ -->
+<div class="board">
+  <div class="bhead"><span class="no">C</span><h2>分区标题 · 多卡并存</h2><span class="why">章节分组 + 可同时展开多张卡，底部常驻改动状态</span></div>
+  <div class="bnote"><b>解决的痛点：</b>先按语义分章节（基础影调 / 影调曲线 / 进阶…），再在章节里放卡片；卡片头与卡片体用「抬面 / 凹陷面」两种底色拉开层次，折叠卡只留一行。底部状态条常驻，告诉你改了几项、能不能一键还原。</div>
+  <div class="win">
+    <span class="tag">编辑窗 · 1280×720 等比示意</span>
+    <div class="topbar"><div class="pill">DSC_0417.CR3 <b>·</b> 编辑</div><div class="seg"><i class="on">▦</i><i>▧</i><i>◫</i><i>⊞</i></div></div>
+    <div class="canvas"><span class="badge">DSC_0417.CR3 &nbsp; 6000×4000</span><span class="cmp"></span></div>
+    <div class="dock"><i>↶</i><i>↷</i><s></s><i class="on">✎</i><i>◧</i><i>⤢</i><s></s><em>预览 <b>100%</b></em></div>
+    <div class="insp" id="insp-C"></div>
+  </div>
+</div>
+
+<div class="map">
+  <h3>颜色口径对照（三版共用，没有写死颜色）</h3>
+  <table>
+    <tr><th>CSS 变量</th><th>皮肤槽位 / 派生规则</th><th>用途</th></tr>
+    <tr><td><code>--bg</code></td><td>b.ground / canvas</td><td>编辑窗地面</td></tr>
+    <tr><td><code>--pane</code></td><td>pane / chrome（玻璃片）</td><td>右栏、页签条、底坞</td></tr>
+    <tr><td><code>--card</code></td><td>grid（比地面略亮的卡片实底）</td><td>工具卡面</td></tr>
+    <tr><td><code>--field</code></td><td>field / 凹陷灰面</td><td>卡内控件区、输入框、数值框</td></tr>
+    <tr><td><code>--ink / --ink2 / --ink3</code></td><td>ink / ink_dim / ink_off</td><td>标题 / 参数名 / 弱化说明</td></tr>
+    <tr><td><code>--acc</code></td><td>b.accent = sel / focus（同一支主题色）</td><td>展开态、选中胶囊、改动高亮、滑杆悬停</td></tr>
+    <tr><td><code>--accInk</code></td><td>b.inv = acc_ink</td><td>压在主题色底上的字与勾</td></tr>
+    <tr><td><code>--accSoft</code></td><td>mix(ground, accent, 12%) = acc_soft</td><td>展开组浅底、主题色胶囊外圈</td></tr>
+    <tr><td><code>--accDeep</code></td><td>b.accent_deep = mark</td><td>Info 条左缘、次级主题色</td></tr>
+    <tr><td><code>--edge / --ctlEdge</code></td><td>line / line_ctl（边框独立一支）</td><td>面板、卡片、控件描边</td></tr>
+    <tr><td><code>--r-panel / --r-card / --blur</code></td><td>L.radius / g.radius / sf.blur_radius</td><td>圆角与磨砂，换皮肤跟着变</td></tr>
+  </table>
+  <p>主题色切的是 <code>b.accent</code> + <code>b.inv</code> 两支；浅主题色 / 焦点色由 <code>mix(ground, accent, 12%)</code> 与 <code>lighten(accent, 8%)</code> 现算，不引入第六支色相。页签「雾底 / 实底」两档对应 <code>sf.tab_style = 0 / 1</code>。</p>
+</div>
+
+<script>
+/* ---------------- 工具数据（取自 editor.rs 的分组与参数名） ---------------- */
+const PAGES = {
+  "曝光": {cards:[
+    {title:"曝光", icon:"sun", group:"基础影调", desc:"整体亮度与黑场", ctls:[
+      {t:"info", label:"高光重建需要 raw 裁剪数据，右栏底图是 8-bit 显示图，此页不提供"},
+      {t:"slide", label:"曝光补偿", val:.35, init:0, lo:-12, hi:12, digits:2},
+      {t:"slide", label:"黑点补偿", val:0, lo:-2, hi:2, digits:2}
+    ]},
+    {title:"色调均衡器", icon:"wave", group:"影调曲线", desc:"黑场 / 阴影 / 中音 / 高光 / 白场", ctls:[
+      {t:"slide", label:"黑场", val:-8}, {t:"slide", label:"阴影", val:12},
+      {t:"slide", label:"中音", val:0}, {t:"slide", label:"高光", val:-6},
+      {t:"slide", label:"白场", val:5}, {t:"slide", label:"支点 (Ev)", val:0, digits:2},
+      {t:"slide", label:"正则化", val:4}
+    ]},
+    {title:"动态范围压缩", icon:"compress", group:"进阶影调", desc:"高光压制", ctls:[
+      {t:"slide", label:"强度", val:20}, {t:"slide", label:"阈值", val:30},
+      {t:"check", label:"饱和度控制", val:0}
+    ]},
+    {title:"对数编码", icon:"log", group:"进阶影调", desc:"log 曲线与灰点", ctls:[
+      {t:"slide", label:"目标灰点", val:18}, {t:"slide", label:"增益 (Ev)", val:0, digits:2},
+      {t:"slide", label:"白相对曝光", val:0, digits:1}, {t:"slide", label:"黑相对曝光", val:0, digits:1},
+      {t:"check", label:"自动增益", val:0}
+    ]}
+  ]},
+  "细节": {cards:[
+    {title:"局部修复", icon:"spot", group:"修复", desc:"需图上点选", ctls:[
+      {t:"info", label:"局部修复需要在图上点选位置（交互工具），参数级暂无控件"}
+    ]},
+    {title:"锐化", icon:"sharp", group:"锐化与降噪", desc:"RLD / USM", ctls:[
+      {t:"pick", label:"方法", opts:["RLD","USM","未锐化掩模"], val:0},
+      {t:"slide", label:"半径", val:.5, digits:2}, {t:"slide", label:"强度", val:50},
+      {t:"slide", label:"对比度", val:20}
+    ]},
+    {title:"降噪", icon:"noise", group:"锐化与降噪", desc:"亮度 / 色彩", ctls:[
+      {t:"pick", label:"模式", opts:["普通","激进"], val:1},
+      {t:"pick", label:"色彩空间", opts:["RGB","Lab"], val:0},
+      {t:"slide", label:"亮度细节", val:50}
+    ]}
+  ]},
+  "颜色": {cards:[
+    {title:"色彩校正", icon:"wheel", group:"全局色彩", desc:"色轮 / 三色", ctls:[
+      {t:"info", label:"色轮：拖动同时写 a / b 两键（示意位）"},
+      {t:"slide", label:"斜率 (Gain)", val:1, digits:2},
+      {t:"slide", label:"偏移 (Lift)", val:0, digits:4},
+      {t:"slide", label:"幂 (Gamma)", val:1, digits:3}
+    ]},
+    {title:"通道混合器", icon:"mixer", group:"通道", desc:"红 / 绿 / 蓝", ctls:[
+      {t:"slide", label:"红通道", val:0}, {t:"slide", label:"绿通道", val:0},
+      {t:"slide", label:"蓝通道", val:0}, {t:"slide", label:"色相微调", val:-14}
+    ]},
+    {title:"HSL 均衡器", icon:"hsl", group:"通道", desc:"色相 / 饱和 / 明度", ctls:[
+      {t:"slide", label:"色相", val:0}, {t:"slide", label:"饱和度", val:8}, {t:"slide", label:"明度", val:0}
+    ]}
+  ]},
+  "局部": {cards:[
+    {title:"暗角", icon:"vig", group:"局部遮罩", desc:"PCV Vignette", ctls:[
+      {t:"slide", label:"强度", val:-1.2, digits:2}, {t:"slide", label:"圆度", val:50}, {t:"slide", label:"羽化", val:50}
+    ]},
+    {title:"渐变", icon:"gradient", group:"局部遮罩", desc:"Gradient", ctls:[
+      {t:"slide", label:"强度", val:0}, {t:"slide", label:"角度", val:0}, {t:"slide", label:"羽化", val:25}
+    ]}
+  ]},
+  "特效": {cards:[
+    {title:"颗粒", icon:"grain", group:"质感", desc:"Grain", ctls:[
+      {t:"pick", label:"ISO", opts:["200","400","800"], val:1}, {t:"slide", label:"强度", val:0}
+    ]},
+    {title:"纹理增强", icon:"fx", group:"质感", desc:"TextureBoost", ctls:[
+      {t:"slide", label:"细节阈值", val:.2, digits:2}, {t:"slide", label:"迭代", val:1}
+    ]}
+  ]}
+};
+for(const pg of Object.values(PAGES)) for(const c of pg.cards) for(const t of c.ctls){
+  if(t.init===undefined) t.init = t.val;
+  if(t.t==="pick") t.init = t.val;
+}
+
+const ICONS = {
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>',
+  wave:'<path d="M2 14c3-9 5 9 8 0s5 9 8 0 3 4 4 2"/>',
+  compress:'<path d="M4 8h16M4 16h16M8 4v16M16 4v16"/>',
+  log:'<path d="M3 20C8 20 9 5 21 4"/><path d="M3 4v16h18"/>',
+  spot:'<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3"/>',
+  sharp:'<path d="M4 20 20 4M9 20 20 9M4 14 14 4"/>',
+  noise:'<path d="M4 8h2v2H4zM11 5h2v2h-2zM18 9h2v2h-2zM7 16h2v2H7zM14 17h2v2h-2zM19 15h2v2h-2zM3 13h2v2H3z"/>',
+  wheel:'<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18"/><circle cx="15" cy="9" r="1.6"/>',
+  mixer:'<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="7" cy="18" r="2"/>',
+  hsl:'<path d="M3 17c4-12 7 6 11-4s4 4 7-2"/>',
+  vig:'<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="5"/>',
+  gradient:'<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 15 15 3M8 21 21 8"/>',
+  grain:'<path d="M5 6h2M11 9h2M17 6h2M7 13h2M13 15h2M19 13h2M5 19h2M11 18h2M17 19h2"/>',
+  fx:'<path d="m12 2 2.1 6.4L21 11l-6.9 2.6L12 20l-2.1-6.4L3 11l6.9-2.6z"/>'
+};
+function ico(n){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+(ICONS[n]||ICONS.wave)+'</svg>'}
+
+/* ---------------- 皮肤 / 主题色 ---------------- */
+const SKINS = {
+  dark:{name:"深·浮级", v:{
+    "--bg":"#0a0c0f","--pane":"rgba(255,255,255,.055)","--card":"#12151a","--field":"#0e1116",
+    "--ink":"#e9edf2","--ink2":"#9aa5b0","--ink3":"#65707b",
+    "--edge":"rgba(255,255,255,.11)","--ctlEdge":"rgba(255,255,255,.10)","--segOn":"rgba(255,255,255,.15)",
+    "--r-panel":"20px","--r-card":"12px","--r-pill":"999px","--blur":"26px",
+    "--shPane":"0 22px 44px -22px rgba(0,0,0,.95)","--shCard":"0 10px 26px -16px rgba(0,0,0,.9)"
+  }, base:"#0a0c0f"},
+  light:{name:"浅·案纸", v:{
+    "--bg":"#f2f3f5","--pane":"rgba(255,255,255,.95)","--card":"#ffffff","--field":"#f2f4f6",
+    "--ink":"#171b21","--ink2":"#454e59","--ink3":"#8b939d",
+    "--edge":"rgba(20,26,34,.16)","--ctlEdge":"rgba(20,26,34,.14)","--segOn":"rgba(20,26,34,.10)",
+    "--r-panel":"8px","--r-card":"7px","--r-pill":"8px","--blur":"0px",
+    "--shPane":"0 6px 18px -10px rgba(20,26,34,.22)","--shCard":"0 2px 8px -4px rgba(20,26,34,.16)"
+  }, base:"#f2f3f5"},
+  graphite:{name:"中性·石墨", v:{
+    "--bg":"#141517","--pane":"#212327","--card":"#1b1d20","--field":"#17191c",
+    "--ink":"#eef0f2","--ink2":"#ccd4dd","--ink3":"#6d7278",
+    "--edge":"#2e3136","--ctlEdge":"#33363b","--segOn":"#3a3e44",
+    "--r-panel":"0px","--r-card":"0px","--r-pill":"4px","--blur":"0px",
+    "--shPane":"0 0 0 1px #2e3136","--shCard":"0 0 0 1px #2e3136"
+  }, base:"#141517"}
+};
+const ACCENTS = {
+  lime:{name:"黄绿", c:"#c8f050", ink:"#0a0c0f", deep:"#86a136"},
+  cyan:{name:"青", c:"#4ad6e0", ink:"#04121a", deep:"#2a8f9c"},
+  orange:{name:"赭橙", c:"#b4530f", ink:"#ffffff", deep:"#7a3909"},
+  blue:{name:"蓝", c:"#4c8bf5", ink:"#ffffff", deep:"#2c5bb0"},
+  violet:{name:"紫", c:"#b48cf0", ink:"#160d22", deep:"#7a58ad"}
+};
+function hex(c){let h=c.replace("#","");return [0,2,4].map(i=>parseInt(h.slice(i,i+2),16))}
+function mix(a,b,t){const x=hex(a),y=hex(b);return "#"+x.map((v,i)=>Math.round(Math.sqrt(v*v*(1-t)+y[i]*y[i]*t)).toString(16).padStart(2,"0")).join("")}
+function lighten(c,t){return mix(c,"#ffffff",t)}
+
+const state={skin:"dark",acc:"lime",tabstyle:"fog",
+  A:{page:"曝光",open:0},B:{page:"曝光",card:0},C:{page:"曝光",open:new Set([0,1])}};
+
+function applySkin(){
+  const sk=SKINS[state.skin],ac=ACCENTS[state.acc],root=document.documentElement.style;
+  for(const[k,v]of Object.entries(sk.v)) root.setProperty(k,v);
+  root.setProperty("--acc",ac.c);
+  root.setProperty("--accInk",ac.ink);
+  root.setProperty("--accDeep",ac.deep);
+  root.setProperty("--accSoft",mix(sk.base,ac.c,.14));
+  root.setProperty("--focus",lighten(ac.c,.08));
+  document.getElementById("readout").innerHTML=
+    "<b>b.ground</b> "+sk.base+" &nbsp; <b>b.ink</b> "+SKINS[state.skin].v["--ink"]+
+    " &nbsp; <b>b.accent</b> "+ac.c+" &nbsp; <b>b.inv</b> "+ac.ink;
+  document.querySelectorAll(".tabs").forEach(t=>t.classList.toggle("solid",state.tabstyle==="solid"));
+  renderAll();
+}
+
+/* ---------------- 控件渲染 ---------------- */
+function renderCtl(t,p,c,i,pctClass){
+  const at='data-p="'+p+'" data-c="'+c+'" data-i="'+i+'"';
+  if(t.t==="info") return '<div class="ctl info">'+t.label+'</div>';
+  if(t.t==="check") return '<div class="ctl ck '+(t.val?'on':'')+'" data-act="check" '+at+'><i class="cbox">'+(t.val?'✓':'')+'</i><span>'+t.label+'</span></div>';
+  if(t.t==="pick") return '<div class="ctl"><span class="clab">'+t.label+'</span><div class="cbo" data-act="pick" '+at+'>'+(t.opts[t.val]||t.opts[0])+'<span class="car">▾</span></div></div>';
+  const lo=(t.lo===undefined?-100:t.lo),hi=(t.hi===undefined?100:t.hi),v=t.val;
+  const pct=Math.max(0,Math.min(100,(v-lo)/(hi-lo)*100));
+  const s=Math.min(50,pct),w=Math.abs(pct-50);
+  const txt=t.digits!==undefined?v.toFixed(t.digits):String(Math.round(v));
+  const chg=Math.abs(v-t.init)>1e-9;
+  return '<div class="ctl sl '+(chg?'chg':'')+'">'+
+    '<span class="clab">'+t.label+'</span>'+
+    '<div class="ctrack" data-act="seek" '+at+'><i style="left:'+s+'%;width:'+w+'%"></i><b style="left:'+pct+'%"></b></div>'+
+    '<div class="cnum"><button data-act="step" data-d="-1" '+at+'>−</button><span>'+txt+'</span><button data-act="step" data-d="1" '+at+'>+</button></div>'+
+    '<button class="crst" data-act="reset" '+at+' title="重置">↺</button></div>';
+}
+function ctlsHtml(c,p,ci){return c.ctls.map((t,i)=>renderCtl(t,p,ci,i)).join("")}
+function tabHtml(s){return Object.keys(PAGES).map(k=>'<div class="tab '+(state[s].page===k?'on':'')+'" data-act="page" data-s="'+s+'" data-page="'+k+'">'+ico(({曝光:"sun",细节:"sharp",颜色:"wheel",局部:"vig",特效:"fx"})[k])+k+'</div>').join("")}
+function headHtml(s,n){return '<div class="pghead"><b>'+state[s].page+'</b><span>'+PAGES[state[s].page].cards.length+' 组工具</span><button class="mini">···</button></div>'}
+
+/* A：手风琴 */
+function renderA(){
+  const s="A",cards=PAGES[state[s].page].cards,open=state[s].open;
+  const h='<div class="tabs '+(state.tabstyle==="solid"?"solid":"")+'">'+tabHtml(s)+'</div><div class="pg">'+headHtml(s)+
+    '<div class="acc-list">'+cards.map((c,i)=>{
+      const n=c.ctls.filter(t=>Math.abs((t.val||0)-(t.init||0))>1e-9).length;
+      const bd=c.ctls.some(t=>t.t==="info")?"":(n?'<span class="badge">'+n+' 项改动</span>':'');
+      return '<section class="acc '+(open===i?'open':'')+'">'+
+        '<button class="ah" data-act="fold" data-s="A" data-c="'+i+'">'+ico(c.icon)+'<span class="ttl">'+c.title+'</span>'+bd+'<span class="chev">›</span></button>'+
+        (open===i?'<div class="ab">'+ctlsHtml(c,state[s].page,i)+'</div>':'')+'</section>';
+    }).join("")+'</div></div>';
+  document.getElementById("insp-A").innerHTML=h;
+}
+/* B：二级胶囊 */
+function renderB(){
+  const s="B",cards=PAGES[state[s].page].cards,sel=Math.min(state[s].card,cards.length-1),c=cards[sel];
+  const h='<div class="tabs '+(state.tabstyle==="solid"?"solid":"")+'">'+tabHtml(s)+'</div><div class="pg" style="display:flex;flex-direction:column">'+
+    headHtml(s)+'<div class="subnav">'+cards.map((x,i)=>'<div class="spill '+(sel===i?'on':'')+'" data-act="sub" data-s="B" data-c="'+i+'">'+x.title+'</div>').join("")+'</div>'+
+    '<div class="wc"><div class="wh">'+ico(c.icon)+'<b>'+c.title+'</b><small>'+c.desc+'</small></div>'+
+    '<div class="wb">'+ctlsHtml(c,state[s].page,sel)+'</div></div></div>';
+  document.getElementById("insp-B").innerHTML=h;
+}
+/* C：分区 + 多卡并存 */
+function renderC(){
+  const s="C",cards=PAGES[state[s].page].cards,pg=state[s].page;
+  let groups=[],cur=null;
+  cards.forEach((c,i)=>{if(!cur||cur.name!==(c.group||"工具")){cur={name:c.group||"工具",items:[]};groups.push(cur)}cur.items.push({c,i})});
+  const total=cards.reduce((a,c)=>a+c.ctls.filter(t=>Math.abs((t.val||0)-(t.init||0))>1e-9).length,0);
+  const h='<div class="tabs '+(state.tabstyle==="solid"?"solid":"")+'">'+tabHtml(s)+'</div><div class="pg">'+headHtml(s)+
+    groups.map(g=>'<div class="sec"><div class="sech"><span class="dot"></span><b>'+g.name+'</b><i></i><span>'+g.items.length+' 组</span></div>'+
+      g.items.map(({c,i})=>{
+        const open=state[s].open.has(i);
+        const n=c.ctls.filter(t=>Math.abs((t.val||0)-(t.init||0))>1e-9).length;
+        return '<div class="scard '+(open?'open':'')+'"><button class="sh" data-act="fold" data-s="C" data-c="'+i+'">'+ico(c.icon)+
+          '<span class="ttl">'+c.title+'</span>'+(n?'<span class="cnt">'+n+' 项改动</span>':'<span class="cnt">'+c.ctls.length+' 项</span>')+
+          '<span class="chev">›</span></button>'+(open?'<div class="sb">'+ctlsHtml(c,pg,i)+'</div>':'')+'</div>';
+      }).join("")+'</div>').join("")+
+    '<div class="status"><span class="cdot"></span>已修改 <b>'+total+'</b> 项参数<button>还原全部 ↺</button></div></div>';
+  document.getElementById("insp-C").innerHTML=h;
+}
+function renderAll(){renderA();renderB();renderC()}
+
+/* ---------------- 交互 ---------------- */
+document.addEventListener("click",e=>{
+  const el=e.target.closest("[data-act]");if(!el)return;
+  const act=el.dataset.act,p=el.dataset.p,c=+el.dataset.c,i=+el.dataset.i,s=el.dataset.s;
+  if(act==="skin"||act==="acc"||act==="tabstyle"){
+    if(act==="skin")state.skin=el.dataset.v;
+    if(act==="acc")state.acc=el.dataset.v;
+    if(act==="tabstyle")state.tabstyle=el.dataset.v;
+    document.querySelectorAll('[data-act="skin"],[data-act="acc"],[data-act="tabstyle"]').forEach(b=>b.classList.toggle("on",
+      b.dataset.v===(act==="skin"?state.skin:act==="acc"?state.acc:state.tabstyle)));
+    applySkin();return;
+  }
+  if(act==="page"){state[s].page=el.dataset.page;if(s==="A")state[s].open=0;if(s==="B")state[s].card=0;if(s==="C")state[s].open=new Set([0]);renderAll();return}
+  if(act==="fold"){
+    if(s==="A")state[s].open=(state[s].open===c?-1:c);
+    else{state[s].open.has(c)?state[s].open.delete(c):state[s].open.add(c)}
+    renderAll();return;
+  }
+  if(act==="sub"){state[s].card=c;renderB();return}
+  const pg=state.A.page, ctl=PAGES[pg].cards[c]&&PAGES[pg].cards[c].ctls[i];
+  if(!ctl)return;
+  if(act==="check"){ctl.val=ctl.val?0:1;renderAll();return}
+  if(act==="pick"){ctl.val=(ctl.val+1)%ctl.opts.length;renderAll();return}
+  if(act==="reset"){ctl.val=ctl.init;renderAll();return}
+  if(act==="step"){
+    const step=(ctl.digits===2?.01:ctl.digits===3?.001:ctl.digits===4?.0001:1)*(+el.dataset.d);
+    ctl.val=Math.round((ctl.val+step)*1e6)/1e6;renderAll();return;
+  }
+  if(act==="seek"){
+    const r=el.getBoundingClientRect(),lo=ctl.lo===undefined?-100:ctl.lo,hi=ctl.hi===undefined?100:ctl.hi;
+    const f=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));
+    ctl.val=Math.round((lo+f*(hi-lo))*100)/100;renderAll();return;
+  }
+});
+
+/* ---------------- 控制台按钮 ---------------- */
+document.getElementById("skinBtns").innerHTML=Object.entries(SKINS).map(([k,v])=>'<button class="btn '+(k===state.skin?'on':'')+'" data-act="skin" data-v="'+k+'">'+v.name+'</button>').join(" ");
+document.getElementById("accBtns").innerHTML=Object.entries(ACCENTS).map(([k,v])=>'<button class="sw '+(k===state.acc?'on':'')+'" data-act="acc" data-v="'+k+'" title="'+v.name+'" style="background:'+v.c+';color:'+v.c+'"></button>').join(" ");
+applySkin();
+</script>
+</body>
+</html>

@@ -32,6 +32,7 @@ fn zi(k: f64) -> ZoneIn {
         rail_open: px(118.0, k),
         rail_t: 0.0,
         insp_t: 1.0,
+        insp_linear: false,
         org_w: px(286.0, k),
         dock_w: px(650.0, k),
         pill_need: px(940.0, k),

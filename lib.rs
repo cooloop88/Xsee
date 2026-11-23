@@ -1,19 +1,24 @@
 pub mod anim;
 pub mod appicon;
 pub mod art;
+pub mod art_stages;
 pub mod assoc;
 pub mod cache;
+pub mod camconst;
 pub mod catdb;
+pub mod creative_vig;
 pub mod clip;
 pub mod cmp;
 pub mod dec;
 pub mod acr3_tone;
 pub mod dcp;
 pub mod denoise_art;
+pub mod gpu;
 pub mod lens;
 pub mod libraw;
 pub mod drag;
 pub mod drop;
+pub mod texture_boost;
 pub mod edit;
 pub mod editor;
 pub mod encode;
@@ -25,13 +30,17 @@ pub mod floatwin;
 pub mod fmticon;
 pub mod frame;
 pub mod fx;
+pub mod geo;
 pub mod glass;
 pub mod glyphs;
 pub mod hdr;
+pub mod hlrec;
+pub mod spot;
 pub mod iconzoom;
 pub mod job;
 pub mod line;
 pub mod menuicons;
+pub mod perspective;
 pub mod pick;
 pub mod pool;
 pub mod preview;
@@ -48,6 +57,9 @@ pub mod ui;
 pub mod viewer;
 pub mod x3f;
 pub mod gprvc5;
+
+#[cfg(test)]
+mod artbench;
 
 pub struct Rgba {
     pub w: u32,

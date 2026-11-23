@@ -327,8 +327,10 @@ void RawImageSource::xtrans_interpolate(const int passes, const bool useCieLab)
             homo[ndir - 1]; // we can reuse the homo-buffer because they are not
                             // used together
 
+// collapse(2) 是 OpenMP 3.1；MSVC 经典 /openmp（2.0）不支持，退化为外层
+// tile 行并行（dynamic schedule 自平衡，负载照样均匀）。
 #ifdef _OPENMP
-#pragma omp for collapse(2) schedule(dynamic, chunkSize) nowait
+#pragma omp for schedule(dynamic, chunkSize) nowait
 #endif
 
         for (int top = 3; top < height - 19; top += ts - 16)
@@ -827,7 +829,7 @@ void RawImageSource::xtrans_interpolate(const int passes, const bool useCieLab)
                         f = f == 1 ? 1 : f - 8;
 
                         for (int row = 5; row < mrow - 5; row++)
-#ifdef _OPENMP
+#if defined(_OPENMP) && !defined(_MSC_VER) // MSVC 经典 /openmp 是 2.0，不认 omp simd
 #pragma omp simd
 #endif
                             for (int col = 5; col < mcol - 5; col++) {

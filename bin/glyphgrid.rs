@@ -150,10 +150,10 @@ unsafe fn sheet_menu(path: &str) {
     for (k, g) in menuicons::NAMED {
         items.push((format!("#{k}"), *g));
     }
-    for (k, g) in menuicons::TOPS {
+    for (k, _key, g) in menuicons::TOPS {
         items.push((format!("$ {k}"), *g));
     }
-    for (k, g) in menuicons::SUBS {
+    for (k, _key, g) in menuicons::SUBS {
         items.push((format!("& {k}"), *g));
     }
     let cols = 12;

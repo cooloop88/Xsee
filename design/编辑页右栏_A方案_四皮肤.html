@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>编辑页右栏 · A 方案 × 四套皮肤（壳与主页统一）</title>
+<style>
+/* ============================================================
+   这份稿子只验证一件事：
+     编辑页右栏的「壳」和主页右栏完全同一套（同一个 zone_rects 出口、
+     同一份 L.right.* 几何、同一块 pane 面、同一支 edge、同一组页签控件），
+     变的只是栏内内容。
+   四个皮肤的数值全部照抄 resources/skins 下的真实 .skin 文件。
+   ============================================================ */
+*{box-sizing:border-box}
+html{background:#0d1014}
+body{margin:0;padding:0 0 60px;color:#9aa5b0;font:13px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;-webkit-font-smoothing:antialiased}
+.head{max-width:1180px;margin:0 auto;padding:28px 0 8px}
+.head h1{font:600 24px/1.3 Bahnschrift,"Segoe UI Semibold",sans-serif;color:#eef2f6;margin:0 0 8px}
+.head p{margin:0 0 5px;color:#8d9aa8;font-size:13px;line-height:1.85}
+.head b{color:#dbe3eb}
+
+.skinboard{max-width:1180px;margin:30px auto 0;padding:18px;border:1px solid #252d36;border-radius:14px;background:#11151b}
+.sbhead{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:6px}
+.sbhead .nm{font:600 17px/1.3 "Segoe UI";color:#e9edf2}
+.sbhead .md{font:11px/1 Consolas,monospace;color:#7d8b99;border:1px solid #303945;border-radius:6px;padding:5px 8px}
+.sbhead .file{font:11px/1 Consolas,monospace;color:#5d6a78;margin-left:auto}
+.kv{display:flex;gap:16px;flex-wrap:wrap;font:11px/1.7 Consolas,monospace;color:#7a8896;margin:2px 0 14px}
+.kv b{color:#aebbc7;font-weight:400}
+.kv .acc{display:inline-block;width:9px;height:9px;border-radius:999px;vertical-align:-1px;margin-right:5px;box-shadow:0 0 0 1px rgba(255,255,255,.2)}
+
+.pair{display:flex;gap:18px;justify-content:center;flex-wrap:wrap}
+.win{position:relative;width:540px;height:620px;overflow:hidden;background:var(--bg);
+  border-radius:var(--r-panel);box-shadow:0 20px 50px -26px rgba(0,0,0,.9)}
+.win .lbl{position:absolute;left:14px;top:10px;z-index:9;font:11px/1 Consolas,monospace;
+  color:var(--ink3);letter-spacing:.4px}
+.topbar{position:absolute;left:var(--e-t);right:var(--e-r);top:var(--e-t);height:var(--bar-h);
+  display:flex;align-items:center;gap:10px;padding:0 14px;border-radius:var(--r-panel);
+  background:var(--bar-bg);border:1px solid var(--edge);color:var(--ink3);font-size:11px}
+.topbar .dots{display:flex;gap:5px}
+.topbar .dots i{width:7px;height:7px;border-radius:999px;background:var(--ink3);opacity:.6}
+.topbar b{color:var(--ink2);font-weight:400}
+/* 软件底色是纯色：四套皮肤全都是 sf.bg=1 + bg_from=bg_to=地面色，没有背景贴图。
+   玻璃透过去的只有这一层纯色，所以观感是「薄纱 + 发丝亮边 + 落地影」，
+   不是彩色背景透射。这里绝不铺图片，否则会把磨砂效果夸大。 */
+.canvas{position:absolute;left:0;right:0;top:0;bottom:0;overflow:hidden;background:var(--bg)}
+.dock{position:absolute;left:50%;transform:translateX(-50%);bottom:var(--e-b);height:var(--dock-h);
+  display:flex;align-items:center;gap:2px;padding:0 7px;border-radius:var(--r-pill);
+  background:var(--bar-bg);border:1px solid var(--edge);box-shadow:var(--p-shadow)}
+.dock i{display:grid;place-items:center;width:26px;height:26px;border-radius:var(--r-pill);color:var(--ink3);font-style:normal}
+.dock i.on{background:var(--seg);color:var(--acc)}
+
+/* ===== 这一个 .panel 就是主页/编辑页共用的「壳」 ===== */
+.panel{position:absolute;top:var(--p-top);right:var(--p-right);bottom:var(--p-bot);width:var(--p-w);
+  display:flex;flex-direction:column;overflow:hidden;border-radius:var(--r-panel);
+  background:var(--p-bg);border:1px solid var(--edge);box-shadow:var(--p-shadow);
+  backdrop-filter:var(--p-blur);-webkit-backdrop-filter:var(--p-blur)}
+/* 页签条内衬：深·浮级走 inner=16；贴墙皮肤 margin=0，
+   但浅色两套写了 L.slots.right.item.tabs.pad=18 → 内部再内衬 18px。 */
+.tabs{display:flex;gap:2px;margin:var(--tabs-mt) var(--tabs-mx) 0;
+  padding:3px var(--tabs-px);border-radius:calc(var(--r-panel) * .55);
+  background:var(--field);border:1px solid var(--ctl-edge);flex:none}
+.tab{flex:1;display:grid;place-items:center;height:var(--tab-h);border-radius:calc(var(--r-panel) * .4);
+  font-size:var(--tab-f);color:var(--ink3);cursor:pointer;white-space:nowrap;transition:all .16s cubic-bezier(.16,1,.3,1)}
+.tab:hover{color:var(--ink)}
+.tab.on{background:var(--seg);color:var(--ink)}
+/* 正文内衬：无 body 槽时 = inner + page_gap；浅色两套有 body 槽 → x=20 / bottom=18 / y=62。 */
+.body{flex:1;min-height:0;overflow:auto;padding:var(--body-pt) var(--body-px) var(--body-pb);
+  scrollbar-width:thin;scrollbar-color:var(--edge) transparent}
+.body::-webkit-scrollbar{width:4px}
+.body::-webkit-scrollbar-thumb{background:var(--edge);border-radius:9px}
+.phead{display:flex;align-items:baseline;gap:8px;padding:2px 1px 10px}
+.phead b{font-size:14px;color:var(--ink);font-weight:600}
+.phead span{font:10px/1 Consolas,monospace;color:var(--ink3)}
+.phead .mini{margin-left:auto;font:10px/1 "Segoe UI";color:var(--ink3);background:none;border:0;cursor:pointer}
+
+/* ---------- 栏内控件（皮肤控件库，不新造） ---------- */
+.ctl{display:flex;align-items:center;gap:6px;height:30px;min-width:0}
+.clab{width:80px;flex:none;font-size:11px;color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.track{position:relative;flex:1;min-width:26px;height:3px;border-radius:2px;background:var(--ctl-edge);cursor:pointer}
+.track i{position:absolute;top:0;bottom:0;border-radius:2px;background:var(--ink3)}
+.track b{position:absolute;top:50%;width:11px;height:11px;border-radius:999px;background:var(--ink);transform:translate(-50%,-50%)}
+.ctl:hover .track i,.ctl:hover .track b{background:var(--acc)}
+.num{display:flex;align-items:center;flex:none;height:23px;border:1px solid var(--ctl-edge);border-radius:6px;background:var(--field);overflow:hidden}
+.num button{width:17px;height:100%;border:0;background:none;color:var(--ink3);font-size:11px;cursor:pointer}
+.num button:hover{color:var(--acc);background:var(--seg)}
+.num span{width:38px;text-align:center;font:10px/1 Consolas,monospace;color:var(--ink2)}
+.ctl.chg .num span{color:var(--ink);font-weight:600}
+.rst{flex:none;width:17px;height:17px;border:0;border-radius:5px;background:none;color:var(--ink3);font-size:13px;line-height:1;cursor:pointer;opacity:0}
+.ctl.chg .rst{opacity:1}
+.rst:hover{color:var(--acc);background:var(--seg)}
+.ck{display:flex;align-items:center;gap:8px;cursor:pointer;font-size:11px;color:var(--ink2)}
+.cbox{display:grid;place-items:center;width:15px;height:15px;flex:none;border-radius:4px;border:1px solid var(--ctl-edge);background:var(--field);color:transparent;font-size:10px}
+.ck.on .cbox{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
+.cbo{display:flex;align-items:center;justify-content:space-between;flex:1;height:25px;padding:0 8px;border:1px solid var(--ctl-edge);border-radius:6px;background:var(--field);color:var(--ink2);font-size:11px;cursor:pointer}
+.info{padding:7px 9px;border-radius:7px;background:var(--field);color:var(--ink3);font-size:10px;line-height:1.6;border-left:2px solid var(--acc-deep)}
+
+/* ---------- 编辑页栏内内容：A 手风琴 ---------- */
+.acc{margin-bottom:7px;border:1px solid var(--edge);border-radius:calc(var(--r-panel) * .6);overflow:hidden;background:var(--card)}
+.acc .ah{position:relative;display:flex;align-items:center;gap:8px;width:100%;height:38px;padding:0 10px;border:0;
+  background:transparent;color:var(--ink2);font:12px/1 "Segoe UI";text-align:left;cursor:pointer}
+.acc .ah:hover{background:var(--seg);color:var(--ink)}
+.acc .ah svg{width:15px;height:15px;flex:none;color:var(--ink3)}
+.acc .ah .ttl{font-weight:600}
+.acc .ah .bdg{font:9px/1 Consolas,monospace;color:var(--acc);background:var(--acc-soft);padding:3px 5px;border-radius:4px}
+.acc .ah .chev{margin-left:auto;color:var(--ink3);font-size:13px}
+.acc.open{border-color:var(--edge)}
+/* 展开态不铺任何主题色块：标题栏底色和折叠态一样透明，只把标题文字染成
+   主题色 + 一条 2px 下划线（和页签选中同一套语言）。区分还来自箭头转向
+   和下方那块凹陷的控件区，不再有「色条 / 色块 / 弧线」这些突兀的东西。 */
+.acc.open .ah{background:transparent;color:var(--acc)}
+.acc.open .ah:hover{background:var(--seg)}
+.acc.open .ah svg,.acc.open .ah .chev{color:var(--acc)}
+.acc.open .ah .chev{transform:rotate(90deg)}
+.acc.open .ah .ttl{border-bottom:2px solid var(--acc);padding-bottom:1px}
+.acc .ab{padding:8px 10px 10px;background:var(--field);border-top:1px solid var(--edge)}
+
+/* ---------- 主页栏内内容：批量转换（仅作对照） ---------- */
+.fmt{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:10px}
+.fmt u{display:grid;place-items:center;height:30px;border-radius:calc(var(--r-panel) * .5);font:600 10px/1 Consolas,monospace;
+  color:var(--ink2);background:var(--field);border:1px solid var(--ctl-edge);cursor:pointer}
+.fmt u.on{background:var(--acc);border-color:var(--acc);color:var(--acc-ink)}
+.card{border:1px solid var(--edge);border-radius:calc(var(--r-panel) * .6);background:var(--card);margin-bottom:7px;overflow:hidden}
+.card .ch{display:flex;align-items:center;gap:8px;height:35px;padding:0 10px;border-bottom:1px solid var(--edge);color:var(--ink);font-size:11px;font-weight:600}
+.card .ch small{margin-left:auto;font:10px/1 Consolas,monospace;color:var(--ink3);font-weight:400}
+.card .cb{padding:8px 10px}
+.prog{display:flex;align-items:center;gap:8px;font:10px/1 Consolas,monospace;color:var(--ink3)}
+.prog .bar{flex:1;height:4px;border-radius:2px;background:var(--ctl-edge);overflow:hidden}
+.prog .bar i{display:block;height:100%;width:61%;background:var(--acc);border-radius:2px}
+.go{margin-top:9px;height:36px;border-radius:calc(var(--r-panel) * .55);background:var(--acc);color:var(--acc-ink);
+  display:grid;place-items:center;font:600 12px/1 "Segoe UI"}
+
+.note{max-width:1180px;margin:14px auto 0;padding:11px 16px;border:1px dashed #33404d;border-radius:10px;
+  color:#8493a2;font-size:12px;line-height:1.8}
+.note b{color:#cad5df}
+.map{max-width:1180px;margin:30px auto 0;border:1px solid #252d36;border-radius:12px;overflow:hidden}
+.map h3{margin:0;padding:13px 17px;font:600 14px/1 "Segoe UI";color:#dbe3eb;background:#141920;border-bottom:1px solid #252d36}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{padding:8px 14px;text-align:left;border-bottom:1px solid #1b222a;color:#8493a2}
+th{color:#61707e;font-weight:400;font-size:11px}
+td code{font:11px/1 Consolas,monospace;color:#c8f050}
+tr:last-child td{border-bottom:0}
+</style>
+</head>
+<body>
+
+<div class="head">
+  <h1>编辑页右栏 · A 方案 × 四套皮肤</h1>
+  <p>每套皮肤里<b>并排放两个栏</b>：左边主页右栏，右边编辑页右栏。<b>外壳是同一段代码、同一组参数</b>——宽高、圆角、描边、投影、页签条、底色全一样；变的只有栏内内容（主页放整理/转换，编辑页放手风琴工具）。</p>
+  <p>所有数值照抄 <b>resources/skins/皮肤/</b> 下的真实 .skin 文件，颜色没有一个是我编的。右栏几何取自 <b>L.right.w / edge / gap / tabs_h</b> 与 <b>zone_rects</b> 的 wall_t / wall_b。</p>
+  <p><b>画布是纯色</b>：四套皮肤都是 <code>sf.bg=1</code>、<code>bg_from=bg_to=地面色</code>，没有背景贴图。玻璃透过去的就是这层纯色——所以透明档与实底档的颜色差很小，层次主要靠<b>发丝亮边 + 落地影 + 浮起留缝</b>撑着，这正是软件里的实际观感，没有用彩色图片去放大磨砂效果。</p>
+</div>
+
+<div id="boards"></div>
+
+<div class="note">
+  <b>壳统一的落点：</b>两栏都走 <code>zone_rects</code> 的 <code>insp</code> / <code>page</code> 同一个出口；页签都走 <code>ui::kit::tab</code>；面板底都走 <code>glass::of</code>（透明皮肤 = <code>sf.tint</code> × <code>sf.opacity</code> 的纱 + 背景模糊；实底皮肤 = <code>sf.tint=0</code> 回落到 <code>pane</code> 实色）。编辑页没有引入任何新的壳样式或新颜色。<br>
+  <b>栏内留白的两层来源：</b>① <code>L.right.inner</code>（没写就回落到 <code>gap</code>）给页签条和正文一个基础内衬——深·浮级 16、深·铁线 0；② 浅色两套虽然写了 <code>inner=0</code> 让面板贴墙，但另有显式 <code>body</code> 槽：<code>x=20 / pad_r=20 / bottom=18 / y=62</code>，页签另有 <code>tabs.pad=18</code>，所以栏内内容仍然离外壳 20px。这两层都来自同一份 <code>zone_rects</code>，主页和编辑页完全一致。
+</div>
+
+<div class="map">
+  <h3>四套皮肤的真实取值（决定壳的外观）</h3>
+  <table>
+    <tr><th>皮肤</th><th>透明方式</th><th>右栏几何</th><th>五色（ground / ink / accent / deep / inv）</th></tr>
+    <tr><td>深·浮级</td><td><code>sf.opacity=.055</code> + blur 26 + 浮起</td><td><code>w346 · edge16 · gap16 · tabs30 · r20</code></td><td><code>#0a0c0f / #e9edf2 / #c8f050 / #86a136 / #0a0c0f</code></td></tr>
+    <tr><td>深·铁线</td><td><code>sf.opacity=1.0</code> 实底 + 贴墙</td><td><code>w346 · edge0 · gap0 · tabs30 · r0</code></td><td><code>#0b0d10 / #e4eaf1 / #4f9fe0 / #295274 / #0b0d10</code></td></tr>
+    <tr><td>浅·素笺</td><td><code>sf.opacity=1.0</code> 实底 + 贴墙</td><td><code>w360 · edge0 · gap0 · tabs44 · r0</code></td><td><code>#f6f3ec / #1d1b17 / #2f6b57 / #18372d / #ffffff</code></td></tr>
+    <tr><td>浅·琉璃</td><td><code>sf.opacity=.38</code> + blur 32 + 浮起</td><td><code>w360 · edge16 · gap16 · tabs44 · r16</code></td><td><code>#eef1f4 / #161a20 / #6b5bd2 / #372f6d / #ffffff</code></td></tr>
+  </table>
+</div>
+
+<script>
+/* ---------------- 真实皮肤参数（照抄 .skin 文件） ---------------- */
+const SKINS=[
+ {id:"dg",name:"深·浮级",file:"深色/深·浮级.skin",mode:"深色 · 透明玻璃（纱 5.5%）",
+  bg:"#0a0c0f",barBg:"#16181c",pBg:"rgba(233,237,242,.055)",pBlur:"blur(26px)",
+  sh:"0 22px 44px -22px rgba(0,0,0,.95)",
+  pW:346,pTop:80,pBot:76,pRight:16,eT:16,eB:16,eR:16,barH:48,dockH:44,inner:16,
+  r:20,rPill:999,tabH:21,tabF:11,
+  card:"#16181c",field:"#16181b",ink:"#e9edf2",ink2:"#9aa5b0",ink3:"#65707b",
+  acc:"#c8f050",accInk:"#0a0c0f",accSoft:"#252c18",accDeep:"#86a136",
+  edge:"#252729",ctl:"#232427",seg:"#2f3033",
+  kv:"L.right.w=346 · tabs_h=30(×0.7=21) · edge=16 · gap=16 · float=1 · radius=20 · sf.opacity=.055"},
+
+ {id:"ds",name:"深·铁线",file:"深色/深·铁线.skin",mode:"深色 · 不透明实底（贴墙）",
+  bg:"#0b0d10",barBg:"#121418",pBg:"#121418",pBlur:"none",
+  sh:"none",
+  pW:346,pTop:48,pBot:44,pRight:0,eT:0,eB:0,eR:0,barH:48,dockH:44,inner:0,
+  r:0,rPill:0,tabH:21,tabF:11,
+  card:"#121418",field:"#0b0d10",ink:"#e4eaf1",ink2:"#787e84",ink3:"#5a6066",
+  acc:"#4f9fe0",accInk:"#0b0d10",accSoft:"#10161c",accDeep:"#295274",
+  edge:"#1c1f24",ctl:"#1c1f24",seg:"#20252b",
+  kv:"L.right.w=346 · tabs_h=30(×0.7=21) · edge=0 · gap=0 · float=0 · radius=0 · sf.opacity=1.0"},
+
+ {id:"ls",name:"浅·素笺",file:"浅色/浅·素笺.skin",mode:"浅色 · 不透明实底（白卡贴墙）",
+  bg:"#f6f3ec",barBg:"#fbfaf6",pBg:"#fbfaf6",pBlur:"none",
+  sh:"none",
+  pW:360,pTop:52,pBot:44,pRight:0,eT:0,eB:0,eR:0,barH:52,dockH:44,inner:0,
+  r:0,rPill:0,tabH:31,tabF:11,
+  card:"#fbfaf6",field:"#f6f3ec",ink:"#1d1b17",ink2:"#514e48",ink3:"#8a867e",
+  acc:"#2f6b57",accInk:"#ffffff",accSoft:"#d6e0d6",accDeep:"#18372d",
+  edge:"#d1cec7",ctl:"#d1cec7",seg:"#e6e2da",
+  kv:"L.right.w=360 · tabs_h=44(×0.7=31) · edge=0 · gap=0 · inner=0 · 但 body.x=20 · body.bottom=18 · tabs.pad=18"},
+
+ {id:"lg",name:"浅·琉璃",file:"浅色/浅·琉璃.skin",mode:"浅色 · 半透明玻璃（纱 38%）",
+  bg:"#eef1f4",barBg:"#f7f9fa",pBg:"rgba(255,255,255,.38)",pBlur:"blur(32px)",
+  sh:"0 22px 40px -20px rgba(60,50,90,.28)",
+  pW:360,pTop:84,pBot:76,pRight:16,eT:16,eB:16,eR:16,barH:52,dockH:44,inner:0,
+  r:16,rPill:16,tabH:31,tabF:11,
+  card:"#f7f9fa",field:"#eef1f4",ink:"#161a20",ink2:"#474d54",ink3:"#828990",
+  acc:"#6b5bd2",accInk:"#ffffff",accSoft:"#dcdbf0",accDeep:"#372f6d",
+  edge:"#c8ccd0",ctl:"#c8ccd0",seg:"#e2e5e8",
+  kv:"L.right.w=360 · tabs_h=44(×0.7=31) · edge=16 · gap=16 · inner=0 · 但 body.x=20 · body.bottom=18 · tabs.pad=18"}
+];
+
+/* ---------------- 编辑页数据（A 手风琴） ---------------- */
+const ICON={
+ sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>',
+ wave:'<path d="M2 14c3-9 5 9 8 0s5 9 8 0 3 4 4 2"/>',
+ grid4:'<path d="M4 8h16M4 16h16M8 4v16M16 4v16"/>',
+ log:'<path d="M3 20C8 20 9 5 21 4"/><path d="M3 4v16h18"/>',
+ sharp:'<path d="M4 20 20 4M9 20 20 9M4 14 14 4"/>',
+ wheel:'<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18"/><circle cx="15" cy="9" r="1.6"/>',
+ vig:'<rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="5"/>',
+ fx:'<path d="m12 2 2.1 6.4L21 11l-6.9 2.6L12 20l-2.1-6.4L3 11l6.9-2.6z"/>'
+};
+function svg(n){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+(ICON[n]||ICON.wave)+'</svg>'}
+
+const EDIT={
+ "曝光":[
+  {t:"曝光",i:"sun",ctls:[
+   {k:"info",v:"高光重建需 raw 裁剪数据，此页不提供"},
+   {k:"sl",l:"曝光补偿",v:.35,d:0,lo:-12,hi:12,n:2},
+   {k:"sl",l:"黑点补偿",v:0,lo:-2,hi:2,n:2}]},
+  {t:"色调均衡器",i:"wave",ctls:[
+   {k:"sl",l:"黑场",v:-8},{k:"sl",l:"阴影",v:12},{k:"sl",l:"中音",v:0},
+   {k:"sl",l:"高光",v:-6},{k:"sl",l:"白场",v:5},{k:"sl",l:"支点 (Ev)",v:0,n:2},{k:"sl",l:"正则化",v:4}]},
+  {t:"动态范围压缩",i:"grid4",ctls:[
+   {k:"sl",l:"强度",v:20},{k:"sl",l:"阈值",v:30},{k:"ck",l:"饱和度控制",v:0}]},
+  {t:"对数编码",i:"log",ctls:[
+   {k:"sl",l:"目标灰点",v:18},{k:"sl",l:"增益 (Ev)",v:0,n:2},{k:"sl",l:"自动",v:0,kind:"ck"}]}
+ ],
+ "细节":[
+  {t:"锐化",i:"sharp",ctls:[{k:"pk",l:"方法",o:["RLD","USM","未锐化掩模"],v:0},{k:"sl",l:"半径",v:.5,n:2},{k:"sl",l:"强度",v:50},{k:"sl",l:"对比度",v:20}]},
+  {t:"降噪",i:"grid4",ctls:[{k:"pk",l:"模式",o:["普通","激进"],v:1},{k:"pk",l:"色彩空间",o:["RGB","Lab"],v:0},{k:"sl",l:"亮度细节",v:50}]}
+ ],
+ "颜色":[
+  {t:"色彩校正",i:"wheel",ctls:[{k:"info",v:"色轮：拖动同时写 a / b 两键"},{k:"sl",l:"斜率",v:1,n:2},{k:"sl",l:"偏移",v:0,n:4},{k:"sl",l:"幂",v:1,n:3}]},
+  {t:"HSL 均衡器",i:"wave",ctls:[{k:"sl",l:"色相",v:0},{k:"sl",l:"饱和度",v:8},{k:"sl",l:"明度",v:0}]}
+ ],
+ "局部":[
+  {t:"暗角",i:"vig",ctls:[{k:"sl",l:"强度",v:-1.2,n:2},{k:"sl",l:"圆度",v:50},{k:"sl",l:"羽化",v:50}]},
+  {t:"渐变",i:"grid4",ctls:[{k:"sl",l:"强度",v:0},{k:"sl",l:"角度",v:0},{k:"sl",l:"羽化",v:25}]}
+ ],
+ "特效":[
+  {t:"颗粒",i:"fx",ctls:[{k:"pk",l:"ISO",o:["200","400","800"],v:1},{k:"sl",l:"强度",v:0}]},
+  {t:"纹理增强",i:"fx",ctls:[{k:"sl",l:"细节阈值",v:.2,n:2},{k:"sl",l:"迭代",v:1}]}
+ ]
+};
+for(const cs of Object.values(EDIT))for(const c of cs)for(const t of c.ctls){if(t.d===undefined)t.d=t.v}
+
+const st={};
+SKINS.forEach(s=>st[s.id]={home:"转换",edit:"曝光",open:0});
+
+/* ---------------- 栏内渲染 ---------------- */
+function ctlHtml(t,sk,addr){
+  const at='data-sk="'+sk+'" '+addr;
+  if(t.k==="info")return '<div class="info">'+t.v+'</div>';
+  if(t.k==="ck"||t.kind==="ck")return '<div class="ck '+(t.v?'on':'')+'" data-act="ck" '+at+'><i class="cbox">'+(t.v?'✓':'')+'</i><span>'+t.l+'</span></div>';
+  if(t.k==="pk")return '<div class="ctl"><span class="clab">'+t.l+'</span><div class="cbo" data-act="pk" '+at+'>'+t.o[t.v]+'<span>▾</span></div></div>';
+  const lo=t.lo===undefined?-100:t.lo,hi=t.hi===undefined?100:t.hi,v=t.v,pct=Math.max(0,Math.min(100,(v-lo)/(hi-lo)*100));
+  const a=Math.min(50,pct),w=Math.abs(pct-50),txt=t.n!==undefined?v.toFixed(t.n):String(Math.round(v)),chg=Math.abs(v-t.d)>1e-9;
+  return '<div class="ctl '+(chg?'chg':'')+'"><span class="clab">'+t.l+'</span>'+
+   '<div class="track" data-act="seek" '+at+'><i style="left:'+a+'%;width:'+w+'%"></i><b style="left:'+pct+'%"></b></div>'+
+   '<div class="num"><button data-act="step" data-d="-1" '+at+'>−</button><span>'+txt+'</span><button data-act="step" data-d="1" '+at+'>+</button></div>'+
+   '<button class="rst" data-act="rst" '+at+'>↺</button></div>';
+}
+function editBody(sk){
+  const s=st[sk],cards=EDIT[s.edit],open=s.open;
+  return '<div class="phead"><b>'+s.edit+'</b><span>'+cards.length+' 组工具</span><button class="mini">···</button></div>'+
+   cards.map((c,i)=>{
+    const n=c.ctls.filter(t=>(t.k==="ck"||t.kind==="ck"||t.k==="sl")&&Math.abs((t.v||0)-(t.d||0))>1e-9).length;
+    return '<section class="acc '+(open===i?'open':'')+'">'+
+      '<button class="ah" data-act="fold" data-sk="'+sk+'" data-c="'+i+'">'+svg(c.i)+'<span class="ttl">'+c.t+'</span>'+(n?'<span class="bdg">'+n+'</span>':'')+'<span class="chev">›</span></button>'+
+      (open===i?'<div class="ab">'+c.ctls.map((t,j)=>ctlHtml(t,sk,'data-c="'+i+'" data-i="'+j+'"')).join('')+'</div>':'')+'</section>';
+   }).join('');
+}
+function homeBody(){
+  return '<div class="phead"><b>批量转换</b><span>已选 12 张</span><button class="mini">···</button></div>'+
+   '<div class="card"><div class="ch">输出格式<small>JPG</small></div><div class="cb"><div class="fmt"><u class="on">JPG</u><u>PNG</u><u>TIFF</u><u>WebP</u></div></div></div>'+
+   '<div class="card"><div class="ch">尺寸与质量</div><div class="cb">'+
+     '<div class="ctl"><span class="clab">最长边</span><div class="track"><i style="left:0;width:62%"></i><b style="left:62%"></b></div><div class="num"><span>4000</span></div></div>'+
+     '<div class="ctl"><span class="clab">质量</span><div class="track"><i style="left:0;width:90%"></i><b style="left:90%"></b></div><div class="num"><span>90</span></div></div>'+
+     '<div class="ck on"><i class="cbox">✓</i><span>保留元数据</span></div></div></div>'+
+   '<div class="card"><div class="ch">进度<small>11/18</small></div><div class="cb"><div class="prog"><span class="bar"><i></i></span><span>00:41</span></div><div class="go">开始转换</div></div></div>';
+}
+function tabs(sk,kind){
+  const ks=kind==="edit"?Object.keys(EDIT):["整理","转换","预览","搜图"];
+  return '<div class="tabs">'+ks.map(k=>'<div class="tab '+(st[sk][kind]===k?'on':'')+'" data-act="tab" data-sk="'+sk+'" data-kind="'+kind+'" data-k="'+k+'">'+k+'</div>').join('')+'</div>';
+}
+function winHtml(sk,kind){
+  const s=SKINS.find(x=>x.id===sk);
+  // 浅色两套有显式 body 槽：x=20 / bottom=18 / y=62，tabs.pad=18；
+  // 其余皮肤没有 body 槽，正文内衬 = inner（=gap），页签 margin = inner。
+  const lightSlot=(s.id==="ls"||s.id==="lg");
+  const tabsMt=s.inner, tabsMx=s.inner, tabsPx=lightSlot?18:3;
+  const bodyPt=lightSlot?25:0, bodyPx=lightSlot?20:s.inner, bodyPb=lightSlot?18:s.inner;
+  return '<div class="win" style="'+
+   '--bg:'+s.bg+';--bar-bg:'+s.barBg+';--p-bg:'+s.pBg+';--p-blur:'+s.pBlur+';--p-shadow:'+s.sh+
+   ';--p-w:'+s.pW+'px;--p-top:'+s.pTop+'px;--p-bot:'+s.pBot+'px;--p-right:'+s.pRight+'px'+
+   ';--e-t:'+s.eT+'px;--e-b:'+s.eB+'px;--e-r:'+s.eR+'px;--bar-h:'+s.barH+'px;--dock-h:'+s.dockH+'px'+
+   ';--tabs-mt:'+tabsMt+'px;--tabs-mx:'+tabsMx+'px;--tabs-px:'+tabsPx+'px'+
+   ';--body-pt:'+bodyPt+'px;--body-px:'+bodyPx+'px;--body-pb:'+bodyPb+'px'+
+   ';--r-panel:'+s.r+'px;--r-pill:'+s.rPill+'px;--tab-h:'+s.tabH+'px;--tab-f:'+s.tabF+'px'+
+   ';--card:'+s.card+';--field:'+s.field+';--ink:'+s.ink+';--ink2:'+s.ink2+';--ink3:'+s.ink3+
+   ';--acc:'+s.acc+';--acc-ink:'+s.accInk+';--acc-soft:'+s.accSoft+';--acc-deep:'+s.accDeep+
+   ';--edge:'+s.edge+';--ctl-edge:'+s.ctl+';--seg:'+s.seg+'">'+
+   '<div class="canvas"></div>'+
+   '<div class="lbl">'+(kind==="edit"?"编辑页":"主页")+'</div>'+
+   '<div class="topbar"><div class="dots"><i></i><i></i><i></i></div><b>DSC_0417.CR3</b></div>'+
+   '<div class="dock"><i>↶</i><i>↷</i><i class="on">✎</i><i>◧</i><i>⤢</i></div>'+
+   '<div class="panel">'+tabs(sk,kind)+'<div class="body">'+(kind==="edit"?editBody(sk):homeBody())+'</div></div>'+
+   '</div>';
+}
+function renderAll(){
+  document.getElementById("boards").innerHTML=SKINS.map(s=>
+   '<div class="skinboard"><div class="sbhead"><span class="nm">'+s.name+'</span>'+
+   '<span class="md">'+s.mode+'</span><span class="file">'+s.file+'</span></div>'+
+   '<div class="kv"><span><b>壳参数：</b>'+s.kv+'</span><span><b>主题色：</b><i class="acc" style="background:'+s.acc+'"></i>'+s.acc+' / '+s.accInk+'</span></div>'+
+   '<div class="pair">'+winHtml(s.id,"home")+winHtml(s.id,"edit")+'</div></div>').join("");
+}
+document.addEventListener("click",e=>{
+  const el=e.target.closest("[data-act]");if(!el)return;
+  const a=el.dataset.act,sk=el.dataset.sk;
+  if(a==="tab"){st[sk][el.dataset.kind]=el.dataset.k;if(el.dataset.kind==="edit")st[sk].open=0;renderAll();return}
+  if(a==="fold"){st[sk].open=st[sk].open===+el.dataset.c?-1:+el.dataset.c;renderAll();return}
+  const c=el.dataset.c,i=el.dataset.i;
+  const t=EDIT[st[sk].edit][c]&&EDIT[st[sk].edit][c].ctls[i];if(!t)return;
+  if(a==="ck"){t.v=t.v?0:1}
+  if(a==="pk"){t.v=(t.v+1)%t.o.length}
+  if(a==="rst"){t.v=t.d}
+  if(a==="step"){const q=(t.n===2?.01:t.n===3?.001:t.n===4?.0001:1)*(+el.dataset.d);t.v=Math.round((t.v+q)*1e6)/1e6}
+  if(a==="seek"){
+   const r=el.getBoundingClientRect(),lo=t.lo===undefined?-100:t.lo,hi=t.hi===undefined?100:t.hi;
+   const f=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width));t.v=Math.round((lo+f*(hi-lo))*100)/100;
+  }
+  renderAll();
+});
+renderAll();
+</script>
+</body>
+</html>

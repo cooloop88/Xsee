@@ -273,6 +273,16 @@ pub fn develop_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 /// 1.8 倍以上，PPG 插出来的那些超奈奎斯特细节留不住，而合桶这一步顺手把
 /// 噪声平均掉 4 份，后面降噪也轻。22MP 的 CR2 实测显影 265ms → 135ms。
 pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
+    develop_bgra_core_emit(path, want, &mut |_, _, _| {})
+}
+
+/// 同 [`develop_bgra_core`]，但在「解码+色彩链完成、锐化之前」经 emit 吐出一版全幅 BGRA
+/// （无锐化），供编辑窗口先贴屏；emit 签名为 (w, h, bgra)。emit 仅在走 LibRaw 主线时触发一次。
+pub fn develop_bgra_core_emit(
+    path: &str,
+    want: (u32, u32),
+    emit: &mut dyn FnMut(u32, u32, Vec<u8>),
+) -> Option<(u32, u32, Vec<u8>)> {
     // 固定镜头机畸变校正参数：闭包内 decode 后填充，出口处应用（见末尾）。
     let mut distortion: Option<crate::lens::DistMode> = None;
     // rawler 里有 todo!()/panic!() 的角落（冷门格式、没见过的 CFA）：
@@ -322,14 +332,24 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
             // ART 色彩链：机型表命中用表（保留 temp/arp WB），未命中则用 LibRaw
             // 的 rgb_cam 动态构造 Cam（表里矩阵本就来自 LibRaw，逐位核对一致）。
             // 这样任何机型（含 OM-5）都走真正的 ART 链，不再漏掉。
-            if let Ok((planes, w, h, wb, rgb_cam, cmatrix)) = crate::libraw::develop_planes(path) {
+            let t_raw = std::time::Instant::now();
+            if let Ok((planes, w, h, wb, rgb_cam, cmatrix, pm, deconv_radius)) = crate::libraw::develop_planes(path) {
+                let t_decode = t_raw.elapsed();
                 let sat = [1.0f32, 1.0, 1.0];
+                let mut emit_fast = |bgra: Vec<u8>| emit(w as u32, h as u32, bgra);
                 let bgra = if let Some(cam) = crate::art::cam_for(&make, &model) {
-                    crate::art::render(path, cam, wb, sat, &planes, w, h)
+                    crate::art::render_emit(path, cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, &mut emit_fast)
                 } else {
                     let dyn_cam = crate::art::cam_from_libraw(&rgb_cam, &cmatrix);
-                    crate::art::render(path, &dyn_cam, wb, sat, &planes, w, h)
+                    crate::art::render_emit(path, &dyn_cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, &mut emit_fast)
                 };
+                if std::env::var_os("XSEE_RAW_TIME").is_some() {
+                    eprintln!(
+                        "RAW_TIME 24MP 级显影分布: decode+demosaic={:?}  ART色彩链={:?}",
+                        t_decode,
+                        t_raw.elapsed() - t_decode
+                    );
+                }
                 if let Some(bgra) = bgra {
                     art_mark(path, true);
                     return Some(apply_libraw_dist(w, h, bgra));
@@ -502,7 +522,7 @@ pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<
         if let Some((cam, wb, sat_our)) = art_hit {
             if let Intermediate::ThreeColor(px) = &inter {
                 if let Some(bgra) =
-                    crate::art::render(path, cam, wb, sat_our, &px.data, px.width, px.height)
+                    crate::art::render(path, cam, wb, sat_our, &px.data, px.width, px.height, None, 0.0, want)
                 {
                     dcp_mark(path, true);
                     art_mark(path, true);
@@ -659,8 +679,12 @@ fn art_used(path: &str) -> bool {
 /// 3D LUT 色相对齐。**按显示尺寸做**——fit 档在缩好的小图上跑（快 7 倍），
 /// 1:1 深缩放在全幅上跑（该有的细节都在）。只被显示路径调用；
 /// 缩略图等小尺寸路径不经过这里。
+///
+/// **ART 链整段跳过**（2026-11-20）：这四步全是「往机内 JPEG 预览拉」的自研口径，
+/// 而 ART 默认档 Denoise/Sharpening/HistMatching 都是关的——叠上去只会让
+/// ART 出图偏离 ART 窗口。原先只跳了锐化和 LUT，降噪两道无条件跑，已修。
 pub fn display_finish(bgra: &mut [u8], w: u32, h: u32, path: &str) {
-    if w < 320 || h < 320 {
+    if w < 320 || h < 320 || art_used(path) {
         return;
     }
     chroma_denoise_bgra(bgra, w as usize, h as usize);
@@ -675,13 +699,10 @@ pub fn display_finish(bgra: &mut [u8], w: u32, h: u32, path: &str) {
         .unwrap_or(1.5);
     luma_denoise(bgra, w as usize, h as usize, target);
     // 捕获锐化：相机 JPEG 自带 USM，显影降噪后偏软（PS 的显影也比预览清晰）。
-    // ART 链例外——ART 默认档侧车 Sharpening Enabled=false，不能叠。
-    if !art_used(path) {
-        unsharp_pass(bgra, w as usize, h as usize, 0.35);
-    }
-    // 3D LUT 色相对齐是逐图拟合机内预览；DCP 链按机型标定、ART 链按 ART
-    // 默认档标定，各有自己的颜色基准，都不能再往机内 JPEG 拉。
-    if !dcp_used(path) && !art_used(path) {
+    unsharp_pass(bgra, w as usize, h as usize, 0.35);
+    // 3D LUT 色相对齐是逐图拟合机内预览；DCP 链按机型标定，有它自己的颜色
+    // 基准，不能再往机内 JPEG 拉。（ART 链已在上面整段跳过。）
+    if !dcp_used(path) {
         if let Some((pw, ph, pb)) = rf.as_deref() {
             if pw.max(ph) >= &REF_MIN_EDGE {
                 lut3d_apply(bgra, w as usize, h as usize, pb, *pw as usize, *ph as usize);

@@ -11,6 +11,20 @@
 
 use std::sync::OnceLock;
 
+/// 对应 C++ ArtTransformConfig（lens_exif.cpp）。函数指针字段置 null。
+#[repr(C)]
+struct ArtTransformCfg {
+    cx: i32, cy: i32, sx: i32, sy: i32, oW: i32, oH: i32,
+    cost: f64, sint: f64, ascale: f64, distAmount: f64,
+    chDist: [f64; 3],
+    highQuality: i32, enableCA: i32, enableDistortion: i32, enableLCPDist: i32, enableVignetting: i32,
+    vig_w2: f64, vig_h2: f64, v: f64, b: f64, mul: f64,
+    darkening: i32,
+    gradient_factor: *const std::ffi::c_void,
+    pcv_factor: *const std::ffi::c_void,
+    factor_ctx: *mut std::ffi::c_void,
+}
+
 // ART 1.26.11 算法静态库（third_party/artalgo，C ABI）
 unsafe extern "C" {
     fn artalgo_srgb_encode(linear: f32) -> u8;
@@ -28,12 +42,38 @@ unsafe extern "C" {
     );
     fn artalgo_expcomp(rgb: *mut f32, exp_comp: f32, black: f32);
     fn artalgo_rec2020_to_srgb(rgb: *mut f32);
+    // ART 几何变换 pass（lens_exif.cpp 照搬）：即使是恒等变换，双三次重采样
+    // 也会改变像素。ART 开镜头校正后会对整幅图跑这一遍。
+    fn artalgo_transform_general(
+        lenscorr: *mut std::ffi::c_void,
+        src_r: *const *const f32, src_g: *const *const f32, src_b: *const *const f32,
+        dst_r: *mut *mut f32, dst_g: *mut *mut f32, dst_b: *mut *mut f32,
+        orig_w: i32, orig_h: i32, trans_w: i32, trans_h: i32,
+        cfg: *const ArtTransformCfg,
+    );
+    fn artalgo_lenscorr_new_olympus(
+        distortion: *const f32, cacorr: *const f32, ca_ok: i32,
+        swap_xy: i32, width: i32, height: i32,
+    ) -> *mut std::ffi::c_void;
+    fn artalgo_lenscorr_delete(ctx: *mut std::ffi::c_void);
     // ART histmatching.cc 原样搬过来的曲线生成算法
     fn artalgo_histmatch_curve(
         src_hist: *const i32, src_min: i32, src_max: i32,
         tgt_hist: *const i32, tgt_min: i32, tgt_max: i32,
         expcomp: f32, out_curve: *mut f64, out_cap: i32,
     ) -> i32;
+    // ART ipsharpen.cc / deconvautoradius.cc 照搬（third_party/libraw_bridge/sharpen.cpp）
+    fn artalgo_deconv_auto_radius(
+        raw_data: *const *const f32, w: i32, h: i32,
+        upper_limit: f32, filters: u32,
+    ) -> f32;
+    fn artalgo_rld_sharpen(
+        rgb: *mut f32, w: i32, h: i32,
+        radius: f32, amount: f32, contrast: f32,
+        corner_boost: f32, corner_lat: f32, offset_x: f32, offset_y: f32,
+        full_w: i32, full_h: i32,
+    );
+    // ART STAGE 链的 FFI 声明在 art_stages.rs（接入模块）
 }
 
 type M3 = [[f64; 3]; 3];
@@ -2350,6 +2390,119 @@ impl Neutral {
 
 // ---------------------------------------------------------------- 直方图匹配
 
+/// Neutral 三线性 LUT（拍板②）：逐像素 JzAzBz 全算 20MP≈0.45s，33³ 网格
+/// 构建 ~55ms（按曲线哈希缓存，同图缩放/平移复用）、逐像素三线性插值
+/// ~0.1s。域 [0, 2]（CAT+曝光后实际值 ≤~1.1）；域外（极端正曝光）走直算
+/// 兜底，逐位与旧路径一致。布局 b 外层、g 中、r 内。
+pub const NEUTRAL_LUT_N: usize = 65;
+pub const NEUTRAL_LUT_MAX: f32 = 1.2;
+
+static NEUTRAL_LUT_CACHE: std::sync::Mutex<Option<(u64, Vec<f32>)>> =
+    std::sync::Mutex::new(None);
+
+fn curve_hash(curve: &[f64]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for v in curve {
+        h ^= v.to_bits();
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn neutral_lut_cached(key: u64, apply: &dyn Fn(f32, f32, f32) -> (f32, f32, f32)) -> Vec<f32> {
+    if let Some((k, lut)) = NEUTRAL_LUT_CACHE.lock().unwrap().as_ref() {
+        if *k == key {
+            return lut.clone();
+        }
+    }
+    let lut = neutral_lut_build(apply);
+    *NEUTRAL_LUT_CACHE.lock().unwrap() = Some((key, lut.clone()));
+    lut
+}
+
+pub fn neutral_lut_build(apply: &dyn Fn(f32, f32, f32) -> (f32, f32, f32)) -> Vec<f32> {
+    let n = NEUTRAL_LUT_N;
+    let mut lut = vec![0f32; n * n * n * 3];
+    for bi in 0..n {
+        let b = bi as f32 / (n - 1) as f32 * NEUTRAL_LUT_MAX;
+        for gi in 0..n {
+            let g = gi as f32 / (n - 1) as f32 * NEUTRAL_LUT_MAX;
+            for ri in 0..n {
+                let r = ri as f32 / (n - 1) as f32 * NEUTRAL_LUT_MAX;
+                let (or, og, ob) = apply(r, g, b);
+                let i = ((bi * n + gi) * n + ri) * 3;
+                lut[i] = or;
+                lut[i + 1] = og;
+                lut[i + 2] = ob;
+            }
+        }
+    }
+    lut
+}
+
+/// 65³ 四面体插值（暗表/灰轴的梯度下比三线性准一档；ART CLUT 应用同款
+/// 主对角线切分法）。输入钳到域 [0, 2]。对拍见 artbench `neutral_lut_parity`。
+pub fn neutral_lut_apply(
+    lut: &[f32], r: f32, g: f32, b: f32,
+) -> (f32, f32, f32) {
+    let n = NEUTRAL_LUT_N;
+    let last = (n - 1) as f32;
+    let fr = (r / NEUTRAL_LUT_MAX * last).clamp(0.0, last);
+    let fg = (g / NEUTRAL_LUT_MAX * last).clamp(0.0, last);
+    let fb = (b / NEUTRAL_LUT_MAX * last).clamp(0.0, last);
+    let r0 = fr.floor() as usize;
+    let g0 = fg.floor() as usize;
+    let b0 = fb.floor() as usize;
+    let r1 = (r0 + 1).min(n - 1);
+    let g1 = (g0 + 1).min(n - 1);
+    let b1 = (b0 + 1).min(n - 1);
+    let dr = fr - r0 as f32;
+    let dg = fg - g0 as f32;
+    let db = fb - b0 as f32;
+    // 布局与 neutral_lut_build 一致：i = ((bi*n + gi)*n + ri)*3（b 外层、r 内层）。
+    // 这里 idx 按 (r, g, b) 传参，内部换算成存储序——四角元组全用 (r,g,b) 序，
+    // 别再混两种顺序（圆点 AA 的 DIB 小端坑同款换序错误）。
+    let idx = |ri: usize, gi: usize, bi: usize| ((bi * n + gi) * n + ri) * 3;
+    let mut acc = [0f32; 3];
+    // 主对角线四面体切分：按三个分数的大小序走 6 种排列，每片 4 角
+    // （角权 = 1-最大分数、两个中间差、最小分数）。
+    let corners = |acc: &mut [f32; 3], p0: (usize, usize, usize), w0: f32,
+                   p1: (usize, usize, usize), w1: f32,
+                   p2: (usize, usize, usize), w2: f32,
+                   p3: (usize, usize, usize), w3: f32| {
+        for ci in 0..3 {
+            acc[ci] = lut[idx(p0.0, p0.1, p0.2) + ci] * w0
+                + lut[idx(p1.0, p1.1, p1.2) + ci] * w1
+                + lut[idx(p2.0, p2.1, p2.2) + ci] * w2
+                + lut[idx(p3.0, p3.1, p3.2) + ci] * w3;
+        }
+    };
+    let (r0g0b0, r1g0b0, r0g1b0, r0g0b1, r1g1b0, r1g0b1, r0g1b1, r1g1b1) =
+        ((r0, g0, b0), (r1, g0, b0), (r0, g1, b0), (r0, g0, b1),
+         (r1, g1, b0), (r1, g0, b1), (r0, g1, b1), (r1, g1, b1));
+    if dr >= dg && dg >= db {
+        // r ≥ g ≥ b
+        corners(&mut acc, r0g0b0, 1.0 - dr, r1g0b0, dr - dg, r1g1b0, dg - db, r1g1b1, db);
+    } else if dg > dr && dg >= db {
+        // g ≥ r ≥ b / g ≥ b ≥ r
+        if dr >= db {
+            corners(&mut acc, r0g0b0, 1.0 - dg, r0g1b0, dg - dr, r1g1b0, dr - db, r1g1b1, db);
+        } else {
+            corners(&mut acc, r0g0b0, 1.0 - dg, r0g1b0, dg - db, r0g1b1, db - dr, r1g1b1, dr);
+        }
+    } else if db >= dr && dr > dg {
+        // b ≥ r ≥ g
+        corners(&mut acc, r0g0b0, 1.0 - db, r0g0b1, db - dr, r1g0b1, dr - dg, r1g1b1, dg);
+    } else if db >= dg && dg > dr {
+        // b ≥ g ≥ r
+        corners(&mut acc, r0g0b0, 1.0 - db, r0g0b1, db - dg, r0g1b1, dg - dr, r1g1b1, dr);
+    } else {
+        // r ≥ b ≥ g（剩余排列）
+        corners(&mut acc, r0g0b0, 1.0 - dr, r1g0b0, dr - db, r1g0b1, db - dg, r1g1b1, dg);
+    }
+    (acc[0], acc[1], acc[2])
+}
+
 fn gaussian_blur(img: &mut [Vec<f32>], w: usize, h: usize, sigma: f32) {
     let radius = (sigma * 3.0).ceil() as isize;
     let mut k = Vec::with_capacity((radius * 2 + 1) as usize);
@@ -2643,6 +2796,148 @@ enum ToneSource {
 /// CustomTemp（用户手调色温，如 5D3=3285K）时 Multipliers 是有效相机 WB；
 /// Setting=Camera 时 Multipliers 可能是 [1,1,1]（40D）或等于 as-shot（M50）。
 /// 返回 (Setting, Multipliers)。
+/// `.arp` 的 [Sharpening] 段（ART 1.26.11）。只有 enabled 且 Method=rld 才有意义。
+/// 我们只照搬 rld（deconvsharpening）这一支——TG-7 那张就是 `Method=rld, Amount=200`。
+#[derive(Clone, Copy)]
+struct ArpSharpen {
+    contrast: f32,      // SharpeningParams.contrast (0..100)
+    deconv_amount: f32, // deconvamount (0..100+)，rld 里 /100
+    deconv_radius: f32, // deconvradius；autoradius 时不直接用
+    auto_radius: bool,  // deconvAutoRadius=true → 从 raw CFA 现算半径
+    corner_boost: f32,  // deconvCornerBoost
+    corner_lat: f32,    // deconvCornerLatitude
+}
+
+fn arp_sharpening(path: &str) -> Option<ArpSharpen> {
+    let sidecar = format!("{path}.arp");
+    let txt = std::fs::read_to_string(&sidecar).ok()?;
+    let mut in_sec = false;
+    let mut enabled = false;
+    let mut method_rld = false;
+    let mut contrast = 0.0f32;
+    let mut deconv_amount = 0.0f32;
+    let mut deconv_radius = 0.0f32;
+    let mut auto_radius = false;
+    let mut corner_boost = 0.0f32;
+    let mut corner_lat = 0.0f32;
+    for line in txt.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_sec = l.eq_ignore_ascii_case("[Sharpening]");
+            continue;
+        }
+        if !in_sec {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("enabled=") {
+            enabled = v.trim() == "true";
+        } else if let Some(v) = lower.strip_prefix("method=") {
+            method_rld = v.trim() == "rld";
+        } else if let Some(v) = lower.strip_prefix("contrast=") {
+            contrast = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("deconvamount=") {
+            deconv_amount = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("deconvradius=") {
+            deconv_radius = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("deconvautoradius=") {
+            auto_radius = v.trim() == "true";
+        } else if let Some(v) = lower.strip_prefix("deconvcornerboost=") {
+            corner_boost = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("deconvcornerlatitude=") {
+            corner_lat = v.trim().parse().unwrap_or(0.0);
+        }
+    }
+    if !enabled || !method_rld || deconv_amount < 1.0 {
+        return None;
+    }
+    Some(ArpSharpen { contrast, deconv_amount, deconv_radius, auto_radius, corner_boost, corner_lat })
+}
+
+/// `.arp [Denoise]` → `denoise_art::Params`。只有 `Enabled=true` 且有强度才返回。
+/// 侧车里另一批图虽然 `Enabled=true` 但 `Luminance=0` 且色度全 0——ART 那种
+/// 情况 wavelet 全部跳过（`noisevar_l<=eps`、色度方差 <=0），我们也直接当没开，
+/// 免得白跑一遍小波。
+fn arp_denoise(path: &str) -> Option<crate::denoise_art::Params> {
+    let sidecar = format!("{path}.arp");
+    let txt = std::fs::read_to_string(&sidecar).ok()?;
+    let mut in_sec = false;
+    let mut enabled = false;
+    let mut lum = 0.0f32;
+    let mut chrom = 0.0f32;
+    let mut rg = 0.0f32;
+    let mut by = 0.0f32;
+    let mut aggressive = false;
+    let mut smoothing = false;
+    let mut radius = 0usize;
+    let mut gamma = 1.7f32;
+    let mut lab_mode = false;
+    let mut detail = 50.0f32;
+    let mut detail_thr = 0.0f32;
+    let mut chroma_auto = false;
+    let mut auto_strength = 1.0f32;
+    let mut any = false;
+    for line in txt.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_sec = l.eq_ignore_ascii_case("[Denoise]");
+            continue;
+        }
+        if !in_sec {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("enabled=") {
+            enabled = v.trim() == "true";
+        } else if let Some(v) = lower.strip_prefix("luminance=") {
+            lum = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("chrominance=") {
+            chrom = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("chrominanceredgreen=") {
+            rg = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("chrominanceblueyellow=") {
+            by = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("aggressive=") {
+            aggressive = v.trim() == "true";
+        } else if let Some(v) = lower.strip_prefix("smoothingenabled=") {
+            smoothing = v.trim() == "true";
+        } else if let Some(v) = lower.strip_prefix("guidedchromaradius=") {
+            radius = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = lower.strip_prefix("gamma=") {
+            gamma = v.trim().parse().unwrap_or(1.7);
+        } else if let Some(v) = lower.strip_prefix("colorspace=") {
+            lab_mode = v.trim().eq_ignore_ascii_case("lab");
+        } else if let Some(v) = lower.strip_prefix("luminancedetail=") {
+            detail = v.trim().parse().unwrap_or(50.0);
+        } else if let Some(v) = lower.strip_prefix("luminancedetailthreshold=") {
+            detail_thr = v.trim().parse().unwrap_or(0.0);
+        } else if let Some(v) = lower.strip_prefix("chrominancemethod=") {
+            chroma_auto = v.trim().eq_ignore_ascii_case("automatic");
+        } else if let Some(v) = lower.strip_prefix("automaticstrength=") {
+            auto_strength = v.trim().parse().unwrap_or(1.0);
+        }
+        any = true;
+    }
+    if !enabled || !any || (lum <= 0.0 && chrom <= 0.0 && rg == 0.0 && by == 0.0) {
+        return None;
+    }
+    Some(crate::denoise_art::Params {
+        luminance: lum,
+        chrominance: chrom,
+        chrominance_rg: rg,
+        chrominance_by: by,
+        aggressive,
+        smoothing,
+        guided_radius: radius,
+        gamma,
+        lab_mode,
+        luminance_detail: detail,
+        detail_threshold: detail_thr,
+        chroma_auto,
+        auto_strength,
+    })
+}
+
 fn arp_wb(path: &str) -> Option<(String, [f32; 3])> {
     let sidecar = format!("{path}.arp");
     let txt = std::fs::read_to_string(&sidecar).ok()?;
@@ -3109,6 +3404,33 @@ fn auto_wb(planes: &[[f32; 3]], w: usize, h: usize, sat_our: [f32; 3]) -> Option
     Some(m)
 }
 
+/// RLD 锐化：默认走 GPU（失败/不支持 regime 自动回退 CPU）。
+/// `XSEE_GPU_RLD=0` 可显式关掉（排障用）；全幅档和预览降采样档共用。
+pub fn sharpen_gpu_or_cpu(ws: &mut [f32], w: usize, h: usize, radius: f32,
+                          amount: f32, contrast: f32, corner_boost: f32, corner_lat: f32) {
+    let gpu_off = std::env::var("XSEE_GPU_RLD").map(|s| s == "0").unwrap_or(false);
+    if !gpu_off {
+        match crate::gpu::rld_sharpen(ws, w as u32, h as u32, radius, amount,
+                                      contrast, corner_boost, corner_lat) {
+            Ok(()) => {
+                if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                    eprintln!("art sharpen rld: GPU {w}x{h}");
+                }
+                return;
+            }
+            Err(e) => {
+                if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                    eprintln!("art sharpen rld: GPU fallback {w}x{h} ({e})");
+                }
+            }
+        }
+    }
+    unsafe {
+        artalgo_rld_sharpen(ws.as_mut_ptr(), w as i32, h as i32,
+            radius, amount, contrast, corner_boost, corner_lat, 0.0, 0.0, w as i32, h as i32);
+    }
+}
+
 /// 全幅显影：planes 为相机 RGB（sensor 归一到 0..1），返回 BGRA。
 /// `wb` 是这张照片自己的 as-shot 白平衡乘数（rawler 的 wb_coeffs），
 /// `sat_our` 是 planes 归一用的逐通道 (white-black)。
@@ -3120,9 +3442,42 @@ pub fn render(
     planes: &[[f32; 3]],
     w: usize,
     h: usize,
+    pm: Option<[f32; 4]>,
+    deconv_radius: f32,
+    want: (u32, u32),
+) -> Option<Vec<u8>> {
+    render_emit(path, cam, wb, sat_our, planes, w, h, pm, deconv_radius, want, &mut |_| {})
+}
+
+/// 同 [`render`]，但在「解码+白平衡+色彩链完成、锐化之前」把当前画面经 emit 吐出一版
+/// （全幅 BGRA，无锐化），供编辑窗口先贴屏；随后继续锐化出最终图。emit 调用一次。
+pub fn render_emit(
+    path: &str,
+    cam: &Cam,
+    wb: [f32; 3],
+    sat_our: [f32; 3],
+    planes: &[[f32; 3]],
+    w: usize,
+    h: usize,
+    pm: Option<[f32; 4]>,
+    deconv_radius: f32,
+    want: (u32, u32),
+    emit: &mut dyn FnMut(Vec<u8>),
 ) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || planes.len() < w * h {
         return None;
+    }
+    // 分段计时（XSEE_RAW_TIME=1）：CAT/降噪/stage01/锐化/stage2/Neutral/stage3/编码。
+    let raw_time = std::env::var_os("XSEE_RAW_TIME").is_some();
+    let t_render = std::time::Instant::now();
+    let mut mark = t_render;
+    macro_rules! art_mark {
+        ($name:expr) => {
+            if raw_time {
+                eprintln!("ART {:<12} {:8.3}s", $name, mark.elapsed().as_secs_f64());
+                mark = std::time::Instant::now();
+            }
+        };
     }
     // ART 默认档 [White Balance] Setting=Camera：最终白平衡是 EXIF as-shot
     // （.arp 实测 5D3 temp=3541/Green=1.0063），preprocess 的统计 pre_mul
@@ -3155,6 +3510,15 @@ pub fn render(
                 wb = mult;
             }
         }
+    }
+    // 照搬 ART scale_colors 时，统计 pre_mul 已经乘进 CFA；这里按 pm 补偿 net，
+    // 让最终白平衡仍回到 as-shot / .arp custom（ART 的 WB 模块就是干这个）。
+    // rawler 老链没有 pm（传 None），保持原样。
+    if let Some(pm) = pm {
+        if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+            eprintln!("art pm={:?} wb_before_comp={:?}", pm, wb);
+        }
+        wb = crate::libraw::wb_compensate(wb, pm);
     }
     let pipe = ArtPipe::new(cam, wb)?;
     // histmatching 曲线定义在 sRGB 编码域（get_luminance 量的是 8bit 值），
@@ -3205,51 +3569,248 @@ pub fn render(
         Some((curve_lut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, CatCtxPtr(ctx)))
     } else { None };
 
+    // 把工作空间 ws 转成显示用 BGRA。快速帧（锐化前）和最终帧共用，保证两帧同一套色彩换算。
+    let convert_ws_to_bgra = |ws: &[f32], w: usize, h: usize| -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 4];
+        out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+            for x in 0..w {
+                let (sr, sg, sb) = if cpp.is_some() {
+                    let mut rgb = [ws[(y * w + x) * 3], ws[(y * w + x) * 3 + 1], ws[(y * w + x) * 3 + 2]];
+                    unsafe { artalgo_rec2020_to_srgb(rgb.as_mut_ptr()); }
+                    (rgb[0], rgb[1], rgb[2])
+                } else {
+                    let m = &to_srgb;
+                    let r = ws[(y * w + x) * 3];
+                    let g = ws[(y * w + x) * 3 + 1];
+                    let b = ws[(y * w + x) * 3 + 2];
+                    (m[0][0] * r + m[0][1] * g + m[0][2] * b,
+                     m[1][0] * r + m[1][1] * g + m[1][2] * b,
+                     m[2][0] * r + m[2][1] * g + m[2][2] * b)
+                };
+                let o = x * 4;
+                if cpp.is_some() {
+                    row[o]   = unsafe { artalgo_srgb_encode(sb) };
+                    row[o+1] = unsafe { artalgo_srgb_encode(sg) };
+                    row[o+2] = unsafe { artalgo_srgb_encode(sr) };
+                } else {
+                    row[o]   = (gamma2(sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    row[o+1] = (gamma2(sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    row[o+2] = (gamma2(sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+                row[o + 3] = 255;
+            }
+        });
+        out
+    };
+
     use rayon::prelude::*;
-    // 默认档的 Denoise 暂不接（denoise_art 模块保留待换），链上其余步骤不变。
-    let mut out = vec![0u8; w * h * 4];
-    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+    // 三段式：① 每像素算出 Rec2020 工作空间线性 RGB（0..1）→ ws；
+    // ② 整幅锐化（空间操作，不能在逐像素循环里做）；③ rec2020→sRGB + 编码。
+    // Denoise 在 ① 之后按 .arp [Denoise] 接入（见下方 arp_denoise）。
+    // 无锐化时 ②③ 顺序与原单循环逐位一致（ws 始终 0..1，不做多余缩放）。
+    let mut ws = vec![0f32; w * h * 3];
+    art_mark!("曲线/管线");
+    ws.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
         for x in 0..w {
             let p = planes[y * w + x];
-            let (sr, sg, sb) = if let Some((clut, to_out, to_work, iws,
-                rhue, bhue, yhue, rrange, brange, yrange, ctx)) = &cpp
+            let (r, g, b) = if let Some((_clut, _to_out, _to_work, _iws,
+                _rhue, _bhue, _yhue, _rrange, _brange, _yrange, ctx)) = &cpp
             {
-                // C++ ART 源码路径
-                let (mut r, mut g, mut b) = pipe.px_ws1(p[0], p[1], p[2]);
+                // 阶段①只到 CAT 后（工作空间线性 RGB）。Neutral 曲线留到锐化之后，
+                // 对齐 ART：sharpening 在 STAGE_2、toneCurve 在 STAGE_3。
+                let (r, g, b) = pipe.px_ws1(p[0], p[1], p[2]);
                 let mut rgb = [r, g, b];
-                unsafe {
-                    artalgo_cat_apply(rgb.as_mut_ptr(), ctx.0);
-                    artalgo_neutral(rgb.as_mut_ptr(), clut.as_ptr(), to_out.as_ptr(),
-                        to_work.as_ptr(), iws.as_ptr(), *rhue, *bhue, *yhue, *rrange, *brange, *yrange);
-                    artalgo_rec2020_to_srgb(rgb.as_mut_ptr());
-                }
+                unsafe { artalgo_cat_apply(rgb.as_mut_ptr(), ctx.0); }
                 (rgb[0], rgb[1], rgb[2])
             } else {
-                let (r, g, b) = pipe.px(p[0], p[1], p[2]);
-                let (r, g, b) = match &neutral {
-                    Some(n) => n.apply_px(r, g, b),
-                    None => (r, g, b),
-                };
-                let m = &to_srgb;
-                (m[0][0] * r + m[0][1] * g + m[0][2] * b,
-                 m[1][0] * r + m[1][1] * g + m[1][2] * b,
-                 m[2][0] * r + m[2][1] * g + m[2][2] * b)
+                // pipe.px 已含 cam2ws + fullconv（CAT），未过 Neutral
+                pipe.px(p[0], p[1], p[2])
             };
-            let o = x * 4;
-            // lcms 的 float→8bit 是 round(v*255)（cmsQuickSaturateWord），不是截断
-            if cpp.is_some() {
-                row[o]   = unsafe { artalgo_srgb_encode(sb) };
-                row[o+1] = unsafe { artalgo_srgb_encode(sg) };
-                row[o+2] = unsafe { artalgo_srgb_encode(sr) };
-            } else {
-                row[o]   = (gamma2(sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                row[o+1] = (gamma2(sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                row[o+2] = (gamma2(sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            row[o + 3] = 255;
-            let _ = (sr, sg, sb);
+            row[x * 3] = r;
+            row[x * 3 + 1] = g;
+            row[x * 3 + 2] = b;
         }
     });
+    art_mark!("CAT");
+
+    // ART 降噪（ipdenoise.cc → simpleprocess.cc:365 `if params.denoise.enabled`
+    // 在 convertColorSpace 之后、stage_transform 之前）。只认 .arp [Denoise]
+    // Enabled=true 且有强度的图——实测 17 档侧车只有 5D3 一张 L=15 真开，
+    // 另两张虽 Enabled=true 但全 0，art.rs 里按无强度跳过。
+    // ws 是 w*h*3 的 f32 flat Vec；[f32;3] 的 size=12/align=4，Rust 保证
+    // 元素连续无 padding，按 raw_parts 转成 &mut [[f32;3]] 是合法的零拷贝视图。
+    if let Some(dn) = arp_denoise(path) {
+        let m: [[f32; 3]; 3] = [
+            [XYZ_REC2020[0][0] as f32, XYZ_REC2020[0][1] as f32, XYZ_REC2020[0][2] as f32],
+            [XYZ_REC2020[1][0] as f32, XYZ_REC2020[1][1] as f32, XYZ_REC2020[1][2] as f32],
+            [XYZ_REC2020[2][0] as f32, XYZ_REC2020[2][1] as f32, XYZ_REC2020[2][2] as f32],
+        ];
+        let img: &mut [[f32; 3]] = unsafe {
+            std::slice::from_raw_parts_mut(ws.as_mut_ptr() as *mut [f32; 3], w * h)
+        };
+        crate::denoise_art::run(img, w, h, &m, &dn);
+    }
+    art_mark!("降噪");
+
+    // ART STAGE_0 + STAGE_1（improcfun.cc:661-674）：dehaze/DRC → channelMixer →
+    // exposure → hslEqualizer → toneEqualizer。全部由 .arp 对应段 Enabled 门控；
+    // 当前样本这些段全关（exposure 全 0），对现有图零影响。exposure 原单独调用已并入
+    // apply_stage1，避免跑两遍。
+    let stages_arp = crate::art_stages::Arp::load(path);
+    if let Some(arp) = &stages_arp {
+        crate::art_stages::apply_stage0(arp, &mut ws, w, h);
+        crate::art_stages::apply_stage1(arp, &mut ws, w, h);
+    }
+    art_mark!("stage01"); // 含 .arp [Exposure] 的 HLRecovery（高光重建，最可疑的热段）
+
+    // 渐进加载：此刻解码+白平衡+色彩链已完成、锐化还没跑。吐出一版无锐化的全幅图
+    // 供编辑窗口先贴屏（约 0.9s 出图），锐化在后台继续算，算完由最终返回值替换。
+    emit(convert_ws_to_bgra(&ws, w, h));
+
+    // ② rld 锐化：ART 在 0..65535 工作空间域做，临时缩放进去再缩回。
+    // 半径优先用从 raw CFA 现算的自动半径（.arp DeconvAutoRadius=true），
+    // 否则用 .arp 写死的 DeconvRadius。
+    if let Some(sh) = arp_sharpening(path) {
+        let radius = if sh.auto_radius && deconv_radius > 0.0 { deconv_radius } else { sh.deconv_radius };
+        // amount 传原始 deconvamount（bridge 内部做 /100，和 ART 一致）
+        let amount = sh.deconv_amount;
+        if radius >= 0.2 && amount > 0.0 && w >= 8 && h >= 8 {
+            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
+                eprintln!("art sharpen rld radius={} amount={} contrast={}", radius, amount, sh.contrast);
+            }
+            // 拍板①（2026-11-22）：查看档（盒子小于原图，fit-to-screen）去卷积
+            // 降到长边≤2560 算完双线性升回——超屏细节本来就被显示器抹掉；
+            // 1:1/导出（want=(0,0) 或整幅盒子）仍全幅。半径按缩放比折算。
+            let preview = want.0 > 0 && (want.0 < w as u32 || want.1 < h as u32);
+            const SHARP_CAP: usize = 2560;
+            if preview && w.max(h) > SHARP_CAP && w >= 16 && h >= 16 {
+                let mut cur = ws.clone();
+                let (mut cw, mut ch) = (w, h);
+                let mut dscale = 1.0f32;
+                while cw.max(ch) > SHARP_CAP && cw >= 16 && ch >= 16 {
+                    let (small, nw, nh) =
+                        crate::art_stages::rgb_downsample_half(&cur, cw, ch);
+                    dscale *= cw as f32 / nw as f32;
+                    cur = small;
+                    cw = nw;
+                    ch = nh;
+                }
+                for v in cur.iter_mut() { *v *= 65535.0; }
+                sharpen_gpu_or_cpu(&mut cur, cw, ch, radius / dscale, amount,
+                    sh.contrast, sh.corner_boost, sh.corner_lat);
+                for v in cur.iter_mut() { *v /= 65535.0; }
+                crate::art_stages::rgb_upsample_bilinear(&cur, cw, ch, &mut ws, w, h);
+            } else {
+                for v in &mut ws { *v *= 65535.0; }
+                sharpen_gpu_or_cpu(&mut ws, w, h, radius, amount,
+                    sh.contrast, sh.corner_boost, sh.corner_lat);
+                for v in &mut ws { *v /= 65535.0; }
+            }
+        }
+    }
+    art_mark!("锐化");
+
+    // ART STAGE_2（improcfun.cc:675-690）：sharpening(上面已做) → impulsedenoise →
+    // defringe → colorCorrection → guidedSmoothing。由 .arp Enabled 门控，当前全关零影响。
+    if let Some(arp) = &stages_arp {
+        crate::art_stages::apply_stage2(arp, &mut ws, w, h);
+    }
+    art_mark!("stage2");
+
+    // 阶段③ Neutral 色调曲线（ART STAGE_3，锐化之后）。拍板②（2026-11-22）：
+    // 逐像素 JzAzBz 全算 20MP≈0.45s，改 65³ 三线性 LUT（构建 ~10ms、插值
+    // ~0.1s）。域 [0, 2]（CAT+曝光后实际值 ≤~1.1，超界钳到顶端——曲线顶端
+    // 本来就是平台）。XSEE_ART_NO_NLUT=1 退回逐像素（对拍/排障用）。
+    let no_nlut = std::env::var_os("XSEE_ART_NO_NLUT").is_some();
+    if no_nlut {
+        if let Some((clut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, _ctx)) = &cpp {
+            ws.par_chunks_mut(w * 3).for_each(|row| {
+                for x in 0..w {
+                    let mut rgb = [row[x * 3] * 65535.0, row[x * 3 + 1] * 65535.0, row[x * 3 + 2] * 65535.0];
+                    unsafe {
+                        artalgo_neutral(rgb.as_mut_ptr(), clut.as_ptr(), to_out.as_ptr(),
+                            to_work.as_ptr(), iws.as_ptr(), *rhue, *bhue, *yhue, *rrange, *brange, *yrange);
+                    }
+                    row[x * 3] = rgb[0] / 65535.0;
+                    row[x * 3 + 1] = rgb[1] / 65535.0;
+                    row[x * 3 + 2] = rgb[2] / 65535.0;
+                }
+            });
+        } else if let Some(n) = &neutral {
+            ws.par_chunks_mut(w * 3).for_each(|row| {
+                for x in 0..w {
+                    let (r, g, b) = n.apply_px(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
+                    row[x * 3] = r;
+                    row[x * 3 + 1] = g;
+                    row[x * 3 + 2] = b;
+                }
+            });
+        }
+    } else {
+            let apply: Option<Box<dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync>> =
+                if let Some((clut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, _ctx)) = &cpp {
+                    // 只读指针进 Sync 闭包：与 CatCtxPtr 同款（数据生命周期
+                    // 覆盖整个 render 调用，内容构建后只读）。
+                    #[derive(Clone, Copy)]
+                    struct ReadOnlyPtrs(*const f32, *const f32, *const f32, *const f32);
+                    unsafe impl Sync for ReadOnlyPtrs {}
+                    let p = ReadOnlyPtrs(clut.as_ptr(), to_out.as_ptr(), to_work.as_ptr(), iws.as_ptr());
+                    let (rhue, bhue, yhue, rrange, brange, yrange) =
+                        (*rhue, *bhue, *yhue, *rrange, *brange, *yrange);
+                    Some(Box::new(move |r, g, b| {
+                        // edition 2024 闭包逐字段捕获：p.0 或解构模式都会把裸
+                        // 指针字段单独捕进闭包绕过 Sync 包装——先整体 move 一份
+                        // 再用，闭包捕获的才是 ReadOnlyPtrs 整体。
+                        let p = p;
+                        let mut rgb = [r * 65535.0, g * 65535.0, b * 65535.0];
+                        unsafe {
+                            artalgo_neutral(rgb.as_mut_ptr(), p.0, p.1, p.2, p.3,
+                                rhue, bhue, yhue, rrange, brange, yrange);
+                        }
+                        (rgb[0] / 65535.0, rgb[1] / 65535.0, rgb[2] / 65535.0)
+                    }))
+                } else {
+                neutral.as_ref().map(|n| {
+                    Box::new(move |r: f32, g: f32, b: f32| n.apply_px(r, g, b))
+                        as Box<dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync>
+                })
+            };
+        if let Some(apply) = apply {
+            let lut = neutral_lut_cached(curve_hash(&curve), &apply);
+            let lut = &lut;
+            ws.par_chunks_mut(w * 3).for_each(|row| {
+                for x in 0..w {
+                    let (r, g, b) = (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
+                    // 域内走 LUT；域外（极端正曝光推到 >2）直算兜底，逐位一致。
+                    if r <= NEUTRAL_LUT_MAX && g <= NEUTRAL_LUT_MAX && b <= NEUTRAL_LUT_MAX {
+                        let (a, bb, c) = neutral_lut_apply(lut, r, g, b);
+                        row[x * 3] = a;
+                        row[x * 3 + 1] = bb;
+                        row[x * 3 + 2] = c;
+                    } else {
+                        let (a, bb, c) = apply(r, g, b);
+                        row[x * 3] = a;
+                        row[x * 3 + 1] = bb;
+                        row[x * 3 + 2] = c;
+                    }
+                }
+            });
+        }
+    }
+    art_mark!("Neutral");
+    // ART STAGE_3（improcfun.cc:691-716）：toneCurve(上面已做) → rgbCurves →
+    // labAdjustments → softLight → localContrast → B&W 等。由 .arp Enabled 门控，
+    // 当前全关零影响。
+    if let Some(arp) = &stages_arp {
+        crate::art_stages::apply_stage3(arp, &mut ws, w, h);
+    }
+    art_mark!("stage3");
+
+    let out = convert_ws_to_bgra(&ws, w, h);
+    art_mark!("编码");
+    if raw_time {
+        eprintln!("ART 总计         {:8.3}s", t_render.elapsed().as_secs_f64());
+    }
     if let Some((_, _, _, _, _, _, _, _, _, _, ctx)) = &cpp {
         unsafe { artalgo_cat_destroy(ctx.0); }
     }
@@ -3327,5 +3888,31 @@ pub fn render(
         eprintln!("art render 全图分位 {}  {}", s.join(" "), q.join("  "));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `.arp` 的 rld 锐化参数解析（TG-7 那张：DeconvAutoRadius=true, Amount=200, Contrast=0）。
+    #[test]
+    fn arp_sharpening_parses_rld() {
+        let dir = std::env::temp_dir().join("xsee_arp_sharpen_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("test.ORF");
+        std::fs::write(&p, b"dummy").unwrap();
+        std::fs::write(format!("{}.arp", p.display()),
+            "[Sharpening]\nEnabled=true\nMethod=rld\nContrast=20\nRadius=0.5\nAmount=200\nDeconvRadius=0.75\nDeconvAmount=100\nDeconvAutoRadius=true\nDeconvCornerBoost=0\nDeconvCornerLatitude=25\n").unwrap();
+        let s = arp_sharpening(p.to_str().unwrap()).expect("应解析出 rld 参数");
+        assert!((s.contrast - 20.0).abs() < 1e-3, "contrast: {}", s.contrast);
+        assert!((s.deconv_amount - 100.0).abs() < 1e-3, "deconv_amount: {}", s.deconv_amount);
+        assert!((s.deconv_radius - 0.75).abs() < 1e-3, "deconv_radius: {}", s.deconv_radius);
+        assert!(s.auto_radius, "auto_radius 应为 true");
+        // Method 不是 rld → 不认
+        std::fs::write(format!("{}.arp", p.display()),
+            "[Sharpening]\nEnabled=true\nMethod=unsharp\nDeconvAmount=100\n").unwrap();
+        assert!(arp_sharpening(p.to_str().unwrap()).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 

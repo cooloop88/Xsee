@@ -22,16 +22,22 @@ template <typename T> constexpr const T &min(const T &a, const T &b) { return a 
 template <typename T> constexpr const T &max(const T &a, const T &b) { return a > b ? a : b; }
 template <typename T> constexpr T LIM(T a, T lo, T hi) { return a < lo ? lo : (a > hi ? hi : a); }
 
-// ---- LUTf 最小实现（只需 operator[] 读写标量）----
+// ---- LUTf 最小实现 ----
+// 照搬 ART lut.h:310-313 的整数索引 operator[]：
+//   return data[LIM<int>(index, 0, upperBound)];
+// ART 的 LUTf 默认带 LUT_CLIP_BELOW|LUT_CLIP_ABOVE，整数索引被钳到 [0, size-1]。
+// 漏掉这个钳位会导致 xtrans_demosaic.cc 的 cbrt[(int)xyz] 在亮部越界读 → 偶发
+// 0xC0000005（X-Trans + camconst 紧白电平才会触发）。这里补上同样的钳位。
 struct LUTf {
     float *data;
     unsigned size;
     explicit LUTf(int s) : data(new float[s + 3]()), size((unsigned)s) {}
     ~LUTf() { delete[] data; }
-    float &operator[](int i) { return data[i]; }
-    float operator[](int i) const { return data[i]; }
-    float &operator[](unsigned i) { return data[i]; }
-    float &operator[](size_t i) { return data[i]; }
+    int upper_bound() const { return (int)size - 1; }
+    float &operator[](int i) { return data[LIM<int>(i, 0, upper_bound())]; }
+    float operator[](int i) const { return data[LIM<int>(i, 0, upper_bound())]; }
+    float &operator[](unsigned i) { return data[LIM<int>((int)i, 0, upper_bound())]; }
+    float &operator[](size_t i) { return data[LIM<int>((int)i, 0, upper_bound())]; }
 };
 
 // ---- Color 常量 ----

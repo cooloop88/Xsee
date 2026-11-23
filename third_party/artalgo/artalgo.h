@@ -23,7 +23,9 @@ void  artalgo_cat_destroy(void *ctx);
 void artalgo_cat_apply(float *rgb, void *ctx);
 
 /* NeutralToneCurve::BatchApply: neutral tone curve + JzCzHz hue/sat handling.
- * rgb: 3 floats (0..1, in place); curve_lut: 65536 floats. */
+ * rgb: 3 floats, 0..65535 in place (entry normalizes to 0..1, exit scales back to
+ * 0..65535 — matches ART curves.cc:1015/1107); curve_lut: 65536 floats, value 0..65535.
+ * Pass rgb already multiplied by 65535 (Rust art.rs:3453 does so). */
 void artalgo_neutral(float *rgb, const float *curve_lut,
                      const float *to_out, const float *to_work,
                      const float *iws,

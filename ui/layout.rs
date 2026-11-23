@@ -863,7 +863,8 @@ impl Layout {
         } else {
             self.right.w_px(k, 286.0).min(half)
         };
-        let insp_w = (base_w as f64 * ease_rail(i.insp_t)).round() as i32;
+        let insp_e = if i.insp_linear { i.insp_t } else { ease_rail(i.insp_t) };
+        let insp_w = (base_w as f64 * insp_e).round() as i32;
         let insp_r = rc.right - e_r;
         let insp = if i.any_page && insp_w >= px(self.collapse_at.unwrap_or(24.0)) {
             RECT {
@@ -947,7 +948,9 @@ impl Layout {
         let dock = self.slots.bottom.rect("dock", rc, dock, k);
 
         let wall_r = if i.any_page {
-            (insp_r - base_w - g_r).max(rc.left + px(self.grid_min.unwrap_or(140.0)))
+            // 画布右缘跟右栏的**动画宽度**，不是固定全宽：收回时画布向右铺满，
+            // 展开时回到原位。用 base_w 会让收回变成纯视觉折叠、图一格不扩。
+            (insp_r - insp_w - g_r).max(rc.left + px(self.grid_min.unwrap_or(140.0)))
         } else {
             (rc.right - e_r).max(rc.left + px(self.grid_min.unwrap_or(140.0)))
         };
@@ -1168,6 +1171,9 @@ pub struct ZoneIn {
     pub rail_open: i32,
     pub rail_t: f64,
     pub insp_t: f64,
+    /// 右栏开合是否走匀速（编辑窗用：动画要一个速度，不要 cubic-bezier 的忽快忽慢）。
+    /// 主浏览窗/测试参照保持 false，仍按 `ease_rail` 缓动。
+    pub insp_linear: bool,
     pub org_w: i32,
     pub dock_w: i32,
     pub pill_need: i32,
@@ -1340,6 +1346,7 @@ mod tests {
             rail_open: (118.0 * k).round() as i32,
             rail_t: 0.0,
             insp_t: 1.0,
+            insp_linear: false,
             org_w: 286,
             dock_w: 650,
             pill_need: 940,

@@ -499,6 +499,50 @@ pub fn find(key: &str) -> Option<&'static Set> {
     all().iter().find(|s| s.key == key)
 }
 
+// ── 全进程当前图标库：四扇窗共用的取图入口 ─────────────────────────────────
+// Set 与 Glyph 都是 &'static，用裸指针原子量做无锁读：画一帧要取几十次图标，
+// 不值得为此上一把锁。宿主换版式时写一次，各窗口下一帧自然读到新的一套。
+static CURRENT: std::sync::atomic::AtomicPtr<Set> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// 宿主换图标库时写一次；None = 还没挂上（退回内置那一套的场景由调用方自己兜）。
+pub fn set_current(set: Option<&'static Set>) {
+    let p = set.map_or(std::ptr::null_mut(), |s| s as *const Set as *mut Set);
+    CURRENT.store(p, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前在用的图标库。
+pub fn current() -> Option<&'static Set> {
+    let p = CURRENT.load(std::sync::atomic::Ordering::Relaxed);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &*p })
+    }
+}
+
+/// 只问当前图标库里有没有这个具名槽，不退回固定表。
+pub fn themed(name: &str) -> Option<&'static Glyph> {
+    current().and_then(|s| s.glyph_named(name))
+}
+
+/// 统一取图链：当前图标库 → 固定 Tabler 表 → 调用方手绘兜底。
+/// 四扇窗、菜单、对话框都从这一口取，换版式时才能整张脸一起换。
+pub fn icon_named(name: &str) -> Option<&'static Glyph> {
+    themed(name).or_else(|| crate::menuicons::named_fixed(name))
+}
+
+/// 同一条链，顺带带出落点（`pack`/`menuicons`/`hand`），给 XSEE_ICON_TRACE 用。
+pub fn icon_named_route(name: &str) -> (Option<&'static Glyph>, &'static str) {
+    if let Some(g) = themed(name) {
+        return (Some(g), "pack");
+    }
+    if let Some(g) = crate::menuicons::named_fixed(name) {
+        return (Some(g), "menuicons");
+    }
+    (None, "hand")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // SVG 图标的绘制层。原来整段住在 bin/browse.rs 里，只有主窗口用得上；
 // 画布窗（refwin）和编辑器（xedit）要补图标就必须共用同一份算法，
@@ -1242,4 +1286,39 @@ pub unsafe fn vector_box(
         draw(hdc, x, y, w);
     }
     let _ = RestoreDC(hdc, saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_carries_all_new_named_slots() {
+        let s = builtin_default();
+        for n in [
+            "cmd-270", "cmd-347", "menu-main", "top-tools", "ed-save", "view-slide", "rail-color",
+            "ui-power", "dlg-folder",
+        ] {
+            assert!(s.glyph_named(n).is_some(), "出厂套缺 {n}");
+        }
+    }
+
+    #[test]
+    fn icon_named_route_prefers_pack_then_fixed_then_hand() {
+        // 这几个断言共用进程级 CURRENT，放同一个测试里顺序跑，别拆成并行用例。
+        let set: &'static Set = Box::leak(Box::new(builtin_default()));
+        set_current(Some(set));
+
+        let (g, route) = icon_named_route("cmd-270");
+        assert!(g.is_some() && route == "pack", "主题有的名字应落 pack");
+
+        let (g, route) = icon_named_route("trash");
+        assert!(g.is_some() && route == "menuicons", "主题缺的名字应回退固定表");
+
+        let (g, route) = icon_named_route("__no_such_icon__");
+        assert!(g.is_none() && route == "hand", "两套都没有应落 hand");
+
+        assert!(crate::menuicons::find(270).is_some(), "命令号也走同一条链");
+        set_current(None);
+    }
 }

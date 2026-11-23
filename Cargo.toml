@@ -60,6 +60,10 @@ name = "dirt_probe"
 path = "bin/dirt_probe.rs"
 
 [dependencies]
+# ART 1.26.11 camconst.json（相机常量）解析：JSONC 注释剥离后 serde_json 反序列化。
+# serde 已在依赖树里（toml/exr 间接），serde_json 离线已缓存，二者都很轻。
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 # 认的格式是这七种起步，avif/exr/tga 等默认格式段也要保留（用户点名要支持）——
 # 不关 default，多链的解码器是格式支持不是肥肉。其余格式（heic/psd/raw）走 WIC/自写解码。
 image = { version = "0.25.10", features = ["png", "jpeg", "bmp", "gif", "tiff", "ico", "webp"] }
@@ -105,6 +109,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_Controls_Dialogs",
 ] }
 jpeg-encoder = "0.7.0"
+# GPU 显影管线（Phase 1：RLD 锐化 WGSL）。DX12-first，FXC 编译器，软件适配器拒选——
+# 纪律清单见 gpu-raw-调研.md 第二节。失败一律回退 CPU（oracle 门槛 mean<0.5/max≤3 LSB @8bit）。
+wgpu = "30"
+pollster = "1"
 # RAW 真解码（显影管线自带：白平衡/去马赛克/转 sRGB）。看图与预览走它，缩略图格仍用机内预览。
 # LGPL-2.1：自用、免费分发没问题；哪天要闭源商业分发再换 LibRaw（LGPL/CDDL 双许可）。
 # 本地 vendored 副本（vendor/rawler，源出 0.8.0）：砍掉了 jxl-oxide（JPEG XL 压缩 DNG 用不上），
@@ -233,3 +241,33 @@ path = "bin/colcmp.rs"
 name = "pathcmp"
 path = "bin/pathcmp.rs"
 
+[[bin]]
+name = "rawsmoke"
+path = "bin/rawsmoke.rs"
+
+# RAW 显影横评基准：同一文件反复显影计时（decode+demosaic+ART链），不落盘只打印
+[[bin]]
+name = "rawbench"
+path = "bin/rawbench.rs"
+
+# GPU RLD oracle：CPU artalgo_rld_sharpen vs WGSL 逐位对拍 + 计时
+[[bin]]
+name = "gpu_oracle"
+path = "bin/gpu_oracle.rs"
+
+
+# 横评画幅对齐探针：不同家输出尺寸不同时 SAD 搜索像素偏移
+[[bin]]
+name = "align_probe"
+path = "bin/align_probe.rs"
+
+
+# 缩放口径探针：查看器各态要的盒子 vs 实际出图宽高，抓"预览顶替真解码"的糊
+[[bin]]
+name = "zoomprobe"
+path = "bin/zoomprobe.rs"
+
+# 显影落图探针：按看图解码路径出 PNG，看 GPU/CPU 锐化各自的帧长什么样
+[[bin]]
+name = "dumpdev"
+path = "bin/dump.rs"

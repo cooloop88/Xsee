@@ -424,10 +424,11 @@ fn start_vanim() {
 /// 内存里最近看过的帧。翻页先在这儿找，命中就直接贴，一拍都不等解码。
 struct Frame {
     idx: usize,
-    /// 全分辨率缩到盒子解的清晰帧；粗帧是 JPEG 降档、屏幕档或内嵌预览来的
+    /// 清晰帧（档内预览够大也算清晰帧）；粗帧是 JPEG 降档或屏幕档来的
     full: bool,
-    /// 这张是「全屏强制真显影」出来的 RAW 帧。预览图也会被标成 full，
-    /// 光看 full 分不出它是不是预览冒充的——精确解码靠这一位决定要不要重解。
+    /// 这一帧是不是走完整解码路径解出来的（不是 quick/预览中间帧）。
+    /// 只用于选帧优先级：full 相同时真解码帧优先，且不会被预览帧覆盖回去——
+    /// 预览帧也会被标成 full，光看 full 分不出，缩放时会随机贴出没显影完的帧。
     forced: bool,
     /// 解的时候用的盒子：画布尺寸，屏幕档是存档尺寸
     box_: (u32, u32),
@@ -500,7 +501,7 @@ fn idle_ms() -> u64 {
     now_ms().saturating_sub(at)
 }
 
-/// 取这张图最清楚的一帧。真显影帧优先于预览冒充的清晰帧，清晰帧优先于粗帧。
+/// 取这张图最清楚的一帧：真解码清晰帧 > 预览清晰帧 > 粗帧。
 fn frame_get(idx: usize) -> Option<(Arc<View>, bool, (u32, u32), f64)> {
     let mut g = frames().lock().unwrap();
     let at = now_ms();
@@ -521,16 +522,6 @@ fn frame_full(idx: usize, b: (u32, u32)) -> bool {
         .any(|f| f.idx == idx && f.full && f.box_ == b)
 }
 
-/// 这张、这个盒子有没有已经真显影过的帧。全屏 RAW 靠它避免"预取解一遍、
-/// 翻到再解一遍"——那一下对 GPR 就是白烧半秒。
-fn frame_forced(idx: usize, b: (u32, u32)) -> bool {
-    frames()
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|f| f.idx == idx && f.full && f.forced && f.box_ == b)
-}
-
 /// 这张有没有任意一帧（粗的也算）。内存预取靠它跳过已经有东西的格子。
 fn frame_has(idx: usize) -> bool {
     frames().lock().unwrap().iter().any(|f| f.idx == idx)
@@ -541,6 +532,7 @@ fn frame_put(idx: usize, full: bool, box_: (u32, u32), ms: f64, view: Arc<View>,
         return;
     }
     let mut g = frames().lock().unwrap();
+    // 覆盖也认 forced：预览帧（forced=false）不许把同盒子的真解码帧顶掉。
     if let Some(o) = g.iter_mut().find(|o| {
         o.idx == idx && o.full == full && o.box_ == box_ && o.forced == forced
     }) {
@@ -1452,10 +1444,8 @@ fn client_of(h: HWND) -> RECT {
 /// 便宜帧：滚轮翻页第一眼就贴的那种。
 /// 屏幕档命中直接贴；`full_max` 以内全解一次到位；再大先吃 JPEG 降档，最后才是档内预览。
 /// 返回的 full 指"这张图的清晰度已经到位"，拿到 true 的那一帧就不用再等精确解码。
-/// 第四项 forced 指这一帧是全屏强制真显影出来的 RAW（不是预览冒充的清晰帧）——
-/// 精确解码那条靠它决定还要不要再解一遍。
-/// want/hwnd（emit_to）是给 RAW 显影的低清进度帧用的：全解那条半路先交一帧同脸
-/// 低清上屏。预取线程传 None——图还没上屏，不 emit。
+/// want/hwnd（emit_to）是给 RAW 真解码的低清进度帧用的：读不到预览、只能解码时
+/// 半路先交一帧同脸低清上屏。预取线程传 None——图还没上屏，不 emit。
 fn cheap_frame(
     path: &str,
     nw: u32,
@@ -1464,28 +1454,24 @@ fn cheap_frame(
     bh: u32,
     full_max: u64,
     emit_to: Option<(usize, HWND)>,
-) -> Option<(View, bool, f64, bool)> {
+) -> Option<(View, bool, f64)> {
     if nw == 0 || nh == 0 {
         return None;
     }
     let t = Instant::now();
-    // 全屏 + RAW：屏幕档/档内预览里那张是机内预览算出来的，不能拿来顶真显影。
-    // **预取那条（emit_to=None）也得走真显影**：它塞进帧缓存的那一张，正是
-    // 翻页第一眼贴出来的画面；给预取喂预览，就等于"全屏翻页还是预览"。
-    // 所以这里按 force_raw 判，不按有没有 emit 目标判。
-    let force = fullscreen();
-    let force_raw = force && crate::preview::is_raw(path);
-    if !force_raw && crate::screen::wants(path, nw, nh) {
+    // 查看档与全屏档同一口径：预览优先，读不到预览（没有 / 过小 / 不代表原图）
+    // 才按屏幕盒子解码，不解全幅。真显影只在编辑窗口（decode_view_raw）。
+    if crate::screen::wants(path, nw, nh) {
         // 档建过就是几十毫秒的事
         if let Some(v) = crate::screen::load(path, nw, nh) {
             // 要的比档还大（放大到 1:1 看细节）就不算到位，留给精确解码去解原图
             let enough = (bw.max(bh) as u64) <= (v.w.max(v.h) as u64) * 11 / 10;
-            return Some((v, enough, 0.0, false));
+            return Some((v, enough, 0.0));
         }
         // 还没建：接着往下找便宜帧，别让他对着黑屏等第一遍解码
-    } else if force_raw || nw as u64 * nh as u64 <= full_max {
-        // 全屏 RAW 不受 full_max 限制：真显影就是这一档该付的代价，
-        // 半路有低清帧顶着（emit_to=Some）；预取那条不 emit，图还没上屏。
+    } else if nw as u64 * nh as u64 <= full_max {
+        // 小图：decode_view 内部就是预览优先、读不到才解码；半路有低清帧顶着
+        // （emit_to=Some）；预取那条不 emit，图还没上屏。
         let got = match emit_to {
             Some((want, hwnd)) => {
                 let mut emit = |v: View| {
@@ -1498,32 +1484,27 @@ fn cheap_frame(
                         }
                     }
                 };
-                job::decode_view_emit(path, bw, bh, force, &mut emit)
+                // 看图线专用口径：没有可用预览的 RAW 半尺寸解码求快（2026-11-22 用户定）
+                job::decode_view_fast(path, bw, bh, &mut emit)
             }
-            None => job::decode_view_emit(path, bw, bh, force, &mut |_| {}),
+            None => job::decode_view_fast(path, bw, bh, &mut |_| {}),
         };
         if let Ok(v) = got {
-            return Some((v, true, t.elapsed().as_secs_f64() * 1000.0, force_raw));
+            return Some((v, true, t.elapsed().as_secs_f64() * 1000.0));
         }
-    }
-    // 全屏 RAW 真显影没成：别拿档内预览冒充清晰帧，留给精确解码那条再试。
-    // （真解码开关关着时出图本来就照预览口径，这里也就不必再塞一帧预览。）
-    if force_raw {
-        return None;
     }
     // 全解太慢的大图：JPEG 还有一档 DCT 降档可吃，滚过去至少看得见中间那张
     if let Some(v) = job::decode_tier(path, bw, bh) {
-        return Some((v, false, t.elapsed().as_secs_f64() * 1000.0, false));
+        return Some((v, false, t.elapsed().as_secs_f64() * 1000.0));
     }
-    // 连降档也没有：只剩档内预览（JPEG 巨图）。预览至少要有画布三分之二大，
+    // 连降档也没有：只剩档内预览。预览至少要有画布三分之二大，
     // 一两百像素那种放大就是一坨糊，宁可等清晰帧。**比的是预览源自己的分辨率**，
     // 不是缩放后的尺寸——`fit` 只缩不放，拿成品去比永远过不了这一关。
-    // RAW 不走这条：上面 decode 那条已经按预览优先/低清进度出过帧了。
     let (v, src_max) = job::embedded_view_sized(path, bw, bh)?;
     if (src_max as u64) * 3 < (bw.max(bh) as u64) * 2 {
         return None;
     }
-    Some((v, false, t.elapsed().as_secs_f64() * 1000.0, false))
+    Some((v, false, t.elapsed().as_secs_f64() * 1000.0))
 }
 
 /// 状态栏的文件大小。后台问到了才往界面上送，界面线程不为此碰一次盘。
@@ -1589,14 +1570,15 @@ fn quick_follow() {
             if frame_full(want, (bw, bh)) {
                 break;
             }
-            let Some((v, full, ms, forced)) =
+            let Some((v, full, ms)) =
                 cheap_frame(&path, nw, nh, bw, bh, FULL_PIX, Some((want, hwnd)))
             else {
-                // 没便宜帧可拿（全屏 RAW 真显影失败之类），交给 follow 那条再试
+                // 没便宜帧可拿，交给 follow 那条再试
                 break;
             };
             let v = Arc::new(v);
-            frame_put(want, full, (bw, bh), ms, v.clone(), forced);
+            // 这一路是 cheap_frame 出的预览/快速帧，不是完整解码，forced=false
+            frame_put(want, full, (bw, bh), ms, v.clone(), false);
             if QWANT.load(Ordering::SeqCst) == want {
                 *QUICK.lock().unwrap() = Some((want, v, full, (bw, bh), ms));
                 unsafe {
@@ -1663,10 +1645,8 @@ fn prefetch_frames(files: &[String], center: usize, aw: u32, ah: u32, req: usize
             // 跟着放大态走会按 1:1 的盒子要邻居帧：实测 276 MP 的 JPEG 在
             // DCT 降档上落到 9034x7655，一张 278 MB，±10 张还没翻就把缓存挤空。
             let (bw, bh) = box_for(Mode::Fit, aw, ah, nw, nh);
-            if let Some((v, full, ms, forced)) =
-                cheap_frame(&p, nw, nh, bw, bh, PREFETCH_PIX, None)
-            {
-                frame_put(i, full, (bw, bh), ms, Arc::new(v), forced);
+            if let Some((v, full, ms)) = cheap_frame(&p, nw, nh, bw, bh, PREFETCH_PIX, None) {
+                frame_put(i, full, (bw, bh), ms, Arc::new(v), false);
             }
         }
     }
@@ -1768,12 +1748,9 @@ fn follow() {
             // 顶上来等于按下 1:1 只拿到一张屏幕档。
             let capped = mode == Mode::Actual && capped_box(nw, nh).is_some();
             // 屏幕档那几种：要的像素不超过档能给的，就一律用档——翻页、适应窗口
-            // 都不该为这种图去读整份原图。一旦放大到 1:1（要的比档大），才真解原图。
-            // 全屏看 RAW 这一档必须真显影：屏幕档里存的可能是预览算出来的那张
-            // （`decode_view` 在查看档只出预览，铺档和翻页都会把它写进档），
-            // 拿它顶上来就等于"中键全屏也是预览"。所以这档一并不认屏幕档。
-            let force_raw = fullscreen() && crate::preview::is_raw(&path);
-            let screen = crate::screen::wants(&path, nw, nh) && !force_raw;
+            // 都不该为这种图去读整份原图。一旦放大到 1:1（要的比档大），才按盒子解码。
+            // 查看档与全屏档同一口径：屏幕档/档内预览优先，读不到才解码。
+            let screen = crate::screen::wants(&path, nw, nh);
             let tier = crate::screen::box_of(nw, nh);
             if !capped && screen && bw.max(bh) <= tier.0.max(tier.1) {
                 (bw, bh) = tier;
@@ -1791,11 +1768,9 @@ fn follow() {
                     }
                 }
             }
-            // 全屏 RAW 只要还没有「真显影」那一帧就得解：预览也会被标成 full，
-            // 但预取那条现在也走真显影，帧上带 forced 位，别再为它白解一遍。
-            if (force_raw && !frame_forced(want, (bw, bh)) || !frame_full(want, (bw, bh)))
-                && !(capped && big_has(&path))
-            {
+            // 没有这一盒子的清晰帧就走一遍 decode_view：内部预览优先，
+            // 读不到预览才按屏幕盒子解码。封顶 1:1 已有大帧则不重复解。
+            if !frame_full(want, (bw, bh)) && !(capped && big_has(&path)) {
                 // 先等停留够 150 毫秒：滚轮一路拨过去的时候一张精解都不做
                 loop {
                     // 等停留的时候被要求换盒子（缩放/框选）：重算盒子，别按旧的解
@@ -1811,11 +1786,9 @@ fn follow() {
                 let t = Instant::now();
                 // 挂个牌子让铺档那条别在这 1~2 秒里跟它抢磁头
                 DECODING.store(true, Ordering::SeqCst);
-                // RAW：普通窗口预览优先（秒回）；**全屏必须真显影**（硬指标，
-                // 观感已向预览标定）——force_raw 打开，显影半路有低清帧顶着。
-                // 封顶 1:1 不 emit：屏上已经有清晰底帧，低清只会越换越糊。
-                let force = fullscreen();
-                let got = if capped && !force {
+                // 看图一律预览优先（秒回），读不到预览才按屏幕盒子解码。
+                // 解码中途先交低清帧顶着；封顶 1:1 不 emit（屏上已有清晰底帧）。
+                let got = if capped {
                     job::decode_view(&path, bw, bh)
                 } else {
                     let mut emit = |v: View| {
@@ -1826,7 +1799,8 @@ fn follow() {
                             }
                         }
                     };
-                    job::decode_view_emit(&path, bw, bh, force, &mut emit)
+                    // 看图线专用口径：没有可用预览的 RAW 半尺寸解码求快（2026-11-22 用户定）
+                    job::decode_view_fast(&path, bw, bh, &mut emit)
                 };
                 DECODING.store(false, Ordering::SeqCst);
                 let Ok(v) = got else {
@@ -1840,7 +1814,9 @@ fn follow() {
                 if capped {
                     big_put(&path, (bw, bh), ms, v.clone());
                 } else {
-                    frame_put(want, true, (bw, bh), ms, v.clone(), force_raw);
+                    // 这一帧是 follow 走完整解码路径等停留解出来的，标 forced=true：
+                    // 选帧时优先于预览帧，也不会被 quick 那路的预览帧覆盖回去。
+                    frame_put(want, true, (bw, bh), ms, v.clone(), true);
                 }
                 let still =
                     WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req;
