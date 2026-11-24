@@ -459,13 +459,54 @@ fn art_scale_mul(pre_mul: [f32; 4], white: u32, black: [f32; 4]) -> [f32; 4] {
     out
 }
 
+/// bridge 在 unpack() 后就把 cblack[] 拷出来，此时 Bayer DNG 的黑电平还没被
+/// LibRaw 折进 cblack[0..3] + black：cblack[4]=repeat 行数、cblack[5]=repeat 列数、
+/// cblack[6..6+rows*cols] 才是真正的 BlackLevel 值（LibRaw 要到 dcraw_process()
+/// 才做 utils_libraw.cpp:487-506 的归并）。这里提前还原出 4 个 FC 通道的黑电平。
+fn dng_repeat_black(c: &RawCfa) -> Option<[u32; 4]> {
+    if c.filters <= 1000 { return None; } // X-Trans 用 cblack[6]，不走这里
+    let rows = c.cblack[4] as usize;
+    let cols = c.cblack[5] as usize;
+    // bridge 只拷了 cblack[0..7]，2×2 repeat 的第 3/4 个值拿不到；这类 DNG 的
+    // 四个 BlackLevel 通常相同，用可见值按位置取（越界钳到最后一个可见 tile）。
+    let avail = (rows * cols).min(c.cblack.len().saturating_sub(6));
+    if rows == 0 || cols == 0 || avail == 0 {
+        return None;
+    }
+    let fc4 = |y: usize, x: usize| -> usize {
+        ((c.filters >> ((((y << 1) & 14) | (x & 1)) << 1)) & 3) as usize
+    };
+    // 和 LibRaw utils_libraw.cpp:490-505 一致：第二颗绿映射到第 4 通道（3），
+    // 这样 cblack[3] 也能拿到黑电平，而不是漏减留在画面里。
+    let mut clrs = [0usize; 4];
+    let mut last_g = None;
+    for pos in 0..4 {
+        clrs[pos] = fc4(pos / 2, pos % 2);
+        if clrs[pos] == 1 { last_g = Some(pos); }
+    }
+    if let Some(last) = last_g {
+        if clrs.iter().filter(|&&v| v == 1).count() > 1 { clrs[last] = 3; }
+    }
+    let mut out = [0u32; 4];
+    for pos in 0..4 {
+        let ci = clrs[pos]; // 0=R,1=G,2=B,3=G2（与 cblack[0..3] 同口径）
+        let tile = ((pos / 2 % rows) * cols + (pos % 2 % cols)).min(avail - 1);
+        out[ci] = out[ci].max(c.cblack[6 + tile]);
+    }
+    if out.iter().copied().max().unwrap_or(0) > 16 { Some(out) } else { None }
+}
+
 /// LibRaw 的 cblack[0..3] 常是 [0,1,0,1] 这类舍入噪声，真黑电平在 c.black（或
 /// camconst）。只有逐通道值显著（>16）时才用它，否则统一用全局 black——和
-/// develop_planes 原来的口径一致。
+/// develop_planes 原来的口径一致。DNG 的 repeat BlackLevel 单独补进来。
 fn black_for(c: &RawCfa, ci: usize) -> f64 {
     let cb = |i: usize| c.cblack[i] as f64;
     let mx = cb(0).max(cb(1)).max(cb(2)).max(cb(3));
-    if mx > 16.0 { cb(ci.min(3)) } else { c.black as f64 }
+    let mut b = if mx > 16.0 { cb(ci.min(3)) } else { c.black as f64 };
+    if let Some(ref dng) = dng_repeat_black(c) {
+        b += dng[ci.min(3)] as f64;
+    }
+    b
 }
 
 fn is_xtrans(c: &RawCfa) -> bool { c.filters < 1000 }
@@ -517,9 +558,16 @@ fn effective_levels(c: &RawCfa, make: &str, model: &str) -> EffectiveLevels {
     }
     // 3) 取最高：cblack[c] = max(cblack[c], black_c4[c])（ART line 1221-1224）
     //    X-Trans 的 cblack[0..3] 通常为 0，结果即 black_c4（camconst 或 cblack[6]）。
+    let dng = dng_repeat_black(c);
     let mut b = [0f64; 4];
     for i in 0..4 {
-        b[i] = (c.cblack[i] as i64).max(black_c4[i]) as f64;
+        let mut v = (c.cblack[i] as i64).max(black_c4[i]);
+        // bridge 在 unpack() 后拷贝，DNG 的 BlackLevelRepeatDim/BlackLevel 还没
+        // 归并进 cblack[0..3] + black；取最高（不与 camconst 绝对值重复叠加）。
+        if let Some(ref d) = dng {
+            v = v.max(d[i] as i64);
+        }
+        b[i] = v as f64;
     }
     // 4) 白电平：camconst 覆盖，否则 maximum
     let mut w = [c.maximum as f64; 4];
@@ -1016,5 +1064,23 @@ mod tests {
         check(1, 0);
         check(0, 1);
         check(1, 1);
+    }
+
+    /// DNG 的 BlackLevelRepeatDim/BlackLevel 在 bridge 里仍是 cblack[4]=2,
+    /// cblack[5]=2, cblack[6..7]=黑电平（cblack[0..3]=black=0），必须在
+    /// effective_levels / black_for 里补进来，否则整图严重偏品红（Pixel/DJI DNG）。
+    #[test]
+    fn dng_repeat_black_feeds_levels_and_stat_wb() {
+        let mut c = uniform_cfa();
+        c.black = 0;
+        c.cblack = [0, 0, 0, 0, 2, 2, 1024, 1024];
+        assert_eq!(dng_repeat_black(&c), Some([1024; 4]));
+        assert_eq!(black_for(&c, 0), 1024.0);
+        let levels = effective_levels(&c, "", "");
+        assert_eq!(levels.black, [1024.0; 4], "DNG 黑电平必须进入 4 通道电平");
+        // 非 DNG（repeat dim 为 0）不能凭空造出黑电平
+        c.cblack = [800, 800, 800, 800, 0, 0, 0, 0];
+        assert_eq!(dng_repeat_black(&c), None);
+        assert_eq!(black_for(&c, 0), 800.0);
     }
 }

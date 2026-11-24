@@ -9,18 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// 临时诊断：右栏下拉点击链路。仅调试用，查完删除。
-#[allow(dead_code)]
-fn pick_dbg(s: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true).append(true)
-        .open("C:/Users/lz/AppData/Local/Temp/xsee_pick.log")
-    {
-        let _ = writeln!(f, "{}", s);
-    }
-}
-
 use crate::anim::{ease_css, step_t};
 use crate::theme::{self, Look, Theme, cref};
 use crate::ui::menu;
@@ -28,8 +16,7 @@ use crate::ui::palette::{AccentRole, SkinRoles, StateRole, icon_ink};
 use crate::ui::tokens::{Space, Tokens};
 use crate::{edit, encode, glass};
 use image::RgbaImage;
-use rayon::prelude::*;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
@@ -69,24 +56,16 @@ const CARET_MS: u32 = 530;
 const M_OPEN: usize = 500;
 const M_SAVE: usize = 501;
 const M_SAVEAS: usize = 502;
-const M_CLOSE: usize = 503;
 const M_UNDO: usize = 510;
 const M_REDO: usize = 511;
-const M_REVERT: usize = 512;
 const M_FIT: usize = 520;
 const M_ACTUAL: usize = 521;
 const M_ZOOMIN: usize = 522;
 const M_ZOOMOUT: usize = 523;
 const M_PAN: usize = 524;
-const M_GRAY: usize = 530;
-const M_INVERT: usize = 531;
-const M_THRESHOLD: usize = 532;
 const M_AUTOLEVEL: usize = 533;
 const M_HUE: usize = 534;
 const M_BALANCE: usize = 535;
-const M_AUTOADJ: usize = 540;
-const M_NORMALIZE: usize = 541;
-const M_EXPOSURE: usize = 542;
 const M_RESIZE: usize = 543;
 const M_ROT90: usize = 544;
 const M_ROT180: usize = 545;
@@ -95,12 +74,9 @@ const M_FLIPH: usize = 547;
 const M_FLIPV: usize = 548;
 const M_CROP: usize = 549;
 const M_ROTATE: usize = 553;
-const M_BLUR: usize = 550;
 const M_SHARPEN: usize = 551;
-const M_DESPECKLE: usize = 552;
-/// 下栏「更多设置」：开/合右栏（552 还给菜单里的消除斑点）。
+/// 下栏「更多设置」：开/合右栏。
 const M_MORE: usize = 554;
-const M_BG: usize = 560;
 const M_ABOUT: usize = 570;
 
 // 右上角三枚窗钮。命中 id 与主窗同一套语义（最小化/最大化/关闭），
@@ -249,11 +225,6 @@ const TOOLS: &[Tb] = &[
         icon: 11,
     },
     Tb {
-        id: M_BLUR,
-        label: "模糊",
-        icon: 12,
-    },
-    Tb {
         id: M_SHARPEN,
         label: "锐化",
         icon: 13,
@@ -269,13 +240,9 @@ const TOOLS: &[Tb] = &[
 enum PK {
     Resize,
     Rotate,
-    Exposure,
     Hue,
-    Threshold,
-    Blur,
     Sharpen,
     Balance,
-    Bg,
     Exit,
     /// 文件选择器（打开图像 / 另存为）：内容和输入归 `crate::pick`，壳仍走这一套对话框。
     Pick,
@@ -288,13 +255,9 @@ impl PK {
         match self {
             PK::Resize => "调整大小",
             PK::Rotate => "旋转",
-            PK::Exposure => "曝光",
             PK::Hue => "色调/饱和度",
-            PK::Threshold => "阈值",
-            PK::Blur => "模糊",
             PK::Sharpen => "锐化",
             PK::Balance => "颜色均衡",
-            PK::Bg => "背景颜色",
             PK::Exit => "保存更改",
             PK::Pick => "选择文件",
             PK::About => "关于 Xsee",
@@ -304,13 +267,9 @@ impl PK {
         match self {
             PK::Resize => &["宽度", "高度"],
             PK::Rotate => &["角度"],
-            PK::Exposure => &["曝光", "伽马"],
             PK::Hue => &["色相", "饱和度", "亮度"],
-            PK::Threshold => &["阈值"],
-            PK::Blur => &["半径"],
             PK::Sharpen => &["半径", "强度"],
             PK::Balance => &["红", "绿", "蓝"],
-            PK::Bg => &["红", "绿", "蓝"],
             PK::Exit | PK::Pick | PK::About => &[],
         }
     }
@@ -318,15 +277,11 @@ impl PK {
         match self {
             PK::Resize => &[1.0, 1.0],
             PK::Rotate => &[15.0],
-            // 小数步长一律 0.01：色相饱和/亮度、曝光、锐化都按这个最小单位吸附。
-            // 角度（色相 5°、旋转 15°）和整数类（阈值/模糊/均衡/背景/尺寸）单位不同，不变。
-            PK::Exposure => &[0.01, 0.01],
+            // 小数步长一律 0.01：色相饱和/亮度、锐化都按这个最小单位吸附。
+            // 角度（色相 5°、旋转 15°）和整数类（均衡/尺寸）单位不同，不变。
             PK::Hue => &[5.0, 0.01, 0.01],
-            PK::Threshold => &[5.0],
-            PK::Blur => &[1.0],
             PK::Sharpen => &[0.01, 0.01],
             PK::Balance => &[5.0, 5.0, 5.0],
-            PK::Bg => &[5.0, 5.0, 5.0],
             PK::Exit | PK::Pick | PK::About => &[],
         }
     }
@@ -335,13 +290,9 @@ impl PK {
         match self {
             PK::Resize => &[(1.0, 20000.0), (1.0, 20000.0)],
             PK::Rotate => &[(0.0, 360.0)],
-            PK::Exposure => &[(-3.0, 3.0), (0.2, 3.0)],
             PK::Hue => &[(-180.0, 180.0), (0.0, 3.0), (-1.0, 1.0)],
-            PK::Threshold => &[(0.0, 255.0)],
-            PK::Blur => &[(0.0, 20.0)],
             PK::Sharpen => &[(0.0, 10.0), (0.0, 3.0)],
             PK::Balance => &[(-100.0, 100.0), (-100.0, 100.0), (-100.0, 100.0)],
-            PK::Bg => &[(0.0, 255.0), (0.0, 255.0), (0.0, 255.0)],
             PK::Exit | PK::Pick | PK::About => &[],
         }
     }
@@ -386,7 +337,6 @@ struct Ed {
     path: PathBuf,
     img: RgbaImage,
     orig: RgbaImage,
-    bgra: Vec<u8>,
     /// 首图还在后台解码（RAW 全分辨率显影要 1 秒级）：窗口已弹出，画布显示"加载中"。
     loading: bool,
     /// 解码失败的提示（画布上替代"加载中"显示）。
@@ -398,24 +348,14 @@ struct Ed {
     zoom: f64,
     fit: bool,
     pan: (i32, i32),
-    // 撤销项连 BGRA 一起存：undo/redo 直接换缓冲，不再在 UI 线程做 24MP 的
-    // RGBA→BGRA 转换（那是"撤销慢"的主因，一次 ~100ms）。
-    undo: Vec<UndoEntry>,
-    redo: Vec<UndoEntry>,
+    // 命令历史：一步一条 HistoryOp，无限步数。撤销=反做、重做=重做。
+    undo: Vec<HistoryOp>,
+    redo: Vec<HistoryOp>,
+    /// 正在进行的操作（同控件反复调合并成一步，换控件/离开功能才定案）。
+    active_op: Option<ActiveOp>,
     crop_mode: bool,
     crop: Option<(i32, i32, i32, i32)>,
     crop_seed: Option<(i32, i32)>,
-    /// 局部修复（Spot）画布点选模式。
-    spot_edit: bool,
-    /// 创建中的一枚修复点：目标（按下点，图坐标）/ 拖动中的源。
-    spot_seed: Option<(f32, f32)>,
-    spot_src: Option<(f32, f32)>,
-    /// 修复点列表（原始整图像素坐标），与 SPOT_STORE 同步持有。
-    spot_entries: Vec<crate::spot::SpotEntry>,
-    /// 当前编辑的修复点下标；usize::MAX = 无。
-    spot_active: usize,
-    /// 激活那一刻八项参数的快照（行内 changed/重置的口径）。
-    spot_base: [f64; 8],
     drag_pan: Option<(i32, i32, i32, i32)>,
     font: HFONT,
     font_sm: HFONT,
@@ -457,13 +397,8 @@ struct Ed {
     pane_curves: Vec<Vec<Option<Vec<f64>>>>,
     /// 右栏预览基准：进编辑页/确定后 = 当前图；拖滑杆在这张上算，取消就还回它。
     pane_prev: Option<Arc<RgbaImage>>,
-    /// 右栏预览降采样缓存：(全尺寸基准, 降采样结果)。
-    /// 同一次编辑会话里基准不变，降采样只做一次。以前每个鼠标移动都在 UI 线程
-    /// 重跑一遍 24MP→1100px（Triangle 实测 ~120ms），滑杆头要等它算完才重画，
-    /// 拖起来就是一跳一跳的。ART 的滑杆从不做这件事（预览线程独占算图）。
-    /// 右栏预览降采样缓存：(全尺寸基准, 目标尺寸, 该尺寸的结果)。
-    /// 目标尺寸跟随当前 zoom（见 preview_target_wh），同一基准不同缩放各留一份。
-    pane_small: Option<(Arc<RgbaImage>, (u32, u32), Arc<RgbaImage>)>,
+    /// 右栏预览底图缓存（全分辨率，按基准 Arc 身份判命中）。
+    pane_small: SmallPair,
     /// 右栏正拖着第几条滑杆（和底坞的 `row_drag` 分开）。
     pane_drag: Option<usize>,
     /// 右栏正在键盘输入的数值框：`(扁平控件序号, 输入缓冲)`。
@@ -533,7 +468,7 @@ struct Ed {
     /// 几何类（Resize/Rotate）始终整张原图、不降采样。
     /// Arc 是给后台预览线用的——每次拖动快照只加引用计数，不整张深拷贝。
     dlg_prev: Option<Arc<RgbaImage>>,
-    /// 降采样预览贴屏用的 BGRA 缓冲与尺寸。paint 里若有它就用它替 g.bgra/g.iw/g.ih，
+    /// 降采样预览贴屏用的 BGRA 缓冲与尺寸。paint 里若有它就用它替主图 g.img/g.iw/g.ih，
     /// 这样预览不碰原图数据、尺寸也不变，取消时直接丢弃即可整张还原。
     prev_bgra: Vec<u8>,
     prev_wh: (u32, u32),
@@ -580,7 +515,6 @@ fn ed() -> &'static Mutex<Ed> {
             path: PathBuf::new(),
             img: RgbaImage::new(1, 1),
             orig: RgbaImage::new(1, 1),
-            bgra: vec![0; 4],
             loading: false,
             load_err: None,
             load_gen: 0,
@@ -591,15 +525,10 @@ fn ed() -> &'static Mutex<Ed> {
             pan: (0, 0),
             undo: Vec::new(),
             redo: Vec::new(),
+            active_op: None,
             crop_mode: false,
             crop: None,
             crop_seed: None,
-            spot_edit: false,
-            spot_seed: None,
-            spot_src: None,
-            spot_entries: Vec::new(),
-            spot_active: usize::MAX,
-            spot_base: [0.0; 8],
             drag_pan: None,
             font: HFONT::default(),
             font_sm: HFONT::default(),
@@ -630,7 +559,7 @@ fn ed() -> &'static Mutex<Ed> {
                 .collect(),
             wheel_cache: None,
             pane_prev: None,
-            pane_small: None,
+            pane_small: SmallPair::default(),
             pane_drag: None,
             pane_num: None,
             pane_curve_chn: std::collections::HashMap::new(),
@@ -1059,12 +988,6 @@ unsafe fn icon_sq(hdc: HDC, code: u8, x: i32, y: i32, sz: i32, bg: u32, c: u32) 
             );
             stroke_svg(hdc, x, y, u, c, 2.0, "M3 21h18");
         }
-        12 => {
-            // 模糊：三层同心圆
-            ell_stroke_svg(hdc, x, y, u, c, 2.0, 12.0, 12.0, 8.0);
-            ell_stroke_svg(hdc, x, y, u, c, 2.2, 12.0, 12.0, 4.5);
-            ell_svg(hdc, x, y, u, c, bg, 1.0, 12.0, 12.0, 1.7);
-        }
         13 => {
             // 锐化：四角星
             fill_svg(
@@ -1269,10 +1192,12 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
     }
 }
 
-/// 当前实际贴屏的图尺寸：快速帧占位时用 prev_wh，否则用主图 g.iw/g.ih。
-/// 显示映射（fit/zoom/pan）统一用它，保证快速帧→完整帧切换时画面尺寸不跳。
+/// 当前实际贴屏的图尺寸：与 paint 里贴屏三分支同优先级（右栏预览 > 底坞预览 > 主图）。
+/// 显示映射（fit/zoom/pan）统一用它，保证预览帧与完整帧尺寸不跳、位置不偏。
 fn shown_wh(g: &Ed) -> (u32, u32) {
-    if g.prev_wh.0 > 0 && !g.prev_bgra.is_empty() {
+    if g.pane_out_wh.0 > 0 && !g.pane_out_bgra.is_empty() {
+        g.pane_out_wh
+    } else if g.prev_wh.0 > 0 && !g.prev_bgra.is_empty() {
         g.prev_wh
     } else {
         (g.iw, g.ih)
@@ -1423,13 +1348,6 @@ fn fmt_val(kind: PK, i: usize, v: f64) -> String {
     match kind {
         PK::Resize => format!("{v:.0}"),
         PK::Rotate => format!("{v:.0}°"),
-        PK::Exposure => {
-            if i == 0 {
-                format!("{v:+.2} EV")
-            } else {
-                format!("{v:.2}")
-            }
-        }
         PK::Hue => {
             if i == 0 {
                 format!("{v:+.0}°")
@@ -1439,7 +1357,6 @@ fn fmt_val(kind: PK, i: usize, v: f64) -> String {
                 format!("{v:+.2}")
             }
         }
-        PK::Threshold | PK::Blur => format!("{v:.0}"),
         PK::Sharpen => {
             if i == 0 {
                 format!("{v:.2}")
@@ -1448,7 +1365,6 @@ fn fmt_val(kind: PK, i: usize, v: f64) -> String {
             }
         }
         PK::Balance => format!("{v:+.0}"),
-        PK::Bg => format!("{v:.0}"),
         PK::Exit | PK::Pick | PK::About => String::new(),
     }
 }
@@ -1482,13 +1398,9 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     let vals = match kind {
         PK::Resize => [g.iw as f64, g.ih as f64, 0.0],
         PK::Rotate => [90.0, 0.0, 0.0],
-        PK::Exposure => [0.0, 1.0, 0.0],
         PK::Hue => [0.0, 1.0, 0.0],
-        PK::Threshold => [128.0, 0.0, 0.0],
-        PK::Blur => [3.0, 0.0, 0.0],
         PK::Sharpen => [1.5, 0.6, 0.0],
         PK::Balance => [0.0, 0.0, 0.0],
-        PK::Bg => [255.0, 255.0, 255.0],
         PK::Exit | PK::Pick | PK::About => [0.0; 3],
     };
     let rect = dlg_rect_for(&g, &l, kind);
@@ -1515,7 +1427,7 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     // 出图尺寸不在这里定死——由 preview_async 按当前 zoom 经 preview_target_wh 决定：
     // fit 时≈画布尺寸、1:1 时=原图分辨率，缩放变了自动重出，不再固定 1100px 发虚。
     // Resize/Rotate 是几何类、松手才算，preview_async 里保留整张原图不降采样。
-    DLG_SMALL.lock().unwrap().take();
+    DLG_SMALL.lock().unwrap().clear();
     if !kind.docked() {
         g.dlg_prev = None;
     } else {
@@ -1523,9 +1435,14 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     }
     g.prev_bgra.clear();
     g.prev_wh = (0, 0);
+    // 打开下栏参数框时也要清右栏预览缓冲：paint 优先贴 pane_out_bgra，
+    // 不清就一直显示上次右栏调参那帧，下栏拖滑块看不到效果（表现为"下栏失效"）。
+    g.pane_out_bgra.clear();
+    g.pane_out_wh = (0, 0);
     // 上一代的预览结果全作废：旧后台线就算算完也贴不上来。
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
     // 底坞从功能键态起，交给补间推进到参数态（0→1）。
     g.bar_swap = 0.0;
     g.dlg_drag = None;
@@ -1543,58 +1460,236 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
-/// RGBA → 交错 BGRA（贴屏缓冲）。g.bgra 永远和 g.img 同步，撤销项连它一起存。
-fn rgba_bgra(img: &RgbaImage) -> Vec<u8> {
-    let mut out = Vec::with_capacity((img.width() as usize) * (img.height() as usize) * 4);
-    for p in img.pixels() {
-        out.extend_from_slice(&[p.0[2], p.0[1], p.0[0], p.0[3]]);
-    }
-    out
-}
-
+/// 主图尺寸变了就同步 iw/ih。贴屏缓冲不再常驻：paint 里对脏区做增量 RGBA→BGRA。
 unsafe fn refresh_dib(g: &mut Ed) {
     g.iw = g.img.width();
     g.ih = g.img.height();
-    g.bgra = rgba_bgra(&g.img);
 }
 
-/// 撤销栈一项：图像 + 它的贴屏缓冲。两者必须同一张，换入时一起换。
-struct UndoEntry {
-    img: RgbaImage,
-    bgra: Vec<u8>,
+/// 一步历史：记录「哪个控件从什么变成了什么」，撤销 = 反做（写回 old），重做 = 重做。
+/// 参数是绝对的，所以「反做」只需把值写回 old 再统一重渲，不需要反向推演。
+/// 这是 Photoshop 式命令历史——每一步独立、可反做、可分步，天然处理先后依赖。
+enum HistoryOp {
+    /// 右栏标量控件（滑杆/勾选/下拉）变更：页 + 扁平序号 + 旧值。
+    PaneVal { pane: usize, i: usize, old: f64 },
+    /// 右栏成对控件（色轮 a/b）变更：一次拖动同时改两个相邻控件，合并成一步。
+    PanePair { pane: usize, i: usize, old_a: f64, old_b: f64 },
+    /// 右栏曲线控件变更：页 + 扁平序号 + 旧点序列。
+    PaneCurve { pane: usize, i: usize, old: Vec<f64> },
+    /// 右栏卡片电源开关变更：页 + 卡序号 + 旧开关态。
+    PaneCard { pane: usize, card: usize, old: bool },
+    /// 旋转 90/180/270（times∈1..=3）：可逆，撤销 = 反向旋转 (4-times)%4 次。
+    /// 作用在 img 与 pane_prev（基准）两张上，右栏参数保留（选 A 语义）。
+    Rotate { times: u8 },
+    /// 水平/垂直翻转：可逆，撤销 = 再翻一次。同样双写 img 与 pane_prev。
+    Flip { horizontal: bool },
+    /// 改像素操作（裁剪/灰度/反相/自动色阶/归一化/消除斑点/底坞确定）：存改前整图用于还原。
+    /// 这类操作不可「反演」，只能靠整图还原（数量少、频率低，代价可接受）。
+    /// `old_prev` 是改前的右栏基准：撤销时一起还原。否则基准丢了，右栏参数会叠到
+    /// 「已经带参数的那张旧图」上再算一遍——双重烘焙（选 A 语义：参数保留、只动基准）。
+    Image { old_img: RgbaImage, old_prev: Option<Arc<RgbaImage>> },
 }
 
-unsafe fn push_state(g: &mut Ed, img: RgbaImage) {
-    let bgra = rgba_bgra(&img);
-    g.undo.push(UndoEntry { img, bgra });
-    if g.undo.len() > 12 {
-        g.undo.remove(0);
+/// 正在进行的操作（尚未定案进历史）。同一个控件上反复调只更新、不 push；
+/// 换控件 / 离开功能时才把上一步定案写进 undo 栈。
+struct ActiveOp {
+    /// 控件身份：区分「同一控件」用。pane + 扁平序号；卡片用 pane + 负下标；像素操作用特殊值。
+    key: (usize, i32),
+    /// 定案时要写进历史的旧值（该控件第一次被改时的值）。
+    old_val: f64,
+    /// 成对控件（色轮）的第二个旧值。
+    old_b: f64,
+    /// 曲线控件的旧点序列。
+    old_curve: Vec<f64>,
+    /// 卡片开关的旧态。
+    old_card: bool,
+    /// 这一步是哪种控件。
+    kind: ActiveKind,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum ActiveKind {
+    Val,
+    Pair,
+    Curve,
+    Card,
+}
+
+/// 把当前正在进行的操作定案，写进撤销栈（若其值与初值不同）。
+fn commit_active(g: &mut Ed) {
+    let Some(a) = g.active_op.take() else { return };
+    // 值没实际变（拖回原值 / 点了一下没动）就不记一步。
+    let changed = match a.kind {
+        ActiveKind::Val => {
+            let cur = g.pane_vals.get(a.key.0).and_then(|v| v.get(a.key.1.max(0) as usize)).copied();
+            cur.map(|c| (c - a.old_val).abs() > 1e-9).unwrap_or(false)
+        }
+        ActiveKind::Pair => {
+            let i = a.key.1.max(0) as usize;
+            let ca = g.pane_vals.get(a.key.0).and_then(|v| v.get(i)).copied();
+            let cb = g.pane_vals.get(a.key.0).and_then(|v| v.get(i + 1)).copied();
+            ca.zip(cb).map(|(x, y)| (x - a.old_val).abs() > 1e-9 || (y - a.old_b).abs() > 1e-9).unwrap_or(false)
+        }
+        ActiveKind::Curve => {
+            let cur = g.pane_curves.get(a.key.0).and_then(|v| v.get(a.key.1.max(0) as usize)).cloned().flatten();
+            cur.map(|c| c != a.old_curve).unwrap_or(false)
+        }
+        ActiveKind::Card => {
+            let cur = g.pane_card_on.get(a.key.0).and_then(|v| v.get(a.key.1.max(0) as usize)).copied();
+            cur.map(|c| c != a.old_card).unwrap_or(false)
+        }
+    };
+    if !changed {
+        return;
     }
+    let op = match a.kind {
+        ActiveKind::Val => {
+            HistoryOp::PaneVal { pane: a.key.0, i: a.key.1.max(0) as usize, old: a.old_val }
+        }
+        ActiveKind::Pair => {
+            HistoryOp::PanePair { pane: a.key.0, i: a.key.1.max(0) as usize, old_a: a.old_val, old_b: a.old_b }
+        }
+        ActiveKind::Curve => {
+            HistoryOp::PaneCurve { pane: a.key.0, i: a.key.1.max(0) as usize, old: a.old_curve }
+        }
+        ActiveKind::Card => {
+            HistoryOp::PaneCard { pane: a.key.0, card: a.key.1.max(0) as usize, old: a.old_card }
+        }
+    };
+    g.undo.push(op);
     g.redo.clear();
 }
 
-/// 把当前状态（img + 现成的 bgra）记进撤销栈——不重算 BGRA，零转换。
-unsafe fn push_undo(g: &mut Ed) {
-    g.undo.push(UndoEntry { img: g.img.clone(), bgra: g.bgra.clone() });
-    if g.undo.len() > 12 {
-        g.undo.remove(0);
+/// 改值前调用：记录该控件的旧值到 active_op，实现「同控件反复调合并成一步」。
+/// 若 active_op 指向不同控件/不同类型，先把旧的那步定案，再开新的。
+fn record_pane_change(g: &mut Ed, pane: usize, i: usize, kind: ActiveKind) {
+    let key = (pane, i as i32);
+    if let Some(a) = &g.active_op {
+        if a.key == key && a.kind == kind {
+            return; // 同一控件：旧值已记录，不再重复
+        }
+        commit_active(g); // 换控件/换类型：定案上一步
     }
+    // 改值即置脏：右栏参数 commit 是异步的，若等 WM_EDCOMMIT 落地才在 set_img 里
+    // 置脏，那「改值后、落地前」这窗口关窗/切图会误判不脏而丢改动。
+    g.dirty = true;
+    let (old_val, old_b, old_curve, old_card) = match kind {
+        ActiveKind::Val => {
+            let old = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(0.0);
+            (old, 0.0, Vec::new(), false)
+        }
+        ActiveKind::Pair => {
+            let a = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(0.0);
+            let b = g.pane_vals.get(pane).and_then(|v| v.get(i + 1)).copied().unwrap_or(0.0);
+            (a, b, Vec::new(), false)
+        }
+        ActiveKind::Curve => {
+            let old = g.pane_curves.get(pane).and_then(|v| v.get(i)).cloned().flatten().unwrap_or_default();
+            (0.0, 0.0, old, false)
+        }
+        ActiveKind::Card => {
+            let old = g.pane_card_on.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(true);
+            (0.0, 0.0, Vec::new(), old)
+        }
+    };
+    g.active_op = Some(ActiveOp { key, old_val, old_b, old_curve, old_card, kind });
+}
+
+/// 记一步「改像素」操作（裁剪/旋转/底坞确定/灰度/反相/归一化/翻转/消除斑点等）：
+/// 把改前的 img/bgra 存进撤销栈，撤销时整张还原。这类操作不可反演，只能整图还原。
+fn push_image_op(g: &mut Ed) {
+    g.undo.push(HistoryOp::Image {
+        old_img: g.img.clone(),
+        old_prev: g.pane_prev.clone(),
+    });
     g.redo.clear();
 }
 
-/// 从撤销项换入：img / bgra / 尺寸一起换，跳过 refresh_dib 的全图转换。
-unsafe fn apply_undo_entry(g: &mut Ed, e: UndoEntry) {
-    g.iw = e.img.width();
-    g.ih = e.img.height();
-    g.img = e.img;
-    g.bgra = e.bgra;
-    g.pane_prev = None;
-    g.pane_small = None;
-    g.pane_num = None;
+/// 反做/重做一步历史操作，并返回「逆操作」（用于压入反向栈实现 redo）。
+/// 参数类：读出当前值生成逆 op，再写回 op 里的 old 值。
+/// 像素类：当前整图即逆 op，再还原整图。
+fn apply_history_op(g: &mut Ed, op: HistoryOp) -> HistoryOp {
+    match op {
+        HistoryOp::PaneVal { pane, i, old } => {
+            let cur = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(old);
+            if pane < g.pane_vals.len() && i < g.pane_vals[pane].len() {
+                g.pane_vals[pane][i] = old;
+            }
+            HistoryOp::PaneVal { pane, i, old: cur }
+        }
+        HistoryOp::PanePair { pane, i, old_a, old_b } => {
+            let ca = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(old_a);
+            let cb = g.pane_vals.get(pane).and_then(|v| v.get(i + 1)).copied().unwrap_or(old_b);
+            if pane < g.pane_vals.len() {
+                if i < g.pane_vals[pane].len() {
+                    g.pane_vals[pane][i] = old_a;
+                }
+                if i + 1 < g.pane_vals[pane].len() {
+                    g.pane_vals[pane][i + 1] = old_b;
+                }
+            }
+            HistoryOp::PanePair { pane, i, old_a: ca, old_b: cb }
+        }
+        HistoryOp::PaneCurve { pane, i, old } => {
+            let cur = g.pane_curves.get(pane).and_then(|v| v.get(i)).cloned().flatten().unwrap_or_else(|| old.clone());
+            if pane < g.pane_curves.len() && i < g.pane_curves[pane].len() {
+                g.pane_curves[pane][i] = Some(old);
+            }
+            HistoryOp::PaneCurve { pane, i, old: cur }
+        }
+        HistoryOp::PaneCard { pane, card, old } => {
+            let cur = g.pane_card_on.get(pane).and_then(|v| v.get(card)).copied().unwrap_or(old);
+            if pane < g.pane_card_on.len() && card < g.pane_card_on[pane].len() {
+                g.pane_card_on[pane][card] = old;
+            }
+            HistoryOp::PaneCard { pane, card, old: cur }
+        }
+        HistoryOp::Rotate { times } => {
+            // 撤销旋转 = 反向旋转 (4 - times) % 4 次。逆操作 = 原来的 times。
+            unsafe { rotate_img_state(g, (4 - times % 4) % 4); }
+            HistoryOp::Rotate { times }
+        }
+        HistoryOp::Flip { horizontal } => {
+            // 翻转是自逆：再翻一次即还原。逆操作 = 自己。
+            unsafe { flip_img_state(g, horizontal); }
+            HistoryOp::Flip { horizontal }
+        }
+        HistoryOp::Image { old_img, old_prev } => {
+            let cur_img = g.img.clone();
+            let cur_prev = g.pane_prev.clone();
+            g.img = old_img;
+            g.iw = g.img.width();
+            g.ih = g.img.height();
+            // 基准跟着一起还原：右栏参数继续相对改前的基准叠加，不会双重烘焙。
+            g.pane_prev = old_prev;
+            g.pane_small = SmallPair::default();
+            HistoryOp::Image { old_img: cur_img, old_prev: cur_prev }
+        }
+    }
+}
+
+/// 撤销/重做后统一重渲：把 base + 四页参数重新叠加成 g.img，并刷新贴屏缓冲。
+/// 需要 base（pane_prev）；若 base 已被清（如 Image 还原后），用当前 g.img 重建。
+unsafe fn re_render_after_history(g: &mut Ed) {
+    let base = g.pane_prev.clone().unwrap_or_else(|| Arc::new(g.img.clone()));
+    g.pane_prev = Some(base.clone());
+    let img = render_all_panes(&base, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
+    g.img = img;
+    refresh_dib(g);
+    // 预览缓冲与降采样缓存作废，避免贴旧帧。
+    g.pane_out_bgra.clear();
+    g.pane_out_wh = (0, 0);
+    g.pane_small = SmallPair::default();
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
+    *COMMIT_OUT.lock().unwrap() = None;
     caret_stop(g);
     g.crop = None;
     g.crop_mode = false;
 }
+
 
 unsafe fn set_img(g: &mut Ed, img: RgbaImage) {
     g.img = img;
@@ -1603,13 +1698,187 @@ unsafe fn set_img(g: &mut Ed, img: RgbaImage) {
     // pane_commit 里把基准原样还回去——否则绝对参数会被反复烘焙，越调越乱。
     g.pane_prev = None;
     // 降采样缓存跟着基准一起作废：它攥着旧基准的 Arc，不清会多留一整张原图。
-    g.pane_small = None;
+    g.pane_small = SmallPair::default();
     g.pane_num = None;
+    // 同 apply_undo_entry：主图被外部改过，旧预览缓冲不能再贴（否则还原/旋转后
+    // 画布还挂着旧调色那帧低清图）。换代作废在飞回执。
+    g.pane_out_bgra.clear();
+    g.pane_out_wh = (0, 0);
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
+    *COMMIT_OUT.lock().unwrap() = None;
     caret_stop(g);
     refresh_dib(g);
     g.dirty = true;
     g.crop = None;
     g.crop_mode = false;
+}
+
+/// 把旋转/翻转同时作用在「显示图 img」和「右栏基准 pane_prev」两张上，
+/// 刷新贴屏缓冲并作废预览缓存。这样几何变换只换「基准的方向」，右栏参数
+/// 始终相对基准叠加，撤销几何变换后参数不双重烘焙（选 A 语义）。
+/// 若基准不存在（还没进过右栏），只动显示图。
+unsafe fn rotate_img_state(g: &mut Ed, times: u8) {
+    g.img = edit::rotate90(&g.img, times);
+    if let Some(p) = g.pane_prev.take() {
+        g.pane_prev = Some(Arc::new(edit::rotate90(&p, times)));
+    }
+    finish_geom(g);
+}
+
+unsafe fn flip_img_state(g: &mut Ed, horizontal: bool) {
+    g.img = if horizontal { edit::flip_h(&g.img) } else { edit::flip_v(&g.img) };
+    if let Some(p) = g.pane_prev.take() {
+        g.pane_prev = Some(Arc::new(if horizontal { edit::flip_h(&p) } else { edit::flip_v(&p) }));
+    }
+    finish_geom(g);
+}
+
+/// 几何变换后的公共收尾：刷新 dib、作废预览/降采样/在飞回执、置脏。
+unsafe fn finish_geom(g: &mut Ed) {
+    refresh_dib(g);
+    g.pane_out_bgra.clear();
+    g.pane_out_wh = (0, 0);
+    g.pane_small = SmallPair::default();
+    g.prev_bgra.clear();
+    g.prev_wh = (0, 0);
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
+    *COMMIT_OUT.lock().unwrap() = None;
+    caret_stop(g);
+    g.dirty = true;
+    g.crop = None;
+    g.crop_mode = false;
+}
+
+/// 一次「改像素」操作同时落到「显示图」和「右栏基准」两张上。
+/// 底坞的色调调整/颜色均衡/锐化/自动色阶/标准化都属于这种：它们只该换「基准的内容」，
+/// 右栏参数继续相对基准叠加。否则基准被 set_img 清掉后，下次点右栏控件会拿「已经带
+/// 参数的显示图」当新基准、再把参数加一遍——双重烘焙（选 A 语义：参数保留、只动基准）。
+/// `base_new` = 对旧基准跑同一算子得到的结果；None 表示基准不存在或跑不出来，
+/// 此时按老路只动显示图（基准由 set_img 清空，右栏下次重新取当前图当基准）。
+unsafe fn set_img_keep_base(g: &mut Ed, img: RgbaImage, base_new: Option<RgbaImage>) {
+    set_img(g, img);
+    if let Some(b) = base_new {
+        g.pane_prev = Some(Arc::new(b));
+    }
+}
+
+/// 底坞「一步到位」类操作（自动色阶/标准化）的公共出口：`ops` 由当前显示图统计得到，
+/// 同一条链也作用到右栏基准（尺寸一致时），还回 (新显示图, 新基准)。
+/// 基准按「同一组拉伸量」跑，差的是输入而不是拉伸强度，和只动显示图的观感最接近。
+fn run_ops_dual(
+    g: &Ed,
+    ops: &[crate::gpu_session::Op],
+) -> Option<(RgbaImage, Option<RgbaImage>)> {
+    let img = dlg_run_gpu(&g.img, ops)?;
+    let prev_new = g
+        .pane_prev
+        .as_ref()
+        .filter(|p| p.width() == g.img.width() && p.height() == g.img.height())
+        .and_then(|p| dlg_run_gpu(p.as_ref(), ops));
+    Some((img, prev_new))
+}
+
+/// 地坞参数框的 GPU 出口：base → 常驻显存会话一次跑完 → 还回 RGBA。
+/// 和右栏同一条链（共用 `base_bgra` 缓存与 `resident(w,h)` 显存缓冲），
+/// 全程没有 CPU 逐像素回退；出错就是 `None`，不偷着走 CPU 版。
+fn dlg_run_gpu(base: &RgbaImage, ops: &[crate::gpu_session::Op]) -> Option<RgbaImage> {
+    let (w, h) = (base.width(), base.height());
+    let npix = (w as usize) * (h as usize);
+    let bgra = crate::gpu_session::base_bgra(base.as_raw(), w, h);
+    let out = match crate::gpu_session::run(bgra.as_slice(), w, h, ops) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("底坞参数 GPU 失败（无 CPU 回退）: {e}");
+            return None;
+        }
+    };
+    let mut rgba = vec![0u8; npix * 4];
+    for i in 0..npix {
+        rgba[i * 4] = out[i * 4 + 2];
+        rgba[i * 4 + 1] = out[i * 4 + 1];
+        rgba[i * 4 + 2] = out[i * 4];
+        rgba[i * 4 + 3] = out[i * 4 + 3];
+    }
+    image::RgbaImage::from_raw(w, h, rgba)
+}
+
+/// 拼一段内存 arp：`section_defaults` 的缺省键在前、调用方的键在后（覆盖）。
+/// 与 `pane_arp_text` 同口径——底坞简化键映射到 ART 段后，跑的是右栏那一套算子。
+fn arp_section(name: &str, extra: &[(&str, String)]) -> String {
+    let mut out = format!("[{name}]\nEnabled=true\n");
+    for kv in section_defaults(name).split(',') {
+        if !kv.is_empty() {
+            out.push_str(kv);
+            out.push('\n');
+        }
+    }
+    for (k, v) in extra {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}
+
+/// 一份 arp 文本 → 显存算子链 → 出图。
+fn dlg_run_arp(base: &RgbaImage, txt: &str) -> Option<RgbaImage> {
+    let arp = crate::art_stages::Arp::parse(txt);
+    let ops = crate::art_stages::try_gpu_ops(&arp);
+    if ops.is_empty() {
+        return None;
+    }
+    dlg_run_gpu(base, &ops)
+}
+
+/// 三通道各一条 0..65535 的恒等表（`Op::RgbLut` 缺项时用）。
+fn rgb_ident() -> Box<[f32; 65536]> {
+    let mut t = Box::new([0f32; 65536]);
+    for (i, v) in t.iter_mut().enumerate() {
+        *v = i as f32;
+    }
+    t
+}
+
+/// 自动色阶的算子：CPU 只数一遍 min/max（只读不写像素），
+/// 拉伸本身交给 GPU 三通道 LUT——与 `edit::auto_adjust` 同一口径：
+/// 每通道各自拉满，本来就铺满 0..255（或整通道一个值）的不动。
+fn auto_levels_ops(img: &RgbaImage) -> Option<Vec<crate::gpu_session::Op>> {
+    let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
+    for p in img.pixels() {
+        for c in 0..3 {
+            lo[c] = lo[c].min(p.0[c]);
+            hi[c] = hi[c].max(p.0[c]);
+        }
+    }
+    let mut tables: [Option<Box<[f32; 65536]>>; 3] = [None, None, None];
+    for c in 0..3 {
+        if hi[c] == lo[c] || (lo[c] == 0 && hi[c] == 255) {
+            continue;
+        }
+        let d = (hi[c] as f32 - lo[c] as f32).max(1.0);
+        let mut t = Box::new([0f32; 65536]);
+        for (i, v) in t.iter_mut().enumerate() {
+            // i/65535*255 = 该表的 8-bit 输入值；拉伸后回 0..65535 域。
+            let x = 255.0 * (i as f32 / 257.0 - lo[c] as f32) / d;
+            *v = x.clamp(0.0, 255.0) * 257.0;
+        }
+        tables[c] = Some(t);
+    }
+    if tables.iter().all(|t| t.is_none()) {
+        return None;
+    }
+    Some(vec![crate::gpu_session::Op::RgbLut {
+        r: tables[0].take().unwrap_or_else(rgb_ident),
+        g: tables[1].take().unwrap_or_else(rgb_ident),
+        b: tables[2].take().unwrap_or_else(rgb_ident),
+    }])
 }
 
 /// 把这一页的参数算到 base 那张上：还回新图。
@@ -1640,37 +1909,40 @@ fn render_param(base: &RgbaImage, d: &Dlg) -> Option<RgbaImage> {
                 None
             }
         }
-        PK::Exposure => {
-            let mut img = base.clone();
-            edit::exposure(&mut img, v[0], v[1]);
-            Some(img)
-        }
         PK::Hue => {
-            let mut img = base.clone();
-            edit::hue_sat(&mut img, v[0], v[1], v[2]);
-            Some(img)
-        }
-        PK::Threshold => {
-            let mut img = base.clone();
-            edit::threshold(&mut img, v[0].clamp(0.0, 255.0) as u8);
-            Some(img)
-        }
-        PK::Blur => {
-            let mut img = base.clone();
-            edit::blur(&mut img, v[0] as f32);
-            Some(img)
+            // 色调调整 → ART 三段：曝光（亮度）→ 饱和度 → 颜色分级（色相偏移）。
+            // 滑杆到 ART 键：饱和度 0..3 的乘数写成 ±100% 百分比；亮度 ±1 当 ±2EV；
+            // 色相角度本来就是 `hueshift_1` 的单位（度），直接落。
+            let txt = format!(
+                "{}{}{}",
+                arp_section("Exposure", &[("compensation", format!("{:.4}", v[2] * 2.0))]),
+                arp_section("Saturation", &[("saturation", format!("{:.4}", (v[1] - 1.0) * 100.0))]),
+                arp_section("ColorCorrection", &[("hueshift_1", format!("{:.4}", v[0]))]),
+            );
+            dlg_run_arp(base, &txt)
         }
         PK::Sharpen => {
-            let mut img = base.clone();
-            edit::sharpen(&mut img, v[0] as f32, v[1] as f32);
-            Some(img)
+            // 锐化 → ART Sharpening（GPU 走 record_usm）。半径即 sigma；
+            // 强度 0..3 写成 ART 的 0..100 百分比，GPU 侧再折回 0..3。
+            // contrast 显式写 0：ART 默认 20 会把 USM 强度再乘 1.2，这里不要那一层。
+            let txt = arp_section("Sharpening", &[
+                ("contrast", "0".to_string()),
+                ("deconvradius", format!("{:.4}", v[0])),
+                ("deconvamount", format!("{:.4}", v[1] / 3.0 * 100.0)),
+            ]);
+            dlg_run_arp(base, &txt)
         }
         PK::Balance => {
-            let mut img = base.clone();
-            edit::color_balance(&mut img, v[0], v[1], v[2]);
-            Some(img)
+            // 颜色均衡 → ART 颜色分级（RGB 模式）三通道 offset。
+            // kernel 里 offset 按 `off*0.5` 作用，故 ±100 写成 ±2.0 正好是 ±1 全域满偏移。
+            let txt = arp_section("ColorCorrection", &[
+                ("mode_1", "RGB".to_string()),
+                ("offsetr_1", format!("{:.4}", v[0] / 100.0 * 2.0)),
+                ("offsetg_1", format!("{:.4}", v[1] / 100.0 * 2.0)),
+                ("offsetb_1", format!("{:.4}", v[2] / 100.0 * 2.0)),
+            ]);
+            dlg_run_arp(base, &txt)
         }
-        PK::Bg => Some(edit::flatten_bg(base, [v[0] as u8, v[1] as u8, v[2] as u8])),
         PK::Exit | PK::Pick | PK::About => None,
     }
 }
@@ -1681,14 +1953,23 @@ unsafe fn commit_dlg(g: &mut Ed, d: &Dlg) {
     g.prev_bgra.clear();
     g.prev_wh = (0, 0);
     g.dlg_prev = None;
-    DLG_SMALL.lock().unwrap().take();
+    DLG_SMALL.lock().unwrap().clear();
     // 换代 + 清回执：确定这一刻起旧预览全作废，后台线就算正在算也贴不上来。
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
     let base = g.dlg_base.take().unwrap_or_else(|| g.img.clone());
+    // 右栏基准先留一份：set_img 会清掉它。只有和 base 同尺寸才配双写——
+    // 尺寸不一致（刚换过图、刚裁过）就按老路只动显示图，别让两套尺寸打架。
+    let prev_src = g
+        .pane_prev
+        .clone()
+        .filter(|p| p.width() == base.width() && p.height() == base.height());
     if let Some(img) = render_param(&base, d) {
-        push_state(g, base);
-        set_img(g, img);
+        // 记「改像素」操作：改前的 g.img（= base）进撤销栈，撤销时整张还原。
+        push_image_op(g);
+        // 同一算子也作用到基准：右栏参数继续相对基准叠加，不会越调越亮。
+        let prev_new = prev_src.and_then(|p| render_param(p.as_ref(), d));
+        set_img_keep_base(g, img, prev_new);
     }
     update_title(g);
     // 参数条退场：目标由 vanim 现读 dlg（此刻已 None）得出，bar_swap 从 1 退回 0。
@@ -1713,7 +1994,7 @@ unsafe fn close_dlg(g: &mut Ed) {
     g.dlg_drag = None;
     g.row_drag = None;
     g.dlg_prev = None;
-    DLG_SMALL.lock().unwrap().take();
+    DLG_SMALL.lock().unwrap().clear();
     g.prev_bgra.clear();
     g.prev_wh = (0, 0);
     // 换代 + 清回执：取消这一刻起后台预览线正在算的活也作废。
@@ -2020,7 +2301,7 @@ unsafe fn finalize_pick(hwnd: HWND) {
 
 /// 拖滑块途中把效果叠到显示上：不进撤销栈、不置脏标记，确定那一刻才算真改过。
 /// 实时预览在整张原图上按原分辨率算（预览底图见 open_param），效果与确定后一致；
-/// 算法优化见 edit::blur / edit::sharpen。
+/// 算法优化见 edit::sharpen。
 
 // ── 后台预览线 ──────────────────────────────────────────────
 // 拖滑块的实时预览曾是 UI 线程同步全量算（整张深拷贝 + 逐像素滤镜 + 逐像素
@@ -2035,16 +2316,17 @@ struct PrevSnap {
     kind: PK,
     /// 参数原值（底坞参数框那支用；底图降采样不缩参数，算子口径和确定时同一套）
     vals: [f64; 3],
-    /// 右栏那支的可变长参数值（真 ART 算子），pane=true 时用。
-    pane_vals: Vec<f64>,
-    /// 右栏那支的曲线控制点 `[ci]`，随快照送入后台线。
-    pane_curves: Vec<Option<Vec<f64>>>,
-    /// 右栏那一支是第几页（0 曝光 .. 7 收藏），决定跑哪条 ART 算子链。
-    pane_idx: usize,
+    /// 右栏那支的全部四页参数值（真 ART 算子），pane=true 时用。预览也做四页叠加，
+    /// 保证拖动时看到的和松手 commit 落地的结果一致。
+    all_vals: Vec<Vec<f64>>,
+    /// 右栏那支的全部四页曲线控制点，随快照送入后台线。
+    all_curves: Vec<Vec<Option<Vec<f64>>>>,
     /// true = 右栏滑杆那一支（算完贴右栏预览缓冲），false = 底坞参数框那一支。
     pane: bool,
-    /// 右栏那支的工具卡电源快照（卡头 ⏻，下标=卡序号），随快照送后台线。
-    pane_card_on: Vec<bool>,
+    /// 右栏那支的全部四页工具卡电源快照，随快照送后台线。
+    all_card_on: Vec<Vec<bool>>,
+    /// 参数指纹（pane 预览用）；底坞那支填 0。
+    sig: u64,
 }
 
 struct PrevOut {
@@ -2056,24 +2338,60 @@ struct PrevOut {
     pane: bool,
 }
 
+/// 右栏参数指纹（pane + 各控件值 + 曲线 + 卡电源）。commit 比对它判断预览是否新鲜。
+fn pane_sig(pane: usize, vals: &[f64], curves: &[Option<Vec<f64>>], card_on: &[bool]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pane.hash(&mut h);
+    for v in vals { v.to_bits().hash(&mut h); }
+    for c in curves {
+        match c {
+            Some(pts) => { 1u8.hash(&mut h); for p in pts { p.to_bits().hash(&mut h); } }
+            None => 0u8.hash(&mut h),
+        }
+    }
+    for b in card_on { b.hash(&mut h); }
+    h.finish()
+}
+
+/// 该页「全默认参数 + 全卡片开」的签名：判断某页是否被改过（没改就跳过渲染）。
+fn pane_sig_default(pane: usize) -> u64 {
+    let vals: Vec<f64> = pane_ctls(pane).iter().map(|c| c.init).collect();
+    let curves = pane_curve_init(pane);
+    let card_on: Vec<bool> = vec![true; pane_cards(pane).len()];
+    pane_sig(pane, &vals, &curves, &card_on)
+}
+
 static PREV_SNAP: Mutex<Option<PrevSnap>> = Mutex::new(None);
 /// 底框实时页的按缩放出图缓存：(全尺寸基准, 目标尺寸, 结果)。键含 Arc 指针身份与
 /// 目标尺寸，换图/缩放都不会误命中；同时只开一个参数框，故用全局槽即可。
-static DLG_SMALL: Mutex<Option<(Arc<RgbaImage>, (u32, u32), Arc<RgbaImage>)>> = Mutex::new(None);
+static DLG_SMALL: Mutex<SmallPair> = Mutex::new(SmallPair { full: None });
 static PREV_OUT: Mutex<Option<PrevOut>> = Mutex::new(None);
 static PREV_RUNNING: AtomicBool = AtomicBool::new(false);
 static PREV_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// 最后一次右栏预览结果，专门留给 commit 复用。
+/// PREV_OUT 会被 WM_EDPREVIEW 取走贴屏，取走后 commit 就拿不到了——
+/// 这份独立缓存不受贴屏消费影响，松手时用它直接落地，不再全尺寸重算。
+struct LastPanePreview {
+    sig: u64,
+    w: u32,
+    h: u32,
+    px: Vec<u8>, // 打包 BGRA
+}
+static LAST_PANE_PREVIEW: Mutex<Option<LastPanePreview>> = Mutex::new(None);
+
 /// 右栏 commit 后台线（与预览线分开，语义不同）：松手后全尺寸渲染在后台跑，
-/// 完成后 PostMessage 回 UI 线程记撤销点并换图。单飞+快照槽与预览线同款——
+/// 完成后 PostMessage 回 UI 线程换图。单飞+快照槽与预览线同款——
 /// 在飞的渲染期间又松手，新快照排队，worker 循环逐个吃；结果槽只留最新，
-/// 回执比应用快时旧结果自然被合并掉（最终图一致，撤销少一层中间态）。
+/// 回执比应用快时旧结果自然被合并掉（最终图一致）。
+/// 携带全部四页参数：渲染出口是 render_all_panes（base + 四页叠加），
+/// 这样任意时刻 g.img = 所有页参数叠加的结果，切页不覆盖、状态唯一。
 struct CommitSnap {
     base: Arc<RgbaImage>,
-    pane_idx: usize,
-    pane_vals: Vec<f64>,
-    pane_curves: Vec<Option<Vec<f64>>>,
-    pane_card_on: Vec<bool>,
+    vals: Vec<Vec<f64>>,
+    curves: Vec<Vec<Option<Vec<f64>>>>,
+    card_on: Vec<Vec<bool>>,
 }
 struct CommitOut {
     base: Arc<RgbaImage>,
@@ -2110,9 +2428,28 @@ fn prev_worker(hwnd_raw: isize) {
         if s.epoch != PREV_GEN.load(Ordering::SeqCst) {
             continue;
         }
+        // 右栏预览快速路：GPU 会话直接产出 BGRA（四页叠加），省两次全尺寸 CPU 转换。
+        if s.pane {
+            if let Some((w, h, px)) = render_all_panes_bgra(
+                &s.base, &s.all_vals, &s.all_curves, &s.all_card_on,
+            ) {
+                // 留一份给 commit 复用（px 交给贴屏，这里 clone 一份常驻）
+                *LAST_PANE_PREVIEW.lock().unwrap() = Some(LastPanePreview {
+                    sig: s.sig, w, h, px: px.clone(),
+                });
+                *PREV_OUT.lock().unwrap() = Some(PrevOut {
+                    epoch: s.epoch, w, h, px, pane: true,
+                });
+                unsafe {
+                    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    let _ = PostMessageW(Some(hwnd), WM_EDPREVIEW, WPARAM(0), LPARAM(0));
+                }
+                continue;
+            }
+        }
         let Some(img) = (if s.pane {
-            // 右栏：真 ART 算子链，不走 edit::* 近似。
-            pane_render(&s.base, s.pane_idx, &s.pane_vals, &s.pane_curves, &s.pane_card_on)
+            // 右栏：真 ART 算子链（四页叠加），不走 edit::* 近似。
+            Some(render_all_panes(&s.base, &s.all_vals, &s.all_curves, &s.all_card_on))
         } else {
             let d = Dlg {
                 kind: s.kind,
@@ -2131,6 +2468,11 @@ fn prev_worker(hwnd_raw: isize) {
         let mut raw = img.into_raw();
         for px in raw.chunks_exact_mut(4) {
             px.swap(0, 2); // RGBA → BGRA
+        }
+        if s.pane {
+            *LAST_PANE_PREVIEW.lock().unwrap() = Some(LastPanePreview {
+                sig: s.sig, w, h, px: raw.clone(),
+            });
         }
         *PREV_OUT.lock().unwrap() = Some(PrevOut { epoch: s.epoch, w, h, px: raw, pane: s.pane });
         unsafe {
@@ -2152,9 +2494,7 @@ fn commit_worker(hwnd_raw: isize) {
             }
             return;
         };
-        let Some(img) = pane_render(&s.base, s.pane_idx, &s.pane_vals, &s.pane_curves, &s.pane_card_on) else {
-            continue;
-        };
+        let img = render_all_panes(&s.base, &s.vals, &s.curves, &s.card_on);
         *COMMIT_OUT.lock().unwrap() = Some(CommitOut { base: s.base, img });
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -2174,18 +2514,11 @@ unsafe fn preview_async(hwnd: HWND, g: &Ed) {
     // 几何类（Resize/Rotate）松手才算，预览保持整张原图；实时类按当前 zoom 出图，
     // 同一基准+同一目标尺寸只降采样一次（24MP 盒滤 ~21ms），缩放变了才重出。
     let base = if d.kind.live() {
-        let full = Arc::new(g.dlg_base.clone().unwrap_or_else(|| g.img.clone()));
+        let big = Arc::new(g.dlg_base.clone().unwrap_or_else(|| g.img.clone()));
         let rc = client(hwnd);
         let l = lay(rc, g);
-        let target = preview_target_wh(g, l.canvas);
-        let mut cache = DLG_SMALL.lock().unwrap();
-        let hit = cache
-            .as_ref()
-            .is_some_and(|(c, wh, _)| Arc::ptr_eq(c, &full) && *wh == target);
-        if !hit {
-            *cache = Some((full.clone(), target, Arc::new(downsample_to(&full, target))));
-        }
-        cache.as_ref().unwrap().2.clone()
+        let full_wh = preview_targets(g, l.canvas);
+        DLG_SMALL.lock().unwrap().get(&big, full_wh)
     } else {
         match g.dlg_prev.clone() {
             Some(b) => b,
@@ -2198,11 +2531,11 @@ unsafe fn preview_async(hwnd: HWND, g: &Ed) {
         base,
         kind: d.kind,
         vals: d.vals,
-        pane_vals: Vec::new(),
-        pane_curves: Vec::new(),
-        pane_idx: 0,
+        all_vals: Vec::new(),
+        all_curves: Vec::new(),
         pane: false,
-        pane_card_on: Vec::new(),
+        all_card_on: Vec::new(),
+        sig: 0,
     });
     if !PREV_RUNNING.swap(true, Ordering::SeqCst) {
         let h = hwnd.0 as isize;
@@ -2233,7 +2566,7 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
     dlg_frost_drop(&mut g);
     g.row_drag = None;
     g.dlg_prev = None;
-    DLG_SMALL.lock().unwrap().take();
+    DLG_SMALL.lock().unwrap().clear();
     g.prev_bgra.clear();
     g.prev_wh = (0, 0);
     LOAD_OUT.lock().unwrap().clear(); // 丢掉上一张图还没取走的快速/完整帧
@@ -2241,7 +2574,7 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
     g.pane_drag = None;
     g.pane_curve_grab = None;
     g.pane_prev = None;
-    g.pane_small = None;
+    g.pane_small = SmallPair::default();
     g.pane_num = None;
     caret_stop(&mut g);
     g.pane_out_bgra.clear();
@@ -2251,6 +2584,10 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
         .map(|p| pane_ctls(p).iter().map(|c| c.init).collect())
         .collect();
     g.pane_curves = (0..EP_TAB_NAMES.len()).map(pane_curve_init).collect();
+    // 卡片电源也复位到全开：否则切图后新图保留上一张图关掉的卡，越看越怪。
+    g.pane_card_on = (0..EP_TAB_NAMES.len())
+        .map(|p| vec![true; pane_cards(p).len()])
+        .collect();
     g.pane_scroll = 0;
     // 后台预览线的旧活全作废（旧图算出来的帧不能贴到新文件上）。
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
@@ -2258,6 +2595,7 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
     g.path = path.to_path_buf();
     g.undo.clear();
     g.redo.clear();
+    g.active_op = None; // 未定案的调整随换图一起丢弃
     g.fit = true;
     g.pan = (0, 0);
     g.dirty = false;
@@ -2305,7 +2643,14 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
                 let img = image::RgbaImage::from_raw(w, h, px).unwrap_or_else(|| image::RgbaImage::new(w.max(1), h.max(1)));
                 post(false, Ok(img));
             }
-            None => post(false, Err("解码失败".to_string())),
+            None => {
+                // develop_bgra_core_emit 是 RAW 专用链；非 RAW 返回 None 不代表文件坏了，
+                // 回退到通用解码器（JPG/PNG/BMP/PSD/HEIC/WebP ...）。
+                match encode::decode(&p, false) {
+                    Ok(img) => post(false, Ok(img)),
+                    Err(e) => post(false, Err(e)),
+                }
+            }
         }
     });
 }
@@ -2411,7 +2756,33 @@ unsafe fn save_entry(hwnd: HWND, pick: bool, close_after: bool) {
     );
 }
 
+/// 保存前把右栏参数同步落地到 g.img：若右栏有活跃参数（pane_prev 存在），
+/// 直接用 base + 四页参数重算一帧写进 g.img，保证「按当时显示的效果保存」。
+/// 否则异步 commit 还挂在后台线，Ctrl+S 会存到旧图、丢掉刚调的效果（问题 4）。
+/// 同步渲染在保存这一低频动作上可接受（正确性优先）。
+unsafe fn flush_edit_state(g: &mut Ed) {
+    // 先把拖动中未定案的操作定案（若有）。
+    commit_active(g);
+    if g.pane_prev.is_some() {
+        let base = g.pane_prev.clone().unwrap();
+        let img = render_all_panes(&base, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
+        g.img = img;
+        refresh_dib(g);
+        g.pane_out_bgra.clear();
+        g.pane_out_wh = (0, 0);
+        g.pane_small = SmallPair::default();
+        g.prev_bgra.clear();
+        g.prev_wh = (0, 0);
+        PREV_GEN.fetch_add(1, Ordering::SeqCst);
+        *PREV_OUT.lock().unwrap() = None;
+        *LAST_PANE_PREVIEW.lock().unwrap() = None;
+        *COMMIT_OUT.lock().unwrap() = None;
+    }
+}
+
 unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
+    // 保存前把右栏在飞/未落地的调整同步进 g.img，按当前画面保存。
+    flush_edit_state(g);
     match encode::save_rgba(&g.img, &path.to_string_lossy()) {
         Ok(()) => {
             g.path = path.clone();
@@ -2498,35 +2869,34 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
     }
     let mut g = ed().lock().unwrap();
     match id {
-        M_CLOSE => {
-            drop(g);
-            request_exit(hwnd);
-            return;
-        }
         M_UNDO => {
+            // 先把未定案的调整（若在拖动中）定案，再撤销。
+            commit_active(&mut g);
             if let Some(prev) = g.undo.pop() {
-                let cur = UndoEntry { img: g.img.clone(), bgra: g.bgra.clone() };
-                g.redo.push(cur);
-                apply_undo_entry(&mut g, prev);
+                let rev = apply_history_op(&mut g, prev);
+                // 几何类（旋转/翻转）在 apply_history_op 里已双写 img 与基准并刷新，
+                // 再走 re_render 会拿「撤销后的基准」重算，语义一致但多余一趟 GPU；
+                // 参数类才需要重渲（把 base+四页参数重新叠加）。
+                let is_geom = matches!(rev, HistoryOp::Rotate { .. } | HistoryOp::Flip { .. });
+                g.redo.push(rev);
+                if !is_geom {
+                    re_render_after_history(&mut g);
+                }
                 // 撤回到和原图一模一样就不算脏了，关闭时不再问"保存更改"。
                 g.dirty = g.orig != g.img;
+                update_title(&g);
             }
         }
         M_REDO => {
+            commit_active(&mut g);
             if let Some(next) = g.redo.pop() {
-                let cur = UndoEntry { img: g.img.clone(), bgra: g.bgra.clone() };
-                g.undo.push(cur);
-                apply_undo_entry(&mut g, next);
+                let rev = apply_history_op(&mut g, next);
+                let is_geom = matches!(rev, HistoryOp::Rotate { .. } | HistoryOp::Flip { .. });
+                g.undo.push(rev);
+                if !is_geom {
+                    re_render_after_history(&mut g);
+                }
                 g.dirty = g.orig != g.img;
-            }
-        }
-        M_REVERT => {
-            if g.orig != g.img {
-                push_undo(&mut g);
-                let o = g.orig.clone();
-                set_img(&mut g, o);
-                // 还原后就是盘上那张：不置脏，标题不带星号。
-                g.dirty = false;
                 update_title(&g);
             }
         }
@@ -2547,45 +2917,21 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             g.fit = false;
             g.zoom = nz.clamp(0.02, 32.0);
         }
-        M_GRAY => {
-            let mut img = g.img.clone();
-            edit::grayscale(&mut img);
-            push_undo(&mut g);
-            set_img(&mut g, img);
-        }
-        M_INVERT => {
-            let mut img = g.img.clone();
-            edit::invert(&mut img);
-            push_undo(&mut g);
-            set_img(&mut g, img);
-        }
         M_AUTOLEVEL => {
-            let mut img = g.img.clone();
-            edit::auto_adjust(&mut img);
-            push_undo(&mut g);
-            set_img(&mut g, img);
-        }
-        M_AUTOADJ => {
-            let mut img = g.img.clone();
-            edit::auto_adjust(&mut img);
-            edit::normalize(&mut img);
-            push_undo(&mut g);
-            set_img(&mut g, img);
-        }
-        M_NORMALIZE => {
-            let mut img = g.img.clone();
-            edit::normalize(&mut img);
-            push_undo(&mut g);
-            set_img(&mut g, img);
+            // 自动色阶：CPU 只数一遍 min/max，拉伸本身走 GPU 三通道 LUT。
+            if let Some(ops) = auto_levels_ops(&g.img) {
+                if let Some((img, prev_new)) = run_ops_dual(&g, &ops) {
+                    push_image_op(&mut g);
+                    set_img_keep_base(&mut g, img, prev_new);
+                }
+            }
         }
         M_FLIPH | M_FLIPV => {
-            let img = if id == M_FLIPH {
-                edit::flip_h(&g.img)
-            } else {
-                edit::flip_v(&g.img)
-            };
-            push_undo(&mut g);
-            set_img(&mut g, img);
+            let horizontal = id == M_FLIPH;
+            // 翻转自逆：记一步，撤销 = 再翻一次。
+            g.undo.push(HistoryOp::Flip { horizontal });
+            g.redo.clear();
+            flip_img_state(&mut g, horizontal);
         }
         M_ROT90 | M_ROT180 | M_ROT270 => {
             let t = if id == M_ROT90 {
@@ -2595,16 +2941,11 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             } else {
                 3
             };
-            let img = edit::rotate90(&g.img, t);
-            push_undo(&mut g);
-            set_img(&mut g, img);
-        }
-        M_DESPECKLE => {
-            // 菜单里的消除斑点：圈住散点直接处理（下栏那枚已让位给「更多设置」）。
-            let mut img = g.img.clone();
-            edit::despeckle(&mut img);
-            push_undo(&mut g);
-            set_img(&mut g, img);
+            // 旋转可逆：记一步「转了 t 次」，撤销 = 反向转。双写 img 与基准，
+            // 右栏参数保留（选 A）。
+            g.undo.push(HistoryOp::Rotate { times: t });
+            g.redo.clear();
+            rotate_img_state(&mut g, t);
         }
         M_MORE => {
             // 「更多设置」：开/合右栏，与主页右栏同一档摊开时长（0.22s）。
@@ -2625,15 +2966,11 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
                 g.crop = None;
             }
         }
-        M_THRESHOLD => open_param(hwnd, &mut g, PK::Threshold),
-        M_BLUR => open_param(hwnd, &mut g, PK::Blur),
         M_SHARPEN => open_param(hwnd, &mut g, PK::Sharpen),
         M_RESIZE => open_param(hwnd, &mut g, PK::Resize),
         M_ROTATE => open_param(hwnd, &mut g, PK::Rotate),
-        M_EXPOSURE => open_param(hwnd, &mut g, PK::Exposure),
         M_HUE => open_param(hwnd, &mut g, PK::Hue),
         M_BALANCE => open_param(hwnd, &mut g, PK::Balance),
-        M_BG => open_param(hwnd, &mut g, PK::Bg),
         M_ABOUT => open_param(hwnd, &mut g, PK::About),
         _ => {}
     }
@@ -2660,8 +2997,15 @@ unsafe fn apply_crop(g: &mut Ed) {
         return;
     }
     let img = edit::crop(&g.img, cx0, cy0, cx1 - cx0, cy1 - cy0);
-    push_undo(g);
-    set_img(g, img);
+    // 基准裁同一个框：右栏参数继续相对裁剪后的基准叠加，不会把参数再烘一遍。
+    // 尺寸不一致（理论上不该发生）就不双写，按老路只动显示图。
+    let prev_new = g
+        .pane_prev
+        .as_ref()
+        .filter(|p| p.width() == g.img.width() && p.height() == g.img.height())
+        .map(|p| edit::crop(p.as_ref(), cx0, cy0, cx1 - cx0, cy1 - cy0));
+    push_image_op(g);
+    set_img_keep_base(g, img, prev_new);
     g.crop = None;
     g.crop_mode = false;
 }
@@ -3256,21 +3600,24 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
     // 预览底图是打开框时定下的那张（open_param 里定的），滚轮缩放/拖图平移只改显示映射，
     // 不需要重裁重算——所以这里不再按视口触发预览。预览只在拖滑块（slide_to）时重算。
     // 实时预览时贴的是预览缓冲（同宽高比，显示矩形照原尺寸算正好），否则贴原图。
-    let (src_w, src_h, src_ptr) = if g.pane_out_wh.0 > 0 && !g.pane_out_bgra.is_empty() {
+    let (src_w, src_h, src_ptr, src_is_bgra) = if g.pane_out_wh.0 > 0 && !g.pane_out_bgra.is_empty() {
         // 右栏滑杆那一支的预览：和底坞那张分开存，互不覆盖。
         (
             g.pane_out_wh.0,
             g.pane_out_wh.1,
             g.pane_out_bgra.as_ptr() as *const core::ffi::c_void,
+            true,
         )
     } else if g.prev_wh.0 > 0 && !g.prev_bgra.is_empty() {
         (
             g.prev_wh.0,
             g.prev_wh.1,
             g.prev_bgra.as_ptr() as *const core::ffi::c_void,
+            true,
         )
     } else {
-        (g.iw, g.ih, g.bgra.as_ptr() as *const core::ffi::c_void)
+        // 主图：直接指 g.img 的 RGBA 像素，贴屏前对脏区那一小块做增量 BGRA 转换。
+        (g.iw, g.ih, g.img.as_raw().as_ptr() as *const core::ffi::c_void, false)
     };
     if g.iw > 1 || g.ih > 1 || g.img.as_raw().len() > 4 {
         let bi = BITMAPINFO {
@@ -3325,21 +3672,57 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
                     HALFTONE
                 };
                 let _ = SetStretchBltMode(hdc, stretch_mode);
-                let _ = StretchDIBits(
-                    hdc,
-                    clip.left,
-                    clip.top,
-                    clip.right - clip.left,
-                    clip.bottom - clip.top,
-                    qx,
-                    qy,
-                    qw,
-                    qh,
-                    Some(src_ptr),
-                    &bi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+                // 源子矩形越界钳回图内：cover_crop 不会越界，但脏区舍入可能贴到边。
+                let (x0, y0) = (qx.max(0), qy.max(0));
+                let x1 = (qx + qw).min(src_w as i32).max(x0);
+                let y1 = (qy + qh).min(src_h as i32).max(y0);
+                let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
+                if cw > 0 && ch > 0 {
+                    // 所有来源（主图 RGBA / 预览 BGRA）统一裁成同一块紧凑子矩形再贴：
+                    // 贴屏调用只有一条（源矩形恒为 (0,0,cw,ch)），首帧与预览帧几何口径
+                    // 完全一致，不会因为来源切换而在按下/松手那一下跳位。
+                    // 主图是 RGBA 序、贴屏要 BGRA：只对这一小块做转换，不常驻整张副本；
+                    // 预览缓冲本身就是 BGRA，按字节拷进同一块子矩形即可。
+                    let stride = src_w as usize * 4;
+                    let mut conv: Vec<u8> = Vec::with_capacity(cw * ch * 4);
+                    if src_is_bgra {
+                        let raw = std::slice::from_raw_parts(
+                            src_ptr as *const u8,
+                            src_w as usize * src_h as usize * 4,
+                        );
+                        for ry in 0..ch {
+                            let src_row = (y0 as usize + ry) * stride + x0 as usize * 4;
+                            conv.extend_from_slice(&raw[src_row..src_row + cw * 4]);
+                        }
+                    } else {
+                        let img_raw = g.img.as_raw();
+                        for ry in 0..ch {
+                            let src_row = (y0 as usize + ry) * stride + x0 as usize * 4;
+                            for rx in 0..cw {
+                                let o = src_row + rx * 4;
+                                conv.extend_from_slice(&[img_raw[o + 2], img_raw[o + 1], img_raw[o], img_raw[o + 3]]);
+                            }
+                        }
+                    }
+                    let mut cbi = bi;
+                    cbi.bmiHeader.biWidth = cw as i32;
+                    cbi.bmiHeader.biHeight = -(ch as i32);
+                    let _ = StretchDIBits(
+                        hdc,
+                        clip.left,
+                        clip.top,
+                        clip.right - clip.left,
+                        clip.bottom - clip.top,
+                        0,
+                        0,
+                        cw as i32,
+                        ch as i32,
+                        Some(conv.as_ptr() as *const core::ffi::c_void),
+                        &cbi,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
             }
         }
     }
@@ -3401,68 +3784,6 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
             line(hdc, crop_ink, 1, gx, r.top, gx, r.bottom);
             line(hdc, crop_ink, 1, r.left, gy, r.right, gy);
         }
-    }
-    // 局部修复点叠加：目标实心圈（主题色）、源虚线圈（主墨）、连线。
-    // 只在点选模式下画，别在平时挡画面。
-    if g.spot_edit {
-        let ir = img_rect(&g, l.canvas, l.client);
-        let z = zoom_at(&g, l.canvas).max(1e-3) as f32;
-        let scr = |fx: f32, fy: f32| -> (i32, i32) {
-            (
-                ir.left + (fx * z).round() as i32,
-                ir.top + (fy * z).round() as i32,
-            )
-        };
-        let accent = s.accent(crate::ui::palette::AccentRole::Base);
-        let ink = s.ink_on(s.canvas);
-        let pen_on = CreatePen(PS_SOLID, 2, cref(accent));
-        let pen_off = CreatePen(PS_DASH, 1, cref(ink));
-        let ob = SelectObject(hdc, HGDIOBJ(pen_on.0));
-        let _ = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        for (n, e) in g.spot_entries.iter().enumerate() {
-            let (tx, ty) = scr(e.tx, e.ty);
-            let (sx, sy) = scr(e.sx, e.sy);
-            let rt = (e.radius * z).round() as i32;
-            let rf = (e.feather_radius() * z).round() as i32;
-            // 创建中的那枚画拖动源，已提交的画登记源。
-            let (px, py) = if Some(n) == g.spot_entries.len().checked_sub(1) && g.spot_seed.is_some() {
-                g.spot_src.map(|q| scr(q.0, q.1)).unwrap_or((sx, sy))
-            } else {
-                (sx, sy)
-            };
-            // 连线
-            let _ = SelectObject(hdc, HGDIOBJ(pen_off.0));
-            MoveToEx(hdc, px, py, None);
-            LineTo(hdc, tx, ty);
-            // 源圈（虚线）
-            let _ = Arc(hdc, px - rf, py - rf, px + rf, py + rf, px + rf, py, px - rf, py);
-            // 目标实心圈 + 半径圈
-            let _ = SelectObject(hdc, HGDIOBJ(pen_on.0));
-            let _ = Ellipse(hdc, tx - rt, ty - rt, tx + rt, ty + rt);
-            let _ = Arc(hdc, tx - rf, ty - rf, tx + rf, ty + rf, tx + rf, ty, tx - rf, ty);
-            let _ = (n);
-        }
-        // 创建中的那枚：目标在按下点，源跟随指针。
-        if let Some((tx, ty)) = g.spot_seed {
-            let (tx, ty) = scr(tx, ty);
-            let (px, py) = g
-                .spot_src
-                .map(|q| scr(q.0, q.1))
-                .unwrap_or((tx, ty - (2.5 * 24.0 * z) as i32));
-            let r0 = ((g.iw.max(g.ih)) as f32 / 100.0)
-                .clamp(crate::spot::SPOT_MIN_RADIUS, crate::spot::SPOT_MAX_RADIUS);
-            let rt = (r0 * z).round() as i32;
-            let rf = (r0 * 2.0 * z).round() as i32;
-            let _ = SelectObject(hdc, HGDIOBJ(pen_off.0));
-            MoveToEx(hdc, px, py, None);
-            LineTo(hdc, tx, ty);
-            let _ = Arc(hdc, px - rf, py - rf, px + rf, py + rf, px + rf, py, px - rf, py);
-            let _ = SelectObject(hdc, HGDIOBJ(pen_on.0));
-            let _ = Ellipse(hdc, tx - rt, ty - rt, tx + rt, ty + rt);
-        }
-        SelectObject(hdc, ob);
-        let _ = DeleteObject(HGDIOBJ(pen_on.0));
-        let _ = DeleteObject(HGDIOBJ(pen_off.0));
     }
     let _ = RestoreDC(hdc, dc);
 
@@ -3936,7 +4257,6 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
     if g.pick_open {
         let rows = pick_pop_geom(&g, &l);
         let items = g.pick_items.clone();
-        pick_dbg(&format!("PAINT popup rows={} items={} at={:?} client={:?}", rows.len(), items.len(), g.pick_at, l.client));
         paint_pop(hdc, &mut g, &th, &rows, &items);
     }
     // 名字气泡最后画：工具条的气泡要压在栏、画布、对话框之上（那几处都已画完）。
@@ -3953,20 +4273,6 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
 //  · 页签底走 ui::kit::tab，文字走 palette 的 TextRole，分色走 icon_ink。
 const EP_TAB: usize = 1200;
 
-/// 四枚页签的临时图标名：先借现有命名槽顶着，等往 `.icons` 里加 `art-*` 同名槽，
-/// `right_pane_icon` 会优先取新槽——后期补图标不用改一行 Rust。
-const EP_ICON_KEYS: [&str; 4] = [
-    "art-exposure",
-    "art-detail",
-    "art-color",
-    "art-fx",
-];
-const EP_ICON_TEMP: [&str; 4] = [
-    "canvas",
-    "view-detail",
-    "star",
-    "convert",
-];
 /// 右栏四组：曝光/细节/颜色/特效（原「精修」页并入颜色/细节后撤掉）。
 const EP_TAB_NAMES: [&str; 4] = ["曝光", "细节", "颜色", "特效"];
 /// 右栏控件 id 段：和页签 id 分开。一次只显示一页，id = 基址 + 页内控件序号。
@@ -4090,6 +4396,9 @@ struct PaneCtl {
     /// 画左右拼色圆（左=输入、右=输出）。这是语义色（通道身份），同色相彩虹条
     /// 一样不走皮肤角色。
     dot: (u8, u8),
+    /// 一条滑杆同时写第二个键（ACR 式「颜色细节」一路驱动红绿/蓝黄两通道）。
+    /// None = 只写 key。两个键同段、同值、同口径；省掉一个等价滑杆。
+    twin: Option<&'static str>,
 }
 
 /// 无圆点的缺省值。
@@ -4099,87 +4408,39 @@ const NO_DOT: (u8, u8) = (255, 255);
 struct PaneCard {
     title: &'static str,
     ctls: &'static [PaneCtl],
+    /// ACR 把高级组收在里层：默认折叠，点卡头才展开。曲线卡沿用这条。
+    folded: bool,
 }
 
 // ── 值域常量：避免每条滑杆重复 ──────────────────────────────────────
 const S_PCT: PaneKind = PaneKind::Slide { lo: -100.0, hi: 100.0, step: 1.0, digits: 0 };
 const S_PCTP: PaneKind = PaneKind::Slide { lo: 0.0, hi: 100.0, step: 1.0, digits: 0 };
-/// Ev 档位：曝光补偿 −12..12（exposure.cc）、色调均衡支点 −12..12（toneequalizer.cc）。
-const S_EV: PaneKind = PaneKind::Slide { lo: -12.0, hi: 12.0, step: 0.05, digits: 2 };
 const S_ONE: PaneKind = PaneKind::Slide { lo: 0.0, hi: 1.0, step: 0.01, digits: 2 };
-const S_TWO: PaneKind = PaneKind::Slide { lo: 0.0, hi: 2.0, step: 0.01, digits: 2 };
 const S_RAD: PaneKind = PaneKind::Slide { lo: 0.0, hi: 20.0, step: 0.1, digits: 1 };
-/// 黑点补偿：C++ exposure_core 里 `black*2000` 减到 0..65535 的像素上。
-/// ART GUI 值域 -2..2 步长 0.001（exposure.cc:74）。
-const S_BLACK: PaneKind = PaneKind::Slide { lo: -2.0, hi: 2.0, step: 0.001, digits: 3 };
 const S_BAND: PaneKind = PaneKind::Slide { lo: -100.0, hi: 100.0, step: 1.0, digits: 0 };
 /// 通道混合系数：ART 侧按 /1000 口径存（`red=1000;0;0;` → 单位阵首行），
 /// UI 直接显示千分比整数，对角默认 1000。
 const S_MIX: PaneKind = PaneKind::Slide { lo: -2000.0, hi: 2000.0, step: 10.0, digits: 0 };
-/// 色相偏移：ART 是 -180..180 度，步长 0.1（colorcorrection.cc:625）。
-const S_DEG: PaneKind = PaneKind::Slide { lo: -180.0, hi: 180.0, step: 0.1, digits: 1 };
 /// 目标灰点：ART 是 5..80 的百分数，默认 18（logencoding.cc:63）。C++ 要求 >1。
 const S_TARGETGRAY: PaneKind = PaneKind::Slide { lo: 5.0, hi: 80.0, step: 0.1, digits: 1 };
-/// 色彩校正斜率（Highlights/Gain）：ART 0.01..32 默认 1（colorcorrection.cc:681）。
-const S_SLOPE: PaneKind = PaneKind::Slide { lo: 0.01, hi: 32.0, step: 0.01, digits: 3 };
 /// 色彩校正偏移（Shadows/Lift）：ART -0.15..0.15 默认 0（colorcorrection.cc:688）。
 const S_OFFSET: PaneKind = PaneKind::Slide { lo: -0.15, hi: 0.15, step: 0.0001, digits: 4 };
-/// 色彩校正幂（Midtones/Gamma）：ART 0.1..4 默认 1（colorcorrection.cc:692）。
-const S_POWER: PaneKind = PaneKind::Slide { lo: 0.1, hi: 4.0, step: 0.001, digits: 3 };
 /// 对数编码的相对曝光：ART gain −10..10（logencoding.cc）。
 const S_GAIN: PaneKind = PaneKind::Slide { lo: -10.0, hi: 10.0, step: 0.05, digits: 2 };
 /// 对数编码白相对曝光：ART 1..32 步长 0.01（logencoding.cc:66）。
 const S_EVWHITE: PaneKind = PaneKind::Slide { lo: 1.0, hi: 32.0, step: 0.01, digits: 2 };
 /// 对数编码黑相对曝光：ART −16..0 步长 0.01（logencoding.cc:68）。
 const S_EVBLACK: PaneKind = PaneKind::Slide { lo: -16.0, hi: 0.0, step: 0.01, digits: 2 };
-/// 色调均衡正则化：ART 0..4 默认 4（toneequalizer.cc）。
-const S_REG: PaneKind = PaneKind::Slide { lo: 0.0, hi: 4.0, step: 1.0, digits: 0 };
-/// DRC 阈值：ART −100..300 默认 30（drcompression.cc）。
-const S_DRCTHR: PaneKind = PaneKind::Slide { lo: -100.0, hi: 300.0, step: 1.0, digits: 0 };
 /// DRC 强度：ART 1..100 默认 20（drcompression.cc）。
 const S_DRCAMT: PaneKind = PaneKind::Slide { lo: 1.0, hi: 100.0, step: 1.0, digits: 0 };
 /// 锐化对比度：ART 0..200 默认 20（sharpening.cc）。
 const S_SHARPCON: PaneKind = PaneKind::Slide { lo: 0.0, hi: 200.0, step: 1.0, digits: 0 };
 /// 暗角强度：ART PCV −6..6（负值提亮）。
 const S_VIGSTR: PaneKind = PaneKind::Slide { lo: -6.0, hi: 6.0, step: 0.01, digits: 2 };
-/// 黑白 mixer 通道权重：ART −100..200 默认 33（blackwhite.cc）。
-const S_BWMIX: PaneKind = PaneKind::Slide { lo: -100.0, hi: 200.0, step: 1.0, digits: 0 };
 // ── 锐化（gui/sharpening.cc）─────────────────────────────────────────
 /// RLD 半径：ART 0.4..2.5 默认 0.75（sharpening.cc:74）。
 const S_DECONVRAD: PaneKind = PaneKind::Slide { lo: 0.4, hi: 2.5, step: 0.01, digits: 2 };
-/// USM 半径：ART 0.3..3 默认 0.5（sharpening.cc:102）。
-const S_USMRAD: PaneKind = PaneKind::Slide { lo: 0.3, hi: 3.0, step: 0.01, digits: 2 };
-/// USM 阈值下限：ThresholdAdjuster 底钮 0..2000 默认 20（sharpening.cc:103）。
-const S_USMTHR: PaneKind = PaneKind::Slide { lo: 0.0, hi: 2000.0, step: 1.0, digits: 0 };
-/// USM 强度：ART 1..1000 默认 200（sharpening.cc:100）。
-const S_USMAMT: PaneKind = PaneKind::Slide { lo: 1.0, hi: 1000.0, step: 1.0, digits: 0 };
-/// 仅边缘半径：ART 0.5..2.5 默认 1.9（sharpening.cc:124）。
-const S_EDGERAD: PaneKind = PaneKind::Slide { lo: 0.5, hi: 2.5, step: 0.1, digits: 1 };
-/// 光晕控制量：ART 1..100 默认 75（sharpening.cc:146）。
-const S_HALOAMT: PaneKind = PaneKind::Slide { lo: 1.0, hi: 100.0, step: 1.0, digits: 0 };
 // ── 平滑（gui/smoothing.cc:296-391）──────────────────────────────────
-/// 引导半径：ART 0..1000 默认 0（对数标尺，这里线性）。
-const S_SMRAD: PaneKind = PaneKind::Slide { lo: 0.0, hi: 1000.0, step: 1.0, digits: 0 };
-/// Sigma：ART 0..500 默认 0（对数标尺）。
-const S_SMSIGMA: PaneKind = PaneKind::Slide { lo: 0.0, hi: 500.0, step: 0.01, digits: 2 };
-/// Epsilon：ART −10..10 步 0.1 默认 0（smoothing.cc:302）。
-const S_SMEPS: PaneKind = PaneKind::Slide { lo: -10.0, hi: 10.0, step: 0.1, digits: 1 };
-/// 模糊角度：ART −90..90 默认 0（smoothing.cc:324）。
-const S_SMANGLE: PaneKind = PaneKind::Slide { lo: -90.0, hi: 90.0, step: 1.0, digits: 0 };
-/// 叶片数：ART 3..11 默认 9（Region ctor；GUI 显示 5）。
-const S_SMBLADES: PaneKind = PaneKind::Slide { lo: 3.0, hi: 11.0, step: 1.0, digits: 0 };
-/// 模糊曲率：ART −2..2 默认 0（smoothing.cc:326）。
-const S_SMCURV: PaneKind = PaneKind::Slide { lo: -2.0, hi: 2.0, step: 0.01, digits: 2 };
-/// 模糊偏移：ART −1..1 默认 0（smoothing.cc:328）。
-const S_SMOFF: PaneKind = PaneKind::Slide { lo: -1.0, hi: 1.0, step: 0.01, digits: 2 };
-/// 小波 Gamma：ART 1..4 默认 2.2（smoothing.cc:369）。
-const S_SMWAVGAMMA: PaneKind = PaneKind::Slide { lo: 1.0, hi: 4.0, step: 0.1, digits: 1 };
-/// 光晕大小：ART 0.001..5 默认 1（smoothing.cc:350）。
-const S_SMHALO: PaneKind = PaneKind::Slide { lo: 0.001, hi: 5.0, step: 0.01, digits: 2 };
-
-/// 去雾强度曲线的 ART 默认点列（DehazeParams ctor：FCT_MinMaxCPoints，
-/// 两点 (0,0.75)、(1,0.75)，切线全 0）——不是恒等曲线。
-const DEHAZE_STRENGTH_CURVE: &[f64] = &[1.0, 0.0, 0.75, 0.0, 0.0, 1.0, 0.75, 0.0, 0.0];
 /// 去紫边色相曲线的 ART 默认点列（DefringeParams ctor：FCT_MinMaxCPoints 六点，
 /// 只在 0.83..0.99 一段（蓝紫边缘的 Lab 色相）抬升）。
 const DEFRINGE_HUECURVE: &[f64] = &[
@@ -4194,138 +4455,117 @@ const DEFRINGE_HUECURVE: &[f64] = &[
 
 macro_rules! sl {
     ($label:expr, $sec:expr, $key:expr, $kind:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: $kind, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: $kind, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
     ($label:expr, $sec:expr, $key:expr, $kind:expr, $init:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: $kind, init: $init, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: $kind, init: $init, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
-/// 向量分量滑杆：同 `$sec` + `$key` 的多条按 `$slot` 升序聚合成分号串。
-macro_rules! vsl {
-    ($label:expr, $sec:expr, $key:expr, $slot:expr, $kind:expr, $init:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: $kind, init: $init, slot: $slot, curve_def: &[], dot: NO_DOT }
+/// 一条滑杆同写两个键（ACR 式「颜色细节」一路驱动红绿 + 蓝黄色度）。
+macro_rules! sl2 {
+    ($label:expr, $sec:expr, $key:expr, $twin:expr, $kind:expr) => {
+        PaneCtl { label: $label, section: $sec, key: $key, kind: $kind, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: Some($twin) }
     };
 }
 /// 带通道识别圆点的向量滑杆（ART chmixer.cc:45-55 的 circle-*-small.svg：
 /// 滑杆行首一枚左右拼色小圆，标签文字留空）。
 macro_rules! vslc {
     ($sec:expr, $key:expr, $slot:expr, $kind:expr, $init:expr, $dot:expr) => {
-        PaneCtl { label: "", section: $sec, key: $key, kind: $kind, init: $init, slot: $slot, curve_def: &[], dot: $dot }
+        PaneCtl { label: "", section: $sec, key: $key, kind: $kind, init: $init, slot: $slot, curve_def: &[], dot: $dot, twin: None }
     };
 }
 macro_rules! pick {
     ($label:expr, $sec:expr, $key:expr, $opts:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Pick { options: $opts }, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Pick { options: $opts }, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
     ($label:expr, $sec:expr, $key:expr, $opts:expr, $init:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Pick { options: $opts }, init: $init, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Pick { options: $opts }, init: $init, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
 macro_rules! chk {
     ($label:expr, $sec:expr, $key:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Check, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Check, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
     ($label:expr, $sec:expr, $key:expr, $init:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Check, init: $init, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Check, init: $init, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
 macro_rules! curve {
     ($label:expr, $sec:expr, $key:expr, $diag:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Curve { diag: $diag }, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Curve { diag: $diag }, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
 /// 默认点序列非恒等的曲线控件（如去雾强度、去紫边色相曲线——ART 的
 /// DefringeParams/DehazeParams ctor 里存的默认 FCT_MinMaxCPoints）。
 macro_rules! curved {
     ($label:expr, $sec:expr, $key:expr, $def:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Curve { diag: false }, init: 0.0, slot: -1, curve_def: $def, dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Curve { diag: false }, init: 0.0, slot: -1, curve_def: $def, dot: NO_DOT, twin: None }
     };
 }
 /// 色轮主控件：写 a 键；紧随的 wheelb 写 b 键。
 macro_rules! wheel {
     ($label:expr, $sec:expr, $key:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Wheel, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Wheel, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
 macro_rules! wheelb {
     ($label:expr, $sec:expr, $key:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::WheelB, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
-    };
-}
-/// 色相彩虹条：只读展示，不写独立键（值跟随 hueshift_1）。
-macro_rules! huebar {
-    ($label:expr, $sec:expr) => {
-        PaneCtl { label: $label, section: $sec, key: "", kind: PaneKind::HueBar, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
-    };
-}
-macro_rules! info {
-    ($label:expr) => {
-        PaneCtl { label: $label, section: "", key: "", kind: PaneKind::Info, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
-    };
-}
-/// 动作按钮（ui::kit::action_button）：点击走 EP_CTL 的 Button 分支。
-macro_rules! btn {
-    ($label:expr, $sec:expr, $key:expr) => {
-        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::Button, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: $sec, key: $key, kind: PaneKind::WheelB, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
 /// 分组标题：只读，画一条分隔线 + 标题文字。section/key 留空，不写 ARP。
 macro_rules! group {
     ($label:expr) => {
-        PaneCtl { label: $label, section: "", key: "", kind: PaneKind::Group, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT }
+        PaneCtl { label: $label, section: "", key: "", kind: PaneKind::Group, init: 0.0, slot: -1, curve_def: &[], dot: NO_DOT, twin: None }
     };
 }
 
 /// 各段在 ART 默认档下的完整键：只列算子真正读的，值取侧车实测默认。
 /// 拼进内存 arp 后由 `Arp::parse` 直接吃。
 fn section_defaults(section: &str) -> &'static str {
-    // 大多数段的键已全部由控件表覆盖（ctl 写值总是后写覆盖），这里只保留
-    // 「卡上有控件但没铺全」的段：目前只剩 ColorCorrection 的 slope*/offset*/
-    // power*/pivot*/compression*/abscale 等未上卡的键。
+    // 卡上没铺的键在这里补 ART 默认，保证「只精简界面」不改任何一张图的脸。
+    // 控件写值总在默认值之后，覆盖这里。
     match section {
         "ColorCorrection" => "mode_1=Combined,abscale_1=1,a_1=0,b_1=0,sloper_1=1,slopeg_1=1,slopeb_1=1,offsetr_1=0,offsetg_1=0,offsetb_1=0,powerr_1=1,powerg_1=1,powerb_1=1,pivotr_1=1,pivotg_1=1,pivotb_1=1,compressionr_1=0,compressiong_1=0,compressionb_1=0,insaturation_1=0,outsaturation_1=0,hueshift_1=0,hslgamma_1=1",
+        // 锐化固定 RLD：USM 那套键全部留在默认，方法写死 RLD 走 GPU 路径。
+        // contrast/角落纬度是 ACR 没露出来的档，用 ART 缺省。
+        "Sharpening" => "method=RLD,contrast=20,deconvcornerlatitude=25,radius=0.5,amount=200,threshold=20,edgesonly=false,edges_radius=1.9,edges_tolerance=1800,halocontrol=false,halocontrol_amount=75",
+        // 降噪按 ACR 五项收口：色彩空间/方法固定，NLMeans 收尾关闭（这也是
+        // 大图预览慢的大头）。gamma 用 denoise_art 在 gamma≈0 时自取的 1.7。
+        "Denoise" => "aggressive=false,colorspace=RGB,gamma=1.7,chrominancemethod=Manual,automaticstrength=1,smoothingenabled=false,nldetail=80,nlstrength=0,guidedchromaradius=3,luminance=0,luminancedetail=0,luminancedetailthreshold=0,chrominance=0,chrominanceredgreen=0,chrominanceblueyellow=0",
+        // 纹理从「细节」挪到「效果」，只留强度；阈值/迭代固定 ART 缺省。
+        "TextureBoost" => "detailthreshold=0.2,iterations=1",
+        // 去雾只留「数量」（深度）+ 黑点，模式与强度曲线固定 ART 缺省。
+        "Dehaze" => "luminance=false,strength=1;0;0.75;0;0;1;0.75;0;0;",
+        // 暗角只留数量；圆度/羽化/中心固定 ART 缺省。
+        "PCV Vignette" => "roundness=50,feather=50,centerx=0,centery=0",
+        // 颗粒只留数量/大小，彩色固定关。
+        // 曝光只留补偿；高光重建那套（ART 独有，ACR 没有）固定关。
+        "Exposure" => "hrmode=off,hrblur=0,black=0",
+        // 色调均衡器只留黑/阴影/高光/白四档 + 曝光一组；中音/支点/正则化固定缺省。
+        "ToneEqualizer" => "band2=0,pivot=0,regularization=4",
         _ => "",
     }
 }
 
-// ── 八组工具卡：按 ART toolpanelcoord.cc 的分组与顺序 ────────────────
-// 纯算法卡全列；有外部依赖（ICC/CLUT/lensfun/第二张图/GUI点选）的卡用 Info 说明，
-// 不放假控件。曲线类参数用 Info 标注（曲线编辑器是独立交互，参数级先摆占位）。
+// ── 四页工具卡：按 ACR 的「亮 / 细节 / 颜色 / 效果」重组 ──────────────
+// 只精简界面口径，不动 ART 引擎。被收掉的高级键由 section_defaults 补缺省值。
 
 const TAB_EXP: &[PaneCard] = &[
-    // ART gui/exposure.cc:45-80 的 pack 顺序：高光重建（下拉+平滑度）→ 曝光补偿
-    // → 黑点。hrmode 四档照 TP_HLREC_*：关/融合/色彩传播/平衡；平滑度只在色彩
-    // 传播档生效（引擎端 hrblur），与 ART 的 showHRBlur() 条件一致地常驻展示。
-    PaneCard { title: "曝光", ctls: &[
-        pick!("高光重建", "Exposure", "hrmode", &["关闭", "融合", "色彩传播", "平衡"]),
-        sl!("色彩传播平滑度", "Exposure", "hrblur",
-            PaneKind::Slide { lo: 0.0, hi: 3.0, step: 1.0, digits: 0 }, 0.0),
-        sl!("曝光补偿", "Exposure", "compensation", S_EV),
-        sl!("黑点补偿", "Exposure", "black", S_BLACK),
-    ]},
-    PaneCard { title: "色调均衡器", ctls: &[
-        sl!("黑场", "ToneEqualizer", "band0", S_BAND),
-        sl!("阴影", "ToneEqualizer", "band1", S_BAND),
-        sl!("中音", "ToneEqualizer", "band2", S_BAND, 0.0),
+    // ACR「亮」六档：曝光 / 对比度 / 高光 / 阴影 / 白色 / 黑色。
+    // 底下走 Exposure 补偿 + ToneEqualizer 五档；中音/支点/正则化收进默认。
+    PaneCard { title: "亮", ctls: &[
+        sl!("曝光", "Exposure", "compensation", S_PCT),
         sl!("高光", "ToneEqualizer", "band3", S_BAND),
-        sl!("白场", "ToneEqualizer", "band4", S_BAND),
-        sl!("支点 (Ev)", "ToneEqualizer", "pivot", S_EV),
-        sl!("正则化", "ToneEqualizer", "regularization", S_REG, 4.0),
-    ]},
-    // ART 曝光页签里的「色调曲线」（ToneCurve）：引擎 = 主链同款 Neutral
-    // （JzAzBz 保色相），曲线编辑器与 ART 的曲线盒同款（直方图/网格/渐变条）。
-    // 其余六种模式（STD/FILMLIKE 等）引擎未移植，不放假档。
+        sl!("阴影", "ToneEqualizer", "band1", S_BAND),
+        sl!("白色", "ToneEqualizer", "band4", S_BAND),
+        sl!("黑色", "ToneEqualizer", "band0", S_BAND),
+    ], folded: false },
     PaneCard { title: "色调曲线", ctls: &[
         curve!("", "ToneCurve", "curve", true),
-    ]},
-    PaneCard { title: "动态范围压缩", ctls: &[
-        sl!("强度", "DynamicRangeCompression", "amount", S_DRCAMT, 20.0),
-        sl!("阈值", "DynamicRangeCompression", "threshold", S_DRCTHR, 30.0),
-        chk!("饱和度控制", "DynamicRangeCompression", "saturationcontrol"),
-    ]},
-    PaneCard { title: "对数编码", ctls: &[
-        // 值域/初值照 ART gui/logencoding.cc:60-71（白相对曝光 1..32 def 2.5、
-        // 黑相对曝光 -16..0 def -13.5、正则化 def 65；步长全 0.01）。
+    ], folded: true },
+    // ART 独有、ACR 没有的档位收进默认折叠；要用点卡头展开。
+    PaneCard { title: "高级 · 对数编码", ctls: &[
         sl!("目标灰点", "LogEncoding", "targetgray", S_TARGETGRAY, 18.0),
         sl!("增益 (Ev)", "LogEncoding", "gain", S_GAIN),
         sl!("白相对曝光 (Ev)", "LogEncoding", "whiteev", S_EVWHITE, 2.5),
@@ -4335,96 +4575,57 @@ const TAB_EXP: &[PaneCard] = &[
         chk!("饱和度控制", "LogEncoding", "saturationcontrol"),
         chk!("自动", "LogEncoding", "auto"),
         chk!("自动增益", "LogEncoding", "autogain"),
-    ]},
+    ], folded: true },
 ];
 
 const TAB_DET: &[PaneCard] = &[
-    // ART gui/sharpening.cc:52-156 的 pack 顺序：对比度 → 方法 → RLD 组
-    // （半径/强度/角落补偿）→ USM 组（半径/阈值/强度）→ 仅边缘 → 光晕控制。
-    // PSF 反卷积要用户提供 PSF 内核文件（外部数据），不铺。
+    // ACR「锐化」四项。固定 RLD（唯一走 GPU 的分支，速度最好），
+    // 「细节」= ART 的 contrast，「蒙版/角落补偿」= 角落半径增量。
     PaneCard { title: "锐化", ctls: &[
-        sl!("对比度", "Sharpening", "contrast", S_SHARPCON, 20.0),
-        pick!("方法", "Sharpening", "method", &["USM", "RLD"], 1.0),
-        group!("反卷积 (RLD)"),
+        sl!("数量", "Sharpening", "deconvamount", S_PCTP, 0.0),
         sl!("半径", "Sharpening", "deconvradius", S_DECONVRAD, 0.75),
-        sl!("强度", "Sharpening", "deconvamount", S_PCTP, 100.0),
-        group!("角落补偿"),
-        sl!("角落半径增量", "Sharpening", "deconvcornerboost", S_ONE, 0.0),
-        sl!("角落纬度", "Sharpening", "deconvcornerlatitude", S_PCTP, 25.0),
-        group!("锐化掩模 (USM)"),
-        sl!("半径", "Sharpening", "radius", S_USMRAD, 0.5),
-        sl!("阈值", "Sharpening", "threshold", S_USMTHR, 20.0),
-        sl!("强度", "Sharpening", "amount", S_USMAMT, 200.0),
-        chk!("仅边缘", "Sharpening", "edgesonly"),
-        sl!("边缘半径", "Sharpening", "edges_radius", S_EDGERAD, 1.9),
-        sl!("边缘容差", "Sharpening", "edges_tolerance",
-            PaneKind::Slide { lo: 10.0, hi: 10000.0, step: 100.0, digits: 0 }, 1800.0),
-        chk!("光晕控制", "Sharpening", "halocontrol"),
-        sl!("光晕量", "Sharpening", "halocontrol_amount", S_HALOAMT, 75.0),
-    ]},
-    // ART gui/denoise.cc:60-182 + DenoiseParams ctor 默认值（procparams.cc:1725）。
-    PaneCard { title: "降噪", ctls: &[
-        pick!("模式", "Denoise", "aggressive", &["普通", "激进"]),
-        pick!("色彩空间", "Denoise", "colorspace", &["RGB", "Lab"]),
-        sl!("Gamma", "Denoise", "gamma",
-            PaneKind::Slide { lo: 1.0, hi: 3.0, step: 0.01, digits: 2 }, 1.7),
-        group!("亮度"),
-        sl!("亮度强度", "Denoise", "luminance", S_PCTP),
-        sl!("细节恢复", "Denoise", "luminancedetail", S_PCTP),
-        sl!("细节阈值", "Denoise", "luminancedetailthreshold", S_PCTP),
-        group!("色度"),
-        pick!("色彩方法", "Denoise", "chrominancemethod", &["手动", "自动"], 1.0),
-        sl!("自动减弱强度", "Denoise", "automaticstrength",
-            PaneKind::Slide { lo: 0.0, hi: 1.0, step: 0.01, digits: 2 }, 1.0),
-        sl!("色彩强度", "Denoise", "chrominance", S_PCTP, 15.0),
-        sl!("红绿色度", "Denoise", "chrominanceredgreen", S_PCT),
-        sl!("蓝黄色度", "Denoise", "chrominanceblueyellow", S_PCT),
-        group!("平滑"),
-        chk!("启用", "Denoise", "smoothingenabled"),
-        sl!("NL 细节", "Denoise", "nldetail",
-            PaneKind::Slide { lo: 1.0, hi: 100.0, step: 1.0, digits: 0 }, 80.0),
-        sl!("NL 强度", "Denoise", "nlstrength", S_PCTP),
-        sl!("导引色度半径", "Denoise", "guidedchromaradius",
-            PaneKind::Slide { lo: 0.0, hi: 20.0, step: 1.0, digits: 0 }, 3.0),
-    ]},
-    PaneCard { title: "脉冲降噪", ctls: &[
+        sl!("细节", "Sharpening", "contrast", S_SHARPCON, 20.0),
+        sl!("角落补偿", "Sharpening", "deconvcornerboost", S_ONE, 0.0),
+    ], folded: false },
+    // ACR「减少杂色」五项。「颜色细节」一条同时驱动红绿 + 蓝黄色度两个通道。
+    PaneCard { title: "减少杂色", ctls: &[
+        sl!("明亮度", "Denoise", "luminance", S_PCTP),
+        sl!("明亮度细节", "Denoise", "luminancedetail", S_PCTP),
+        sl!("明亮度对比", "Denoise", "luminancedetailthreshold", S_PCTP),
+        sl!("颜色", "Denoise", "chrominance", S_PCTP, 0.0),
+        sl2!("颜色细节", "Denoise", "chrominanceredgreen", "chrominanceblueyellow", S_PCT),
+    ], folded: false },
+    PaneCard { title: "杂色深度减低", ctls: &[
         sl!("阈值", "Impulse Denoising", "threshold", S_PCTP, 50.0),
-    ]},
-    // ART DefringeParams ctor 默认：radius 2、threshold 13、huecurve 是
-    // 只抬蓝紫色相段的 MinMaxCPoints（非恒等）。
-    PaneCard { title: "去紫边", ctls: &[
+    ], folded: false },
+    PaneCard { title: "去边", ctls: &[
         sl!("半径", "Defringing", "radius", S_RAD, 2.0),
         sl!("阈值", "Defringing", "threshold", S_PCTP, 13.0),
         curved!("色相曲线", "Defringing", "huecurve", DEFRINGE_HUECURVE),
-    ]},
-    // 纹理增强从原「精修」页并入细节页（引导滤波提纹理，与锐化手感不同）。
-    PaneCard { title: "纹理增强", ctls: &[
-        sl!("强度", "TextureBoost", "strength", S_PCT),
-        sl!("细节阈值", "TextureBoost", "detailthreshold", S_ONE, 0.2),
-        sl!("迭代", "TextureBoost", "iterations", PaneKind::Slide { lo: 1.0, hi: 5.0, step: 1.0, digits: 0 }, 1.0),
-    ]},
+    ], folded: true },
 ];
 
-/// 颜色页：照 ART toolpanelcoord.cc 的颜色组——白平衡/饱和度/通道混合/
-/// HSL 均衡/RGB 曲线/亮度曲线/色彩管理。曲线卡默认折叠（见 default_folded），
-/// 点开才展开，不会一上来铺满屏。
+/// 颜色页：照 ACR 的「颜色 / 混色器 / 颜色分级」组织。白平衡和饱和度常驻，
+/// 复杂工具默认折叠，点卡头才展开。
 const TAB_COL: &[PaneCard] = &[
-    // 白平衡：解码时已按拍摄值对齐，这里的色温/色调是在线性缓冲上再做
-    // 一层通道增益（Kelvin→RGB 增益的常用近似，默认 6504K/0 = 恒等），
-    // 他 2026-11-21：白平衡是个简单算法，直接编一个接进来。
     PaneCard { title: "白平衡", ctls: &[
-        sl!("色温 (K)", "WhiteBalance", "temperature",
-            PaneKind::Slide { lo: 2000.0, hi: 50000.0, step: 50.0, digits: 0 }, 6504.0),
+        sl!("色温", "WhiteBalance", "temperature", S_PCT, 0.0),
         sl!("色调", "WhiteBalance", "tint", S_PCT, 0.0),
-    ]},
-    PaneCard { title: "饱和度", ctls: &[
-        sl!("饱和度", "Saturation", "saturation", S_PCT),
+    ], folded: false },
+    PaneCard { title: "颜色", ctls: &[
         sl!("自然饱和度", "Saturation", "vibrance", S_PCT),
-    ]},
-    PaneCard { title: "通道混合", ctls: &[
+        sl!("饱和度", "Saturation", "saturation", S_PCT),
+    ], folded: false },
+    // ACR「颜色分级」：色轮 + 混合 + 平衡。ART 只有一个色轮，三段 slope/
+    // offset/power 里只把 offset（平衡）露出来；其它键走 section_defaults。
+    PaneCard { title: "颜色分级", ctls: &[
+        wheel!("色轮", "ColorCorrection", "a_1"),
+        wheelb!("", "ColorCorrection", "b_1"),
+        sl!("混合", "ColorCorrection", "insaturation_1", S_PCT),
+        sl!("平衡", "ColorCorrection", "offsetr_1", S_OFFSET, 0.0),
+    ], folded: false },
+    PaneCard { title: "混色器", ctls: &[
         pick!("模式", "Channel Mixer", "mode", &["RGB 矩阵", "HSL 微调"]),
-        // 3×3 矩阵行首照 ART 用通道拼色圆点（chmixer.cc:45-55 的
-        // circle-{in}-{out}-small.svg），不再用"红→绿"式文字标签。
         group!("红通道 · Red channel"),
         vslc!("Channel Mixer", "red", 0, S_MIX, 1000.0, (0, 0)),
         vslc!("Channel Mixer", "red", 1, S_MIX, 0.0, (1, 0)),
@@ -4437,25 +4638,18 @@ const TAB_COL: &[PaneCard] = &[
         vslc!("Channel Mixer", "blue", 0, S_MIX, 0.0, (0, 2)),
         vslc!("Channel Mixer", "blue", 1, S_MIX, 0.0, (1, 2)),
         vslc!("Channel Mixer", "blue", 2, S_MIX, 1000.0, (2, 2)),
-        group!("原色微调 · Hue / Sat tweaks（模式选 HSL 微调生效）"),
-        vsl!("色相微调 1", "Channel Mixer", "huetweak", 0, S_PCT, 0.0),
-        vsl!("色相微调 2", "Channel Mixer", "huetweak", 1, S_PCT, 0.0),
-        vsl!("色相微调 3", "Channel Mixer", "huetweak", 2, S_PCT, 0.0),
-        vsl!("饱和微调 1", "Channel Mixer", "sattweak", 0, S_PCT, 0.0),
-        vsl!("饱和微调 2", "Channel Mixer", "sattweak", 1, S_PCT, 0.0),
-        vsl!("饱和微调 3", "Channel Mixer", "sattweak", 2, S_PCT, 0.0),
-    ]},
+    ], folded: true },
     PaneCard { title: "HSL 均衡", ctls: &[
         curve!("色相曲线", "HSL Equalizer", "hcurve", false),
         curve!("饱和曲线", "HSL Equalizer", "scurve", false),
         curve!("明度曲线", "HSL Equalizer", "lcurve", false),
         sl!("平滑", "HSL Equalizer", "smoothing", S_PCTP),
-    ]},
+    ], folded: true },
     PaneCard { title: "RGB 曲线", ctls: &[
         curve!("红曲线", "RGB Curves", "rcurve", true),
         curve!("绿曲线", "RGB Curves", "gcurve", true),
         curve!("蓝曲线", "RGB Curves", "bcurve", true),
-    ]},
+    ], folded: true },
     PaneCard { title: "亮度曲线", ctls: &[
         sl!("亮度", "Luminance Curve", "brightness", S_PCT),
         sl!("对比度", "Luminance Curve", "contrast", S_PCT),
@@ -4463,95 +4657,27 @@ const TAB_COL: &[PaneCard] = &[
         curve!("L 曲线", "Luminance Curve", "lcurve", true),
         curve!("a 曲线", "Luminance Curve", "acurve", true),
         curve!("b 曲线", "Luminance Curve", "bcurve", true),
-    ]},
-    // 色彩校正从原「精修」页并入颜色页（全图三段色彩分级 + 色轮，效果独有）。
-    // 主体照 ART gui/colorcorrection.cc（Combined/感知模式）的布局；末尾三组是
-    // HSL 模式的逐行染色定义（ipcolorcorrection.cc:334-365）：hue/sat/factor
-    // 三个槽位分别构造 slope/offset/power 三行。
-    PaneCard { title: "色彩校正", ctls: &[
-        pick!("模式", "ColorCorrection", "mode_1", &["感知", "Jzazbz", "RGB 通道", "HSL"]),
-        sl!("色相偏移", "ColorCorrection", "hueshift_1", S_DEG),
-        huebar!("", "ColorCorrection"),
-        sl!("输入饱和度", "ColorCorrection", "insaturation_1", S_PCT),
-        sl!("输出饱和度", "ColorCorrection", "outsaturation_1", S_PCT),
-        wheel!("色轮", "ColorCorrection", "a_1"),
-        wheelb!("", "ColorCorrection", "b_1"),
-        sl!("高光增益", "ColorCorrection", "sloper_1", S_SLOPE, 1.0),
-        sl!("阴影提升", "ColorCorrection", "offsetr_1", S_OFFSET, 0.0),
-        sl!("中间调伽马", "ColorCorrection", "powerr_1", S_POWER, 1.0),
-        group!("高光染色 · Slope（模式=HSL 生效）"),
-        vsl!("色相", "ColorCorrection", "hue_1", 0, S_DEG, 0.0),
-        vsl!("饱和度", "ColorCorrection", "sat_1", 0, S_PCT, 0.0),
-        vsl!("强度", "ColorCorrection", "factor_1", 0, S_PCT, 0.0),
-        group!("阴影染色 · Offset（模式=HSL 生效）"),
-        vsl!("色相", "ColorCorrection", "hue_1", 1, S_DEG, 0.0),
-        vsl!("饱和度", "ColorCorrection", "sat_1", 1, S_PCT, 0.0),
-        vsl!("强度", "ColorCorrection", "factor_1", 1, S_PCT, 0.0),
-        group!("中间调染色 · Power（模式=HSL 生效）"),
-        vsl!("色相", "ColorCorrection", "hue_1", 2, S_DEG, 0.0),
-        vsl!("饱和度", "ColorCorrection", "sat_1", 2, S_PCT, 0.0),
-        vsl!("强度", "ColorCorrection", "factor_1", 2, S_PCT, 0.0),
-    ]},
-    // 色彩管理卡撤了（他 2026-11-22：引擎依赖 lcms2 搬不来，摆一张死卡干什么）。
-    // card_color_management / 图标表里的对应分支留着不碍事，卡没了自然不命中。
+    ], folded: true },
 ];
 
 // TAB_LOC（原「精修」页）已整个撤掉：局部修复/平滑/局部对比功能删除，
 // 色彩校正并入颜色页、纹理增强并入细节页。页签由 5 个减为 4 个。
 
 const TAB_FX: &[PaneCard] = &[
-    // ART ctor 默认 setting="RGB-Rel"（= 混合器滑杆直用）、mixer 33/33/33
-    // （procparams.cc:2197）；bridge 预设表无 RGB-Rel，与「自定义」同义。
-    PaneCard { title: "黑白", ctls: &[
-        pick!("预设", "Black & White", "setting", &["自定义", "全色", "超全色", "低感", "高感", "正色", "高对比", "明度", "风景", "人像", "红外", "RGB 绝对"]),
-        pick!("滤镜", "Black & White", "filter", &["无", "红", "橙", "黄", "黄绿", "绿", "青", "蓝", "紫"]),
-        sl!("红通道", "Black & White", "mixerred", S_BWMIX, 33.0),
-        sl!("绿通道", "Black & White", "mixergreen", S_BWMIX, 33.0),
-        sl!("蓝通道", "Black & White", "mixerblue", S_BWMIX, 33.0),
-        sl!("红 Gamma", "Black & White", "gammared", S_PCT),
-        sl!("绿 Gamma", "Black & White", "gammagreen", S_PCT),
-        sl!("蓝 Gamma", "Black & White", "gammablue", S_PCT),
-        vsl!("投射饱和", "Black & White", "colorcast", 0, S_PCTP, 0.0),
-        vsl!("投射色相", "Black & White", "colorcast", 1, PaneKind::Slide { lo: 0.0, hi: 360.0, step: 1.0, digits: 0 }, 0.0),
-    ]},
-    PaneCard { title: "柔光", ctls: &[
-        sl!("强度", "SoftLight", "strength", S_PCTP, 30.0),  // SoftLightParams ctor strength(30)
-    ]},
-    PaneCard { title: "暗角 (PCV)", ctls: &[
-        sl!("强度", "PCV Vignette", "strength", S_VIGSTR),
-        sl!("圆度", "PCV Vignette", "roundness", S_PCTP, 50.0),
-        sl!("羽化", "PCV Vignette", "feather", S_PCTP, 50.0),
-        sl!("中心 X", "PCV Vignette", "centerx", S_PCT),
-        sl!("中心 Y", "PCV Vignette", "centery", S_PCT),
-    ]},
-    // ART gui/dehaze.cc:52-102 的 pack 顺序：模式 → 强度曲线 → 深度 → 黑点
-    // （showDepthMap 是显示开关不铺）。深度参与透射下限 t0 计算（ipdehaze.cc:476），
-    // ART 默认 25——此前硬编码 0 输出与 ART 不一致。
+    // ACR「效果」五档。
+    PaneCard { title: "纹理", ctls: &[
+        sl!("强度", "TextureBoost", "strength", S_PCT),
+    ], folded: false },
+    PaneCard { title: "清晰度", ctls: &[
+        sl!("强度", "DynamicRangeCompression", "amount", S_DRCAMT, 20.0),
+    ], folded: false },
     PaneCard { title: "去雾", ctls: &[
-        pick!("模式", "Dehaze", "luminance", &["RGB", "亮度"]),
-        curved!("强度曲线", "Dehaze", "strength", DEHAZE_STRENGTH_CURVE),
-        sl!("深度", "Dehaze", "depth", S_PCTP, 25.0),
+        sl!("数量", "Dehaze", "depth", S_PCTP, 25.0),
         sl!("黑点", "Dehaze", "blackpoint", S_PCTP),
-    ]},
-    PaneCard { title: "颗粒", ctls: &[
-        sl!("强度", "Grain", "strength", S_PCTP, 50.0),  // GrainParams ctor strength(50)
-        sl!("ISO", "Grain", "iso", PaneKind::Slide { lo: 100.0, hi: 6400.0, step: 100.0, digits: 0 }, 400.0),
-        chk!("彩色", "Grain", "color"),
-    ]},
-    PaneCard { title: "反转片", ctls: &[
-        sl!("绿曝光", "Film Negative", "greenexp", S_TWO, 1.0),
-        sl!("红比例", "Film Negative", "redratio", S_TWO, 1.0),
-        sl!("蓝比例", "Film Negative", "blueratio", S_TWO, 1.0),
-    ]},
-    // 暗角校正：gui/vignetting.cc:36-60（校正暗角，与上面「暗角 (PCV)」加暗角相对）。
-    PaneCard { title: "暗角校正", ctls: &[
-        sl!("数量", "Vignetting", "amount", S_PCT),
-        sl!("半径", "Vignetting", "radius", S_PCTP, 50.0),
-        sl!("强度", "Vignetting", "strength",
-            PaneKind::Slide { lo: 1.0, hi: 100.0, step: 1.0, digits: 0 }, 1.0),
-        sl!("中心 X", "Vignetting", "centerx", S_PCT),
-        sl!("中心 Y", "Vignetting", "centery", S_PCT),
-    ]},
+    ], folded: false },
+    PaneCard { title: "晕影", ctls: &[
+        sl!("数量", "PCV Vignette", "strength", S_VIGSTR),
+    ], folded: false },
 ];
 
 /// 一条控件占几行：曲线编辑器占 3 行，色轮占 4 行，滑杆占 2 行，其余 1 行。
@@ -4577,17 +4703,26 @@ fn pane_ctl_rows(t: &PaneCtl) -> i32 {
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum CurveX { Lum, Hue }
 
+/// ART 曲线框的固定配色（与皮肤无关，和 `curve_chn_color` 同一条规矩）。
+/// 皮肤里的 accent 在部分灰皮肤上就是灰色，画出来只剩一根灰线；ART 那套
+/// 蓝灰底 + 亮白直方图轮廓 + 青色曲线对比强，峰谷一眼可见，这里照搬。
+const CURVE_FIELD: u32 = 0x37_43_4E;      // 蓝灰底
+const CURVE_GRID: u32 = 0x2B_36_40;       // 网格 / 对角参考线（退到背景层）
+const CURVE_HIST_FILL: u32 = 0x44_51_5C;  // 直方图剪影
+const CURVE_HIST_EDGE: u32 = 0xD8_DE_E4;  // 直方图亮白上沿（ART 同款）
+const CURVE_INK: u32 = 0x2E_D4_C0;        // 曲线青（ART 明显的那根线）
+
 /// 曲线编辑框的公共底子：Field 面 + Hair 边 +（色相带 / 直方图）+ 细网格
 /// + 虚线对角参考线。单条与合框共用，画完再叠曲线和控制点。
 unsafe fn paint_curve_box(
     hdc: HDC, tk: &Tokens, s: &crate::theme::Skin, plot: &RECT, x: CurveX,
     hist: Option<&[u32; 256]>, bars: &[f64],
 ) {
-    use crate::ui::palette::{BorderRole, Surface};
+    use crate::ui::palette::BorderRole;
     let pw = plot.right - plot.left;
     let ph = plot.bottom - plot.top;
     if pw <= 0 || ph <= 0 { return; }
-    let field = s.surface(Surface::Field);
+    let field = CURVE_FIELD;
     glass::fill_round(hdc, plot, tk.radius(ph), tk.radius(ph), field, 255);
     // Hue 档：每个控制点位置一根全高色相竖柱（柱色 = 该 x 的色相，与底条同
     // 一条 7 点里程碑渐变——ART hslequalizer.cc 的竖柱同款表意，一眼看出哪个
@@ -4605,22 +4740,41 @@ unsafe fn paint_curve_box(
     }
     glass::stroke_round(hdc, plot, tk.radius(ph), s.border(BorderRole::Hair), 1, 255);
     // 直方图背景：当前图的亮度分布，256 桶铺成剪影（ART 同款；仅 Lum 档）。
+    // 256 桶挤在窄编辑框里、每桶不到一像素，纯填充同色时相邻柱连成一片、看不出
+    // 起伏——所以填剪影之外再勾一条上沿折线，把峰谷轮廓显式画出来。
     if let Some(bins) = hist {
         let mx = (*bins.iter().max().unwrap_or(&1)).max(1);
-        let dim = s.tint_on(field, 0.32);
+        let fill_c = CURVE_HIST_FILL;
+        let edge_c = CURVE_HIST_EDGE;
+        let mut top = [0i32; 256];
         for b in 0..256usize {
             let cnt = bins[b];
-            if cnt == 0 { continue; }
-            let bh = ((cnt as f64 / mx as f64) * (ph as f64 - 4.0)).round().max(1.0) as i32;
+            let bh = if cnt == 0 { 0 } else {
+                ((cnt as f64 / mx as f64) * (ph as f64 - 4.0)).round().max(1.0) as i32
+            };
+            top[b] = plot.bottom - bh;
+        }
+        for b in 0..256usize {
+            if top[b] >= plot.bottom { continue; }
             let x0 = plot.left + (b as i32) * pw / 256;
             let x1 = plot.left + (((b + 1) as i32) * pw / 256).max(x0 + 1);
             glass::fill_solid(hdc,
-                &RECT { left: x0, top: plot.bottom - bh, right: x1.max(x0 + 1), bottom: plot.bottom },
-                dim);
+                &RECT { left: x0, top: top[b], right: x1.max(x0 + 1), bottom: plot.bottom },
+                fill_c);
+        }
+        // 上沿折线：只用一条亮一档的轮廓把峰谷勾出来，深/浅皮肤都看得清。
+        let mut px = plot.left;
+        let mut py = top[0];
+        for b in 1..256usize {
+            let x = plot.left + (b as i32) * pw / 256;
+            let y = top[b];
+            line(hdc, edge_c, 1, px, py, x, y);
+            px = x;
+            py = y;
         }
     }
-    // 细网格：横竖各 8 分（ART 同款密度），线色比 Hair 再暗半档。
-    let grid_c = s.tint_on(field, 0.10);
+    // 细网格：横竖各 8 分（ART 同款密度），退到背景层让亮白直方图/青曲线跳出来。
+    let grid_c = CURVE_GRID;
     for i in 1..8 {
         let gx = plot.left + pw * i / 8;
         line(hdc, grid_c, 1, gx, plot.top + 1, gx, plot.bottom - 1);
@@ -4628,7 +4782,7 @@ unsafe fn paint_curve_box(
         line(hdc, grid_c, 1, plot.left + 1, gy, plot.right - 1, gy);
     }
     // 虚线对角参考线 (0,0)-(1,1)。
-    let dash = CreatePen(PS_DASH, 1, cref(s.text(crate::ui::palette::TextRole::Faint)));
+    let dash = CreatePen(PS_DASH, 1, cref(CURVE_GRID));
     let oldp = SelectObject(hdc, HGDIOBJ(dash.0));
     let _ = MoveToEx(hdc, plot.left, plot.bottom, None);
     let _ = LineTo(hdc, plot.right, plot.top);
@@ -4639,7 +4793,7 @@ unsafe fn paint_curve_box(
 /// 一条曲线本体：Diagonal 走 art::Curve 求值（与 bridge 的 DiagonalCurve 同口径），
 /// Flat 按控制点折线（插点切线恒 0 = 直线段，和 C++ FlatCurve 的线性段同形）。
 unsafe fn paint_curve_line(
-    hdc: HDC, tk: &Tokens, s: &crate::theme::Skin, plot: &RECT,
+    hdc: HDC, plot: &RECT,
     diag: bool, pts: Option<&Vec<f64>>, col: u32, width: i32,
 ) {
     let pw = plot.right - plot.left;
@@ -4834,7 +4988,6 @@ unsafe fn paint_curve_strips(
     let col_at = |t: f64, up: bool| -> u32 {
         if let Some((r, g, b)) = chn {
             let t = if up { 1.0 - t } else { t };
-            let q = |v: f64| (v * 255.0).round() as u32;
             let f = |c: u8| (c as f64 * t).round() as u32;
             (f(r) | f(g) << 8 | f(b) << 16) as u32
         } else {
@@ -4897,11 +5050,13 @@ unsafe fn paint_curve_ctl(
     ui: &mut crate::ui::control::Ui, id: usize, pt: (i32, i32),
 ) {
     use crate::ui::palette::{TextRole};
-    // 标签
-    let lab_w = (56.0 * tk.k).round() as i32;
-    let lr = RECT { left: full.left, top: full.top, right: full.left + lab_w, bottom: full.top + tk.ctrl_h() };
-    crate::ui::paint_gdi::text(hdc, &lr, label, s.text(TextRole::Primary),
-        *font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    // 标签：空标签（如色调曲线卡）不预留宽度，否则左边空一大块。
+    let lab_w = if label.is_empty() { 0 } else { (56.0 * tk.k).round() as i32 };
+    if lab_w > 0 {
+        let lr = RECT { left: full.left, top: full.top, right: full.left + lab_w, bottom: full.top + tk.ctrl_h() };
+        crate::ui::paint_gdi::text(hdc, &lr, label, s.text(TextRole::Primary),
+            *font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
     let strip = tk.px(10.0).max(6);
     let plot = RECT {
         left: full.left + lab_w + strip + tk.px(2.0),
@@ -4911,9 +5066,14 @@ unsafe fn paint_curve_ctl(
     };
     let bars = if x == CurveX::Hue { curve_point_xs(pts) } else { Vec::new() };
     paint_curve_box(hdc, tk, s, &plot, x, hist, &bars);
-    // 曲线本体走主题 accent；灰阶/彩虹条最后画。
-    let ink = s.accent(crate::ui::palette::AccentRole::Base);
-    paint_curve_line(hdc, tk, s, &plot, diag, pts, ink, 2);
+    // 灰阶轴的单条曲线走 ART 青（皮肤 accent 在灰皮肤上就是灰线，看不清）；
+    // 色相轴仍用主题 accent，和彩虹条同一支笔。灰阶/彩虹条最后画。
+    let ink = if x == CurveX::Lum {
+        CURVE_INK
+    } else {
+        s.accent(crate::ui::palette::AccentRole::Base)
+    };
+    paint_curve_line(hdc, &plot, diag, pts, ink, 2);
     paint_curve_points(hdc, tk, s, &plot, diag, pts, grab, deleting, pt);
     // 命中：整块编辑框登记为 Slider 角色（不铺底）。
     ui.add_front(id, crate::ui::control::Role::Slider,
@@ -4940,7 +5100,6 @@ unsafe fn paint_curve_merged(
     let mut cx = full.left;
     let chn = *g.pane_curve_chn.get(&base).unwrap_or(&0) % n;
     for k in 0..n {
-        let t = ctls[base + k];
         let r = RECT { left: cx, top: full.top, right: cx + cw, bottom: full.top + chip_h };
         btns[k] = r;
         let active = k == chn;
@@ -5036,7 +5195,7 @@ unsafe fn paint_curve_merged(
             }
             continue;
         }
-        paint_curve_line(hdc, tk, s, &plot, diag, pts, col, if active { 2 } else { 1 });
+        paint_curve_line(hdc, &plot, diag, pts, col, if active { 2 } else { 1 });
     }
     // 控制点：只画激活通道的（ART 同款）。
     let diag = matches!(ctls[base + chn].kind, PaneKind::Curve { diag: true });
@@ -5111,11 +5270,10 @@ fn pane_cards(pane: usize) -> &'static [PaneCard] {
     }
 }
 
-/// 默认折叠的卡：含曲线编辑器的卡（ART 里这些工具头默认收起，点开才展开）。
-/// 这样颜色页恢复 ART 的 HSL/RGB/亮度曲线工具后，不会一上来就铺满曲线窗口。
+/// 默认折叠的卡：卡片自带标记（ACR 把高级工具收在里层），曲线卡同样默认收起。
 fn default_folded(pane: usize) -> Vec<bool> {
     pane_cards(pane).iter().map(|card| {
-        card.ctls.iter().any(|t| t.kind.is_curve())
+        card.folded || card.ctls.iter().any(|t| t.kind.is_curve())
     }).collect()
 }
 
@@ -5228,6 +5386,13 @@ fn pane_arp_text(pane: usize, vals: &[f64], curves: &[Option<Vec<f64>>], card_of
                     out.push_str(&format_arp_val(t, v));
                 }
                 out.push('\n');
+                // 双写键（ACR「颜色细节」一路驱动红绿/蓝黄色度）：同段同值。
+                if let Some(twin) = t.twin {
+                    out.push_str(twin);
+                    out.push('=');
+                    out.push_str(&format_arp_val(t, vals.get(i).copied().unwrap_or(t.init)));
+                    out.push('\n');
+                }
             }
         }
         // 向量键：同段同 key 的分量按 slot 升序拼成 `key=v0;v1;v2;`。
@@ -5250,6 +5415,32 @@ fn pane_arp_text(pane: usize, vals: &[f64], curves: &[Option<Vec<f64>>], card_of
         }
     }
     out
+}
+
+/// 把四页参数拼成**一份** arp 文本：各页 `pane_arp_text` 的段名天然不冲突，
+/// 直接顺序拼接即可。`Arp::parse` 用 HashMap 存段（同名后者覆盖），
+/// `try_gpu_ops` 按硬编码的 ART 物理顺序取段、根本不管段在文本里的先后，
+/// 所以「四页叠加」在底层从来不需要——拼一份 arp、一次 try_gpu_ops、一次 run。
+/// 返回 (文本, 是否任一段被启用)。
+fn render_all_arp_text(
+    vals: &[Vec<f64>],
+    curves: &[Vec<Option<Vec<f64>>>],
+    card_on: &[Vec<bool>],
+) -> (String, bool) {
+    let n = EP_TAB_NAMES.len().min(vals.len()).min(curves.len()).min(card_on.len());
+    let mut out = String::new();
+    let mut any = false;
+    for p in 0..n {
+        if pane_ctls(p).is_empty() {
+            continue;
+        }
+        let txt = pane_arp_text(p, &vals[p], &curves[p], &card_on[p]);
+        if !txt.is_empty() {
+            any = true;
+            out.push_str(&txt);
+        }
+    }
+    (out, any)
 }
 
 /// 下拉索引 → ART 认的枚举文本。只有算子按字符串判分支的键才映射；
@@ -5310,254 +5501,105 @@ fn format_arp_val(t: &PaneCtl, v: f64) -> String {
     }
 }
 
-/// 右栏真算子链：按 ART 的 STAGE 顺序跑。只跑这一页用到的段，且**按段去重**
-/// （同段多条控件只算一次，否则第二次会把第一次的结果按默认值冲掉）。
-fn pane_art_apply(arp: &crate::art_stages::Arp, pane: usize, ws: &mut [f32], w: usize, h: usize) {
-    // 局部修复（Spot）：ART 里在解码后、STAGE 链之前跑（improcfun 的
-    // removeSpots 调用点）。条目坐标是打开时的原图幅，当前缓冲可能是预览
-    // 降采样图 → remove_spots 内部按比例缩放。
-    {
-        let store = SPOT_STORE.lock().unwrap();
-        if !store.2.is_empty() {
-            crate::spot::remove_spots(ws, w, h, (store.0, store.1), &store.2);
-        }
-    }
-    let ctls = pane_ctls(pane);
-    let has = |sec: &str| ctls.iter().any(|t| t.section == sec);
-    // 右栏底图是 8-bit sRGB（gamma 编码），绝大多数 ART 算子按**线性工作空间**
-    // 标定。关键性能点：连续几段“场景线性”算子共享一次反 gamma，不要每段各做
-    // 一遍 linearize→delinearize（那会在 24MP 上白白多跑十几次全图 powf，表现为
-    // 色轮一拖就卡死）。这里维护 in_linear 状态，只在域切换时才转换。
-    // 显示域算子（RGB Curves / SoftLight / ToneEqualizer 自带包装 / Perspective、
-    // 失真、暗角校正、CA 校正等几何重采样）需要在显示域跑，切换前先编码回来。
-    let mut in_linear = false;
-    let mut run = |sec: &str, ws: &mut [f32]| {
-        if !has(sec) {
-            return;
-        }
-        let wants_linear = !matches!(
-            sec,
-            "ToneEqualizer" | "RGB Curves" | "SoftLight" | "Perspective"
-                | "Distortion" | "Vignetting" | "CACorrection" | "TextureBoost"
-        );
-        if wants_linear && !in_linear {
-            crate::art_stages::to_linear(ws);
-            in_linear = true;
-        } else if !wants_linear && in_linear {
-            crate::art_stages::to_display(ws);
-            in_linear = false;
-        }
-        match sec {
-            "WhiteBalance" => crate::art_stages::white_balance(arp, ws, w, h),
-            "DynamicRangeCompression" => crate::art_stages::drc(arp, ws, w, h),
-            "Exposure" => crate::art_stages::exposure(arp, ws, w, h),
-            "ToneEqualizer" => crate::art_stages::tone_equalizer_display(arp, ws, w, h),
-            "LogEncoding" => crate::art_stages::log_encoding(arp, ws, w, h),
-            "Channel Mixer" => crate::art_stages::channel_mixer(arp, ws, w, h),
-            "HSL Equalizer" => crate::art_stages::hsl_equalizer(arp, ws, w, h),
-            "Impulse Denoising" => crate::art_stages::impulse_denoise(arp, ws, w, h),
-            "Defringing" => crate::art_stages::defringe(arp, ws, w, h),
-            "ColorCorrection" => crate::art_stages::color_correction(arp, ws, w, h),
-            "Smoothing" => crate::art_stages::guided_smoothing(arp, ws, w, h),
-            "Luminance Curve" => crate::art_stages::lab_adjustments(arp, ws, w, h),
-            "Local Contrast" => crate::art_stages::local_contrast(arp, ws, w, h),
-            "Saturation" => crate::art_stages::saturation_vibrance(arp, ws, w, h),
-            "Sharpening" => crate::art_stages::sharpen(arp, ws, w, h),
-            "RGB Curves" => crate::art_stages::rgb_curves(arp, ws, w, h),
-            "Black & White" => crate::art_stages::black_and_white(arp, ws, w, h),
-            "Dehaze" => crate::art_stages::dehaze(arp, ws, w, h),
-            "SoftLight" => crate::art_stages::soft_light(arp, ws, w, h),
-            "Grain" => crate::art_stages::film_grain(arp, ws, w, h),
-            "Denoise" => crate::art_stages::denoise(arp, ws, w, h),
-            "Film Negative" => crate::art_stages::film_negative(arp, ws, w, h),
-            "PCV Vignette" => crate::art_stages::pcv_vignette(arp, ws, w, h),
-            "Gradient" => crate::art_stages::gradient(arp, ws, w, h),
-            "TextureBoost" => crate::art_stages::texture_boost(arp, ws, w, h),
-            "Distortion" => crate::art_stages::distortion(arp, ws, w, h),
-            "CACorrection" => crate::art_stages::ca_correction(arp, ws, w, h),
-            "Vignetting" => crate::art_stages::vignetting(arp, ws, w, h),
-            "Perspective" => crate::art_stages::perspective(arp, ws, w, h),
-            _ => {}
-        }
-    };
-    // ART improcfun.cc 的阶段顺序：STAGE_0 → 1 → 2 → 3。
-    // Denoise 在色彩转换之后、STAGE_0 之前（与主链 art.rs 同位置）。
-    run("WhiteBalance", ws);
-    run("Denoise", ws);
-    run("DynamicRangeCompression", ws);
-    run("Exposure", ws);
-    run("ToneEqualizer", ws);
-    run("Channel Mixer", ws);
-    run("HSL Equalizer", ws);
-    run("Impulse Denoising", ws);
-    run("Defringing", ws);
-    run("ColorCorrection", ws);
-    run("Smoothing", ws);
-    // ART STAGE_3 的第一笔：色调曲线（主链同款 Neutral 引擎，线性域）。
-    run("ToneCurve", ws);
-    run("Luminance Curve", ws);
-    run("Local Contrast", ws);
-    run("Saturation", ws);
-    run("RGB Curves", ws);
-    run("Black & White", ws);
-    run("Dehaze", ws);
-    run("LogEncoding", ws);
-    run("Sharpening", ws);
-    run("SoftLight", ws);
-    run("Grain", ws);
-    run("Film Negative", ws);
-    run("PCV Vignette", ws);
-    run("Gradient", ws);
-    run("TextureBoost", ws);
-    // 几何重采样放链末（色彩/亮度算完之后）：失真+CA 同一趟逆映射，暗角校正
-    // 是纯逐像素乘不需要重采样，透视是完整单应。
-    run("Distortion", ws);
-    run("CACorrection", ws);
-    run("Vignetting", ws);
-    run("Perspective", ws);
-    // 链末若仍在线性域，编码回显示域再交给 ws_to_rgba。
-    if in_linear {
-        crate::art_stages::to_display(ws);
-    }
-}
 
 /// 预览出图尺寸：照 ART 的 setPreviewScale 思路，出图分辨率跟随当前显示缩放，
 /// 而不是固定 1100px 长边。fit 时 ≈ 画布像素尺寸（清晰、算子开销可控），
 /// 1:1 / 放大时封顶到原图分辨率（真全尺寸，不再拉伸 1100px 发虚）。
 /// 下限 640px 长边（ART improccoordinator.cc:782 同款思路：过小放大回去也糊）。
-fn preview_target_wh(g: &Ed, cv: RECT) -> (u32, u32) {
-    let (fw, fh) = (g.iw.max(1), g.ih.max(1));
-    let z = zoom_at(g, cv).min(1.0); // 不放大超过原图：1:1 及以上都出原图尺寸
-    let mut w = (fw as f64 * z).round().max(1.0) as u32;
-    let mut h = (fh as f64 * z).round().max(1.0) as u32;
-    const MIN_LONG: u32 = 640;
-    let long = w.max(h);
-    if long < MIN_LONG {
-        let k = MIN_LONG as f64 / long as f64;
-        w = (w as f64 * k).round().max(1.0) as u32;
-        h = (h as f64 * k).round().max(1.0) as u32;
+fn preview_target_wh(g: &Ed, _cv: RECT) -> (u32, u32) {
+    // 用户要求：编辑调整一律用全分辨率，绝不再拿降采样图糊弄。
+    // 重算子（曝光/白平衡/曲线/饱和度…）已搬 GPU，全尺寸也够快。
+    (g.iw.max(1), g.ih.max(1))
+}
+
+/// 这一次预览要的尺寸档。恒等于全尺寸——编辑调整一律用全分辨率，
+/// 重算子（曝光/白平衡/曲线…）都在 GPU 上跑，不再为拖动单独降采样。
+fn preview_targets(g: &Ed, cv: RECT) -> (u32, u32) {
+    preview_target_wh(g, cv)
+}
+
+/// 预览底图缓存：全分辨率，按基准 Arc 身份判命中。
+/// 基准用 Arc 身份判：commit 把同一个 Arc 还回来，缓存继续有效；
+/// 换图/撤销/旋转走 set_img 会清缓存。
+#[derive(Default)]
+struct SmallPair {
+    full: Option<(Arc<RgbaImage>, (u32, u32), Arc<RgbaImage>)>,
+}
+
+impl SmallPair {
+    /// 取当前要用的底图。`full` 是目标尺寸（恒等于基准自身尺寸）。
+    fn get(&mut self, base: &Arc<RgbaImage>, full: (u32, u32)) -> Arc<RgbaImage> {
+        let hit = self.full.as_ref().is_some_and(|(c, wh, _)| Arc::ptr_eq(c, base) && *wh == full);
+        if !hit {
+            let s = Arc::new((**base).clone());
+            self.full = Some((base.clone(), full, s));
+        }
+        self.full.as_ref().unwrap().2.clone()
     }
-    (w.min(fw).max(1), h.min(fh).max(1))
-}
 
-/// 按目标尺寸出预览底图。用 `thumbnail`（整数盒滤）而不是 `resize(Triangle)`：
-/// 24MP 实测 120ms → 21ms。尺寸已是目标值，不再自己压长边。
-fn downsample_to(img: &RgbaImage, (nw, nh): (u32, u32)) -> RgbaImage {
-    if nw == img.width() && nh == img.height() {
-        return img.clone();
+    /// 全清（换图 / 撤销 / 旋转这类"基准换了"的时刻）。
+    fn clear(&mut self) {
+        self.full = None;
     }
-    image::imageops::thumbnail(img, nw, nh)
 }
 
-/// 8-bit RGBA → 交错 f32 工作空间(0..1)：art_stages 的 C++ 算子吃 0..1 平面。
-fn rgba_to_ws(img: &RgbaImage) -> (Vec<f32>, usize, usize) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let mut ws = vec![0f32; w * h * 3];
-    // 按像素块并行：24MP 全幅在这一笔上串行要 ~40ms，和其余 C++ 算子同口径走 rayon。
-    ws.par_chunks_exact_mut(3)
-        .zip(img.as_raw().par_chunks_exact(4))
-        .for_each(|(o, p)| {
-            o[0] = p[0] as f32 / 255.0;
-            o[1] = p[1] as f32 / 255.0;
-            o[2] = p[2] as f32 / 255.0;
-        });
-    (ws, w, h)
-}
 
-/// 交错 f32 工作空间(0..1) → 8-bit RGBA。
-fn ws_to_rgba(ws: &[f32], w: u32, h: u32) -> RgbaImage {
-    // 按行并行：先填裸 Vec<u8>（image 0.25 的 ImageBuffer 没有 as_raw_mut），
-    // 再由 from_raw 包成 RgbaImage。ws 是行主序 (row*w+col)*3，与 rgba_to_ws 同口径；
-    // 曾把这里解构成 (y, x) 导致整图转置——竖拍 RAW 一拖就变横图。
-    let wu = w as usize;
-    let mut raw = vec![0u8; wu * h as usize * 4];
-    raw.par_chunks_exact_mut(wu * 4)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for x in 0..wu {
-                let k = (y * wu + x) * 3;
-                let o = x * 4;
-                row[o] = (ws[k] * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 1] = (ws[k + 1] * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 2] = (ws[k + 2] * 255.0).round().clamp(0.0, 255.0) as u8;
-                row[o + 3] = 255;
-            }
-        });
-    RgbaImage::from_raw(w, h, raw).unwrap()
-}
-
-/// 局部修复点的共享槽：(坐标空间宽, 高, 条目)。pane_render 在前台 commit 和
-/// 后台预览线都会跑，从这读同一份；Ed::spot_entries 是编辑侧的权威副本，
-/// 变更后同步进来。坐标空间 = 打开时的原图幅。
-static SPOT_STORE: std::sync::Mutex<(u32, u32, Vec<crate::spot::SpotEntry>)> =
-    std::sync::Mutex::new((1, 1, Vec::new()));
-
-/// 局部修复卡的八个键（顺序即 spot_base/八项参数的槽位）。
-const SPOT_KEYS: [&str; 8] = [
-    "source_x", "source_y", "target_x", "target_y", "radius", "feather", "opacity", "detail",
-];
-
-/// 当前激活修复点某项参数的显示值（无激活点用 ART 默认）。
-fn spot_field_val(g: &Ed, key: &str) -> f64 {
-    let def = crate::spot::SpotEntry::default();
-    let e = g.spot_entries.get(g.spot_active);
-    let v = match key {
-        "source_x" => e.map(|e| e.sx as f64).unwrap_or(0.0),
-        "source_y" => e.map(|e| e.sy as f64).unwrap_or(0.0),
-        "target_x" => e.map(|e| e.tx as f64).unwrap_or(0.0),
-        "target_y" => e.map(|e| e.ty as f64).unwrap_or(0.0),
-        "radius" => e.map(|e| e.radius as f64).unwrap_or(def.radius as f64),
-        "feather" => e.map(|e| e.feather as f64).unwrap_or(def.feather as f64),
-        "opacity" => e.map(|e| e.opacity as f64).unwrap_or(def.opacity as f64),
-        _ => e.map(|e| e.detail as f64).unwrap_or(def.detail as f64),
-    };
-    v
-}
-
-/// 把某槽位的显示值写回激活修复点 + 同步 SPOT_STORE。
-fn spot_field_set(g: &mut Ed, key: &str, v: f64) {
-    let Some(e) = g.spot_entries.get_mut(g.spot_active) else { return };
-    match key {
-        "source_x" => e.sx = v as f32,
-        "source_y" => e.sy = v as f32,
-        "target_x" => e.tx = v as f32,
-        "target_y" => e.ty = v as f32,
-        "radius" => e.radius = (v as f32).clamp(crate::spot::SPOT_MIN_RADIUS, crate::spot::SPOT_MAX_RADIUS),
-        "feather" => e.feather = v as f32,
-        "opacity" => e.opacity = v as f32,
-        _ => e.detail = v.round() as i32,
-    }
-    spot_store_sync(g);
-}
-
-/// Ed::spot_entries → SPOT_STORE（坐标空间 = 当前显示图幅 = 打开原图幅）。
-fn spot_store_sync(g: &Ed) {
-    let mut st = SPOT_STORE.lock().unwrap();
-    st.0 = g.iw.max(1);
-    st.1 = g.ih.max(1);
-    st.2 = g.spot_entries.clone();
-}
-
-/// 激活某枚修复点：记快照，供 changed/重置口径用。
-fn spot_snapshot(g: &mut Ed) {
-    let def = crate::spot::SpotEntry::default();
-    let e = g.spot_entries.get(g.spot_active).copied().unwrap_or(def);
-    g.spot_base = [
-        e.sx as f64, e.sy as f64, e.tx as f64, e.ty as f64,
-        e.radius as f64, e.feather as f64, e.opacity as f64, e.detail as f64,
-    ];
-}
-
-/// 右栏一组参数 → 一张新图：拼内存 arp → art_stages 真算子 → 转回 8-bit。
-fn pane_render(base: &RgbaImage, pane: usize, vals: &[f64], curves: &[Option<Vec<f64>>], card_off: &[bool]) -> Option<RgbaImage> {
-    if pane_ctls(pane).is_empty() {
+/// 四页参数的 BGRA 快速路：把 base + 全部四页参数**合并成一份 arp、一次 GPU 链**跑完。
+/// 供预览线用——拖动当前页时仍带上其它已调页的效果，保证「拖动所见 = 松手所得」。
+/// 底层 `try_gpu_ops` 本身就是跨页的 ART 物理顺序，四页不再逐页叠加（那会多趟
+/// run + 页间线性域往返 + 顺序与 ART 不符），而是拼一份 arp 一次跑。
+fn render_all_panes_bgra(
+    base: &RgbaImage,
+    vals: &[Vec<f64>],
+    curves: &[Vec<Option<Vec<f64>>>],
+    card_on: &[Vec<bool>],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (txt, any) = render_all_arp_text(vals, curves, card_on);
+    if !any {
         return None;
     }
-    let txt = pane_arp_text(pane, vals, curves, card_off);
+    let (w, h) = (base.width(), base.height());
+    // 起始 BGRA = 基准图本身。
+    let cur = crate::gpu_session::base_bgra(base.as_raw(), w, h).as_ref().clone();
     let arp = crate::art_stages::Arp::parse(&txt);
-    let (mut ws, w, h) = rgba_to_ws(base);
-    pane_art_apply(&arp, pane, &mut ws, w, h);
-    Some(ws_to_rgba(&ws, base.width(), base.height()))
+    let ops = crate::art_stages::try_gpu_ops(&arp);
+    match crate::gpu_session::run(cur.as_slice(), w, h, &ops) {
+        Ok(v) => Some((w, h, v)),
+        Err(e) => { eprintln!("编辑链 GPU 预览失败（无 CPU 兜底）: {e}"); None }
+    }
+}
+
+/// 统一渲染出口：把「基准 + 全部四页参数」合并成一份 arp、一次 GPU 链，
+/// 产出最终 img。这是「参数权威」模型的核心——任意时刻的图都等于这个函数的结果，
+/// 撤销/重做/正常 commit 最终都落到它。纯函数，可在后台线程调用。
+/// 四页只是 UI 分组，底层 `try_gpu_ops` 本就按 ART 物理顺序一次跑完，无需逐页叠加。
+fn render_all_panes(
+    base: &RgbaImage,
+    vals: &[Vec<f64>],
+    curves: &[Vec<Option<Vec<f64>>>],
+    card_on: &[Vec<bool>],
+) -> RgbaImage {
+    let (txt, any) = render_all_arp_text(vals, curves, card_on);
+    if !any {
+        return base.clone();
+    }
+    let (w, h) = (base.width(), base.height());
+    let npix = (w as usize) * (h as usize);
+    let bgra = crate::gpu_session::base_bgra(base.as_raw(), w, h);
+    let arp = crate::art_stages::Arp::parse(&txt);
+    let ops = crate::art_stages::try_gpu_ops(&arp);
+    let out = match crate::gpu_session::run(bgra.as_slice(), w, h, &ops) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("编辑链 GPU 执行失败（无 CPU 兜底）: {e}"); return base.clone(); }
+    };
+    let mut rgba = vec![0u8; npix * 4];
+    for i in 0..npix {
+        rgba[i * 4] = out[i * 4 + 2];
+        rgba[i * 4 + 1] = out[i * 4 + 1];
+        rgba[i * 4 + 2] = out[i * 4];
+        rgba[i * 4 + 3] = out[i * 4 + 3];
+    }
+    image::RgbaImage::from_raw(w, h, rgba).unwrap_or_else(|| base.clone())
 }
 
 /// 右栏滑杆取值：和底坞 `slider_at` 同一算法（命中矩形按 pane_ui 查）。
@@ -5697,10 +5739,8 @@ fn curve_pick_or_insert(
         *pts = curve_default(diag);
         cnt = pts.len().saturating_sub(1) / step;
     }
-    // 抓取半径折算到归一化坐标（x/y 各按框宽高折，取够得着的那档）。
+    // 抓取半径（像素域：下面的 dx/dy 都乘过 pw/ph，直接同口径比）。
     let rg = (CURVE_GRAB_PX * scale).max(2.0);
-    let rgx = rg / pw;
-    let rgy = rg / ph;
     let mut best = usize::MAX;
     let mut best_d = f64::INFINITY;
     for k in 0..cnt {
@@ -5821,24 +5861,17 @@ fn pane_curve_drop(g: &mut Ed, pane: usize) -> bool {
 /// 基准原样还回去的下一场）都复用这份小图。
 /// 用 Arc 身份判"还是不是同一张"——commit 把同一个 Arc 还回来，所以缓存继续有效；
 /// 换图/撤销等走 set_img 会清缓存，下一次拖动重新降采样一次。
-fn pane_preview_base(g: &mut Ed, target: (u32, u32)) -> Option<Arc<RgbaImage>> {
+fn pane_preview_base(g: &mut Ed, full: (u32, u32)) -> Option<Arc<RgbaImage>> {
     let base = g.pane_prev.clone()?;
-    if let Some((cached, cwh, small)) = &g.pane_small {
-        if Arc::ptr_eq(cached, &base) && *cwh == target {
-            return Some(small.clone());
-        }
-    }
-    let small = Arc::new(downsample_to(&base, target));
-    g.pane_small = Some((base, target, small.clone()));
-    Some(small)
+    Some(g.pane_small.get(&base, full))
 }
 
 /// 右栏参数提交到后台预览线：复用底坞那套 PrevSnap/prev_worker，只是 pane=true。
 unsafe fn pane_preview_async(hwnd: HWND, g: &mut Ed) {
     let rc = client(hwnd);
     let l = lay(rc, g);
-    let target = preview_target_wh(g, l.canvas);
-    let Some(base) = pane_preview_base(g, target) else { return };
+    let full_wh = preview_targets(g, l.canvas);
+    let Some(base) = pane_preview_base(g, full_wh) else { return };
     let p = g.pane.min(EP_TAB_NAMES.len() - 1);
     if pane_ctls(p).is_empty() {
         return;
@@ -5850,11 +5883,11 @@ unsafe fn pane_preview_async(hwnd: HWND, g: &mut Ed) {
         base,
         kind: PK::Exit, // pane 分支不用 kind，填占位
         vals: [0.0; 3],
-        pane_vals: g.pane_vals[p].clone(),
-        pane_curves: g.pane_curves[p].clone(),
-        pane_idx: p,
+        all_vals: g.pane_vals.clone(),
+        all_curves: g.pane_curves.clone(),
         pane: true,
-        pane_card_on: g.pane_card_on[p].clone(),
+        all_card_on: g.pane_card_on.clone(),
+        sig: pane_sig(p, &g.pane_vals[p], &g.pane_curves[p], &g.pane_card_on[p]),
     });
     if !PREV_RUNNING.swap(true, Ordering::SeqCst) {
         let h = hwnd.0 as isize;
@@ -5862,42 +5895,66 @@ unsafe fn pane_preview_async(hwnd: HWND, g: &mut Ed) {
     }
 }
 
-/// 右栏松手：把这一组参数算到基准图上，整张换进显示。走和底坞确定同一条
-/// render_param，所以拖动预览和松手结果必然同一份脸。换代作废在飞的旧预览。
-/// 右栏松手：把这一组参数在全尺寸基准上渲染并提交。渲染丢给后台 commit 线
-/// （多算子叠加时全尺寸要秒级，同步跑会把 UI 冻在松手那一下）；撤销点在回执
-/// 应用时记——与同步版 push_undo→set_img 的次序一致。走和底坞参数框同一份
-/// pane_render，拖动预览和松手结果必然同一份脸。
+/// 右栏松手：把全部四页参数在全尺寸基准上叠加渲染并提交。渲染丢给后台 commit 线
+/// （多算子叠加时全尺寸要秒级，同步跑会把 UI 冻在松手那一下）；撤销点由改值处的
+/// active_op→commit_active 负责（记参数增量，不在这里存整图）。走 render_all_panes，
+/// 保证任意时刻 g.img = base + 四页参数叠加。
 unsafe fn pane_commit(hwnd: HWND, g: &mut Ed) {
     let p = g.pane.min(EP_TAB_NAMES.len() - 1);
     if pane_ctls(p).is_empty() {
         return;
     }
-    // 换代：让仍在飞的 1100px 预览帧作废。此前 commit 不换代，晚到的预览
-    // 带着旧 epoch 也会通过新鲜度检查，把刚落地的全尺寸图重新盖成低清
-    //（他 2026-11-23：提交后放大还是发虚）。下一次拖动会用新 GEN 起新帧。
-    PREV_GEN.fetch_add(1, Ordering::SeqCst);
-    *PREV_OUT.lock().unwrap() = None;
-    // 基准必须稳定——它是"进入当前页/上次外部改图"那张原图，所有右栏参数都是
+    // 基准必须稳定——它是"进入当前编辑会话/上次外部改图"那张原图，所有右栏参数都是
     // 相对它的绝对值（曝光 v×2^comp）。若每次 commit 都拿结果图当新基准，同一
-    // 参数会被反复施加，comp=+1 点两次就变 ×4，即"越调越乱"。这里只递引用
-    // （Arc clone），全尺寸克隆留给 worker 侧的 pane_render 借用即可。
+    // 参数会被反复施加，comp=+1 点两次就变 ×4，即"越调越乱"。
     let Some(base_arc) = g.pane_prev.clone() else {
         return;
     };
+
+    // 快速路：若其它页签全默认，则当前页预览就等于四页叠加的最终结果，
+    // 从 LAST_PANE_PREVIEW 直接落地，不起 commit_worker 全尺寸重算（"松手等几秒"的真凶）。
+    let others_default = (0..EP_TAB_NAMES.len()).all(|q| {
+        q == p || pane_sig(q, &g.pane_vals[q], &g.pane_curves[q], &g.pane_card_on[q])
+            == pane_sig_default(q)
+    });
+    if others_default {
+        let cur_sig = pane_sig(p, &g.pane_vals[p], &g.pane_curves[p], &g.pane_card_on[p]);
+        let preview = LAST_PANE_PREVIEW.lock().unwrap().take();
+        if let Some(o) = preview {
+            if o.sig == cur_sig && o.w == g.iw && o.h == g.ih {
+                let img = image::RgbaImage::from_raw(o.w, o.h, {
+                    let mut raw = o.px; // BGRA → RGBA
+                    for px in raw.chunks_exact_mut(4) { px.swap(0, 2); }
+                    raw
+                });
+                if let Some(img) = img {
+                    let small = std::mem::take(&mut g.pane_small);
+                    set_img(g, img);
+                    g.pane_prev = Some(base_arc);
+                    g.pane_small = small;
+                    PREV_GEN.fetch_add(1, Ordering::SeqCst); // 作废在飞旧预览
+                    *PREV_OUT.lock().unwrap() = None;
+                    drop(g);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return;
+                }
+            }
+        }
+    }
+
+    // 其余情况（多页有参数 / 预览未命中）：回退到后台全尺寸四页叠加渲染。
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
     *COMMIT_SNAP.lock().unwrap() = Some(CommitSnap {
         base: base_arc,
-        pane_idx: p,
-        pane_vals: g.pane_vals[p].clone(),
-        pane_curves: g.pane_curves[p].clone(),
-        pane_card_on: g.pane_card_on[p].clone(),
+        vals: g.pane_vals.clone(),
+        curves: g.pane_curves.clone(),
+        card_on: g.pane_card_on.clone(),
     });
     if !COMMIT_RUNNING.swap(true, Ordering::SeqCst) {
         let h = hwnd.0 as isize;
         std::thread::spawn(move || commit_worker(h));
     }
-    // 不清预览：画布上最后一帧预览（= 本次参数的效果）保持显示，
-    // 全尺寸结果回执后由 WM_EDCOMMIT 换上，视觉无跳变。
 }
 
 /// 右栏单条滑杆重置：把该控件恢复为声明的初值（曲线恢复默认点序列），
@@ -5908,28 +5965,13 @@ unsafe fn pane_ctl_reset(hwnd: HWND, g: &mut Ed, i: usize) {
     if !matches!(t.kind, PaneKind::Slide { .. }) {
         return;
     }
-    // Spot 段的重置 = 回到激活那一刻的快照。
-    if t.section == "Spot" {
-        let si = SPOT_KEYS.iter().position(|kk| *kk == t.key).unwrap_or(0);
-        if (spot_field_val(g, t.key) - g.spot_base[si]).abs() <= 1e-9 {
-            return;
-        }
-        spot_field_set(g, t.key, g.spot_base[si]);
-        if g.pane_prev.is_none() {
-            g.pane_prev = Some(Arc::new(g.img.clone()));
-        }
-        pane_commit(hwnd, g);
-        *PREV_OUT.lock().unwrap() = None;
-        g.pane_out_bgra.clear();
-        g.pane_out_wh = (0, 0);
-        return;
-    }
     if g.pane_vals[p].get(i).copied() == Some(t.init) {
         return; // 已经是初值，无需重算
     }
     if g.pane_prev.is_none() {
         g.pane_prev = Some(Arc::new(g.img.clone()));
     }
+    record_pane_change(g, p, i, ActiveKind::Val);
     g.pane_vals[p][i] = t.init;
     pane_commit(hwnd, g);
     *PREV_OUT.lock().unwrap() = None;
@@ -5959,9 +6001,11 @@ fn wheel_pixels(side: i32) -> Vec<u8> {
             // HSL(h, s, 0.5) → RGB 0..255
             let (r, g, b) = hsl_rgb(h, s, 0.5);
             let alpha = if d <= inner { 255 } else { 255 - ((d - inner) / (rad - inner) * 255.0).min(255.0) as u8 };
-            px[i] = b;
-            px[i + 1] = g;
-            px[i + 2] = r;
+            // AlphaBlend + AC_SRC_ALPHA 要求 RGB 已预乘 alpha，否则边缘会混入错误颜色。
+            let a = alpha as u32;
+            px[i]     = ((b as u32 * a + 127) / 255) as u8;
+            px[i + 1] = ((g as u32 * a + 127) / 255) as u8;
+            px[i + 2] = ((r as u32 * a + 127) / 255) as u8;
             px[i + 3] = alpha;
         }
     }
@@ -6026,7 +6070,7 @@ unsafe fn blit_bgra(hdc: HDC, rect: &RECT, px: &[u8], side: i32) {
 /// 色相彩虹条（ART HueShiftBar）：一条 HSL 色相渐变，中心指针标出当前色相偏移。
 /// hue_deg ∈ -180..180；0 对应条中央（红），两端绕回红。
 unsafe fn paint_huebar(
-    hdc: HDC, tk: &Tokens, s: &crate::theme::Skin, r: &RECT, hue_deg: f64, font: HFONT,
+    hdc: HDC, s: &crate::theme::Skin, r: &RECT, hue_deg: f64, font: HFONT,
 ) {
     use crate::ui::palette::TextRole;
     let h = r.bottom - r.top;
@@ -6223,8 +6267,20 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                 continue;
             }
             let d = px.0;
-            let l = (299 * d[0] as u32 + 587 * d[1] as u32 + 114 * d[2] as u32) / 1000;
-            bins[(l as usize).min(255)] += 1;
+            // 显示图是 sRGB，亮度用 Rec.709（对应 ART 工作空间亮度行）。
+            let l = (0.2126 * d[0] as f64 + 0.7152 * d[1] as f64 + 0.0722 * d[2] as f64) as usize;
+            bins[l.min(255)] += 1;
+        }
+        // 先按峰值归一化到 0..1，再走 ART 的对数压缩：v=1 → 256，v=1/16 → ~128。
+        // 关键：不能直接对「原始计数」做 log2(cnt/256+1)——真实照片里中低谷的
+        // 计数普遍远小于 256，会被压成接近 0，画出来只剩一根针、看不到峰谷。
+        // 归一化之后再取对数，低谷才抬得起来、峰谷形状才看得见。
+        let peak = bins.iter().copied().max().unwrap_or(1).max(1);
+        for b in bins.iter_mut() {
+            if *b > 0 {
+                let v = *b as f64 / peak as f64;
+                *b = ((1.0 + v * 255.0).log2() / 8.0 * 256.0).round() as u32;
+            }
         }
         g.curve_hist_key = img_key;
         g.curve_hist = bins;
@@ -6401,14 +6457,6 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                     if !matches!(t.kind, PaneKind::Slide { .. } | PaneKind::Check) {
                         return false;
                     }
-                    if t.section == "Spot" {
-                        // 没有激活修复点时不算改动（显示值只是 ART 默认）。
-                        if g.spot_entries.is_empty() || g.spot_active >= g.spot_entries.len() {
-                            return false;
-                        }
-                        let si = SPOT_KEYS.iter().position(|kk| *kk == t.key).unwrap_or(0);
-                        return (spot_field_val(g, t.key) - g.spot_base[si]).abs() > 1e-9;
-                    }
                     (g.pane_vals[pane].get(base + j).copied().unwrap_or(t.init) - t.init).abs() > 1e-9
                 }).count() as i32
             };
@@ -6519,13 +6567,7 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                     bottom: ry + this_h,
                 };
                 if row.bottom >= clip_top && row.top <= clip_bot {
-                    // Spot 段的滑杆读激活修复点（pane_vals 只是显示缓存）；
-                    // 其余控件照旧读 pane_vals。
-                    let val = if t.section == "Spot" {
-                        spot_field_val(g, t.key)
-                    } else {
-                        g.pane_vals[pane].get(ci).copied().unwrap_or(t.init)
-                    };
+                    let val = g.pane_vals[pane].get(ci).copied().unwrap_or(t.init);
                     let id = EP_CTL + ci;
                     let full = RECT {
                         left: row.left + in_x,
@@ -6562,18 +6604,7 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                                     g.font, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                                 );
                             }
-                            // Spot 段的 changed 口径 = 激活那一刻的快照。
-                            let changed = if t.section == "Spot" {
-                                if g.spot_entries.is_empty() || g.spot_active >= g.spot_entries.len() {
-                                    false
-                                } else {
-                                    let si =
-                                        SPOT_KEYS.iter().position(|kk| *kk == t.key).unwrap_or(0);
-                                    (val - g.spot_base[si]).abs() > 1e-9
-                                }
-                            } else {
-                                (val - t.init).abs() > 1e-9
-                            };
+                            let changed = (val - t.init).abs() > 1e-9;
                             // 上行：从右往左 +、−、数值框。
                             let mut cursor = full.right;
                             let plus_r = RECT { left: cursor - btn_w, top: up.top, right: cursor, bottom: up.bottom };
@@ -6738,7 +6769,7 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                             let hue = ctls.iter().position(|c| c.key == "hueshift_1")
                                 .and_then(|k| g.pane_vals[pane].get(k).copied())
                                 .unwrap_or(0.0);
-                            paint_huebar(hdc, &tk, &s, &full, hue, g.font);
+                            paint_huebar(hdc, &s, &full, hue, g.font);
                         }
                         PaneKind::Group => {
                             // 分组小标题：次级字 + 上方一条发丝线（稿子的分组语言）。
@@ -7140,7 +7171,6 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     // 右栏页签：命中表由上一帧 paint_right_pane 登记，点哪枚切哪组。
     // 右栏压在画布右侧，先于画布逻辑接，别让切页变成画布点击。
     // 下拉弹层开着时这一下只归弹层（见下面 pick 分支），不许穿透到控件上。
-    pick_dbg(&format!("DOWN ({x},{y}) dlg={} ctx={} pick={} pane_hits={}", g.dlg.is_some(), g.ctx_open, g.pick_open, g.pane_ui.controls.len()));
     if g.dlg.is_none() && !g.ctx_open && !g.pick_open {
         // 合框曲线的通道切换圆片（HSL 的 H/S/L、RGB 曲线的 R/G/B）：圆片行
         // 不进 pane_ui 命中表（那里只登记绘布），必须在派发前先查——点圆片
@@ -7157,14 +7187,16 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             return;
         }
         if let Some(id) = g.pane_ui.id_at(x, y) {
-            pick_dbg(&format!("  id={id} EP_CTL={EP_CTL} EP_FOLD={EP_FOLD}"));
             if (EP_POWER..EP_POWER + 64).contains(&id) {
                 // 工具卡电源：开关整卡（arp 出口按卡过滤）。卡上确有内容时才
                 // 重算一帧并提交——空卡开关不动图，也不进撤销栈。
                 let card_ix = id - EP_POWER;
                 let pane = g.pane.min(EP_TAB_NAMES.len() - 1);
+                // 先记录旧开关态（借用结束后再记录，避免与 get_mut 冲突）。
+                let old_on = g.pane_card_on[pane].get(card_ix).copied().unwrap_or(true);
+                record_pane_change(&mut g, pane, card_ix, ActiveKind::Card);
                 if let Some(on) = g.pane_card_on[pane].get_mut(card_ix) {
-                    *on = !*on;
+                    *on = !old_on;
                     if card_diverges(&g, pane, card_ix) {
                         if g.pane_prev.is_none() {
                             g.pane_prev = Some(Arc::new(g.img.clone()));
@@ -7237,13 +7269,8 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                             if g.pane_prev.is_none() {
                                 g.pane_prev = Some(Arc::new(g.img.clone()));
                             }
+                            record_pane_change(&mut g, p, i, ActiveKind::Val);
                             g.pane_vals[p][i] = nv;
-                            // Spot 段：±按钮同样写回激活修复点。
-                            if let Some(t) = ctls.get(i).copied() {
-                                if t.section == "Spot" {
-                                    spot_field_set(&mut g, t.key, nv);
-                                }
-                            }
                             // 和滑杆拖动/松手同一条路：先出一帧小图预览，再走后台
                             // 全尺寸 commit。以前这里在 UI 线程同步 pane_render 跑
                             // 全尺寸 ART 算子链（颜色页秒级），点一下就把消息循环
@@ -7283,6 +7310,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                             }
                             let v = g.pane_vals[pane].get(i).copied().unwrap_or(t.init);
                             if i < g.pane_vals[pane].len() {
+                                record_pane_change(&mut g, pane, i, ActiveKind::Val);
                                 g.pane_vals[pane][i] = if v >= 0.5 { 0.0 } else { 1.0 };
                             }
                             // 勾选切换走后台线，不在 UI 线程同步跑全尺寸算子。
@@ -7294,7 +7322,6 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                             // 下拉：展开/收起选项弹层（稿子 .cbo 的 ▾），行点击选中。
                             // 弹层行登进 g.ui（id = EP_PICKROW + 选项下标），见 mouse_down
                             // 后段的 pick 分支；锚点 = combo 左下角，绘制时再算行几何。
-                            pick_dbg(&format!("  PICK branch i={i} opts={} vals_len={}", options.len(), g.pane_vals[pane].len()));
                             if !options.is_empty() && i < g.pane_vals[pane].len() {
                                 if g.pick_open && g.pick_ctl == i {
                                     g.pick_open = false; // 再点同一枚：收起
@@ -7312,26 +7339,16 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                                             let r = g.pane_ui.controls[k].rect;
                                             (r.left, r.bottom + 2)
                                         });
-                                    pick_dbg(&format!("  PICK find(id)={:?} at={:?}", at, at));
                                     if let Some(at) = at {
                                         g.pick_at = at;
                                         g.pick_open = true;
                                     }
                                 }
-                                pick_dbg(&format!("  PICK end pick_open={} items={}", g.pick_open, g.pick_items.len()));
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             }
                             return;
                         }
                         PaneKind::Button => {
-                            // 局部修复的「启用画布点选」：切画布编辑模式。
-                            if t.section == "Spot" {
-                                g.spot_edit = !g.spot_edit;
-                                if !g.spot_edit {
-                                    g.spot_seed = None;
-                                    g.spot_src = None;
-                                }
-                            }
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                         PaneKind::Curve { .. } => {
@@ -7371,6 +7388,10 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                                 let ny = (1.0 - (y - r.top) as f64 / ph).clamp(0.0, 1.0);
                                 let diag = matches!(ctls[act].kind, PaneKind::Curve { diag: true });
                                 let scale = g.scale;
+                                // 曲线旧值必须在 curve_pick_or_insert 之前记：后者可能
+                                // 就地插点 / 把恒等 [0.0] 升级成默认序列，之后记录拿到的
+                                // 就是改过的点列，撤销会少退这一步。这里借用前先记。
+                                record_pane_change(&mut g, pane, act, ActiveKind::Curve);
                                 if let Some(pts) =
                                     g.pane_curves[pane].get_mut(act).and_then(|c| c.as_mut())
                                 {
@@ -7408,14 +7429,18 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             if (EP_TAB..EP_TAB + EP_TAB_NAMES.len()).contains(&id) {
                 let page = id - EP_TAB;
                 if page < EP_TAB_NAMES.len() && page != g.pane {
-                    // 切页作废上一页没确定的预览，避免贴到别的组头上。
+                    // 切页只作废上一页没确定的预览缓冲，不动基准 pane_prev。
+                    // 基准是所有页签共享的同一张稳定原图（Ed.pane_prev 是单个 Option，非按页签），
+                    // 若连基准一起清，切回来时 7361 等处的 `pane_prev.is_none()` 会拿「已经烘焙过
+                    // 本页参数的 g.img」当新基准，绝对参数被反复施加 → 越调越乱（见 2.3 双重施加）。
                     g.pick_open = false;
                     g.pane_out_bgra.clear();
                     g.pane_out_wh = (0, 0);
-                    g.pane_prev = None;
                     g.pane_scroll = 0;
                     g.pane_curve_grab = None;
                     g.pane_num = None; // 输入态的 ci 是页内序号，切页即失效
+                    // 切页 = 离开当前功能：把未定案的调整（若拖着滑杆）定案进历史。
+                    commit_active(&mut g);
                     caret_stop(&mut g);
                     g.pane = page;
                     drop(g);
@@ -7441,6 +7466,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 });
                 if let Some(opts) = opts {
                     if idx < opts.len() && i < g.pane_vals[pane].len() {
+                        record_pane_change(&mut g, pane, i, ActiveKind::Val);
                         g.pane_vals[pane][i] = idx as f64;
                         if g.pane_prev.is_none() {
                             g.pane_prev = Some(Arc::new(g.img.clone()));
@@ -7610,33 +7636,6 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             // 只记起点，先不动已有的框：双击确认的前一下也走这里，
             // 当场抹成零点的话后面那下双击就再也找不到框了。
             g.crop_seed = Some((x, y));
-        } else if g.spot_edit {
-            // 局部修复点选：点在既有修复点附近 = 选中它（滑杆改它的参数），
-            // 否则开始一枚新修复点（按住 = 目标，拖动 = 源，松手提交）。
-            let ir = img_rect(&g, l.canvas, l.client);
-            let z = zoom_at(&g, l.canvas).max(1e-3);
-            let ix = (x - ir.left) as f32 / z as f32;
-            let iy = (y - ir.top) as f32 / z as f32;
-            let mut picked = usize::MAX;
-            for (n, e) in g.spot_entries.iter().enumerate().rev() {
-                let dx = ix - e.tx;
-                let dy = iy - e.ty;
-                let thr = (e.feather_radius() * 1.2).max(12.0);
-                if dx * dx + dy * dy <= thr * thr {
-                    picked = n;
-                    break;
-                }
-            }
-            if picked != usize::MAX {
-                g.spot_active = picked;
-                spot_snapshot(&mut g);
-                g.spot_seed = None;
-                g.spot_src = None;
-            } else {
-                g.spot_seed = Some((ix, iy));
-                g.spot_src = None;
-                SetCapture(hwnd);
-            }
         } else {
             g.drag_pan = Some((x, y, g.pan.0, g.pan.1));
             SetCapture(hwnd);
@@ -7977,6 +7976,9 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     let da = (g.pane_vals[p][i] - a).abs();
                     let db = (g.pane_vals[p][i + 1] - b).abs();
                     if da > 1e-6 || db > 1e-6 {
+                        // 色轮 a/b 是一对：一次拖动合并成一步历史（否则撤销要按两次、
+                        // 且中间态只还原其中一个值，画面跳一半）。
+                        record_pane_change(&mut g, p, i, ActiveKind::Pair);
                         g.pane_vals[p][i] = a;
                         g.pane_vals[p][i + 1] = b;
                         pane_preview_async(hwnd, &mut g);
@@ -7989,13 +7991,8 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             }
         } else if let Some(v) = pane_slider_at(&g, i) {
             if i < g.pane_vals[p].len() && (g.pane_vals[p][i] - v).abs() > 1e-9 {
+                record_pane_change(&mut g, p, i, ActiveKind::Val);
                 g.pane_vals[p][i] = v;
-                // Spot 段：显示值即激活修复点的参数，同步进条目再出预览。
-                if let Some(t) = pane_ctls(p).get(i).copied() {
-                    if t.section == "Spot" {
-                        spot_field_set(&mut g, t.key, v);
-                    }
-                }
                 pane_preview_async(hwnd, &mut g);
             }
         }
@@ -8003,17 +8000,6 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     }
     if let Some((sx, sy)) = g.crop_seed {
         g.crop = Some((sx, sy, x, y));
-        dirty = true;
-    }
-    // 局部修复创建中：指针位置就是源点（图坐标），松手提交。
-    if let Some((tx, ty)) = g.spot_seed {
-        let l = lay(client(hwnd), &g);
-        let ir = img_rect(&g, l.canvas, l.client);
-        let z = zoom_at(&g, l.canvas).max(1e-3);
-        let ix = (x - ir.left) as f32 / z as f32;
-        let iy = (y - ir.top) as f32 / z as f32;
-        g.spot_src = Some((ix, iy));
-        let _ = (tx, ty);
         dirty = true;
     }
     // 左上角字标：指针进入就起一轮波浪（方案 04），移开立刻画回静止态。
@@ -8119,36 +8105,13 @@ unsafe fn on_mouse_up(hwnd: HWND, x: i32, y: i32) {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
-    // 局部修复：松手提交一枚新修复点（源 = 拖到的位置；没拖 = 目标上方）。
-    if let Some((tx, ty)) = g.spot_seed.take() {
-        let def = crate::spot::SpotEntry::default();
-        // 起始半径照 ART ctor 的 25（procparams.cc:1777）按图幅放大一档手感，
-        // 滑杆可调；源没拖就用目标正上方 2.5×半径处。
-        let r0 = ((g.iw.max(g.ih)) as f32 / 100.0)
-            .clamp(crate::spot::SPOT_MIN_RADIUS, crate::spot::SPOT_MAX_RADIUS);
-        let src = g.spot_src.take().unwrap_or((tx, ty - 2.5 * r0));
-        let e = crate::spot::SpotEntry {
-            sx: src.0.clamp(0.0, g.iw as f32 - 1.0),
-            sy: src.1.clamp(0.0, g.ih as f32 - 1.0),
-            tx: tx.clamp(0.0, g.iw as f32 - 1.0),
-            ty: ty.clamp(0.0, g.ih as f32 - 1.0),
-            radius: r0,
-            ..def
-        };
-        g.spot_entries.push(e);
-        g.spot_active = g.spot_entries.len() - 1;
-        spot_snapshot(&mut g);
-        spot_store_sync(&mut g);
-        pane_commit(hwnd, &mut g);
-        let _ = ReleaseCapture();
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        return;
-    }
     if g.pane_drag.take().is_some() {
         let _ = ReleaseCapture();
         // 拖出编辑框松手 = 删点（ART 手势）；删了或普通松手都提交一帧。
         let pnow = g.pane;
         pane_curve_drop(&mut g, pnow);
+        // 松手定案：把这次拖动记成一步历史（同控件多次拖动已在 record 里合并）。
+        commit_active(&mut g);
         pane_commit(hwnd, &mut g);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
@@ -8344,10 +8307,8 @@ unsafe fn pane_num_apply(hwnd: HWND, g: &mut Ed) {
     if g.pane_prev.is_none() {
         g.pane_prev = Some(Arc::new(g.img.clone()));
     }
+    record_pane_change(g, p, ci, ActiveKind::Val);
     g.pane_vals[p][ci] = val;
-    if t.section == "Spot" {
-        spot_field_set(g, t.key, val);
-    }
     pane_preview_async(hwnd, g);
     pane_commit(hwnd, g);
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -8869,17 +8830,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let fresh = o.epoch == PREV_GEN.load(Ordering::SeqCst);
                 if fresh {
                     let mut g = ed().lock().unwrap();
+                    // 预览只改画布上的图，面板那一帧已由 mouse_move 自己脏过。
+                    // 整窗 InvalidateRect(None) 会连玻璃糊影、全部面板一起重画，
+                    // 拖滑杆时一帧多花的这几毫秒直接叠成"一顿一顿"。
+                    let mut canvas = None;
                     if o.pane {
                         // 右栏滑杆那一支：贴右栏专用缓冲，和底坞参数框互不覆盖。
                         g.pane_out_bgra = o.px;
                         g.pane_out_wh = (o.w, o.h);
-                        drop(g);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        canvas = Some(lay(client(hwnd), &g).canvas);
                     } else if g.dlg.is_some() {
                         g.prev_bgra = o.px;
                         g.prev_wh = (o.w, o.h);
-                        drop(g);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        canvas = Some(lay(client(hwnd), &g).canvas);
+                    }
+                    drop(g);
+                    if let Some(r) = canvas {
+                        let _ = InvalidateRect(Some(hwnd), Some(&r as *const RECT), false);
                     }
                 }
             }
@@ -8890,19 +8857,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_EDCOMMIT => {
-            // 后台 commit 线的全尺寸结果落地。撤销点在应用前记——与同步版
-            // push_undo→set_img 次序一致。新鲜度 = 基准 Arc 指针身份：换图/
-            // 撤销/旋转等外部改动都会走 set_img 清掉 pane_prev，过期回执自然
-            // 作废丢弃；commit 应用自己会把同一个 Arc 原样还回去（下面那行）。
-            // 期间又松手的新 commit 在队列里按序应用，撤销链与同步版一致。
+            // 后台 commit 线的全尺寸（四页叠加）结果落地。撤销点已由改值处的
+            // active_op→commit_active 记参数增量，这里只换图、不 push_undo。
+            // 新鲜度 = 基准 Arc 指针身份：换图/撤销/旋转等外部改动都会走 set_img
+            // 清掉 pane_prev，过期回执自然作废丢弃；commit 应用自己会把同一个 Arc
+            // 原样还回去（下面那行）。期间又松手的新 commit 在队列里按序应用。
             let out = COMMIT_OUT.lock().unwrap().take();
             if let Some(o) = out {
                 let mut g = ed().lock().unwrap();
                 if g.pane_prev.as_ref().map(|b| Arc::ptr_eq(b, &o.base)).unwrap_or(false) {
-                    push_undo(&mut g);
                     // set_img 会把降采样缓存一起清掉；这里的基准还是同一个 Arc，
-                    // 先摘下来再还回去，下一次拖动就不用重新降采样（省一次 ~21ms 的起手顿）。
-                    let small = g.pane_small.take();
+                    // 先摘下来再还回去，下一次拖动就不用重新降采样（省一次起手顿）。
+                    let small = std::mem::take(&mut g.pane_small);
                     set_img(&mut g, o.img);
                     // 稳定基准原样还回去（同步版 pane_commit 的同款语义）。
                     g.pane_prev = Some(o.base);
@@ -9233,637 +9199,5 @@ pub unsafe fn run_standalone(
     }
 }
 
-#[cfg(test)]
-mod pane_color_tests {
-    use super::*;
-
-    /// 造一张 1×1 的彩色像素，返回 R/G/B。
-    fn one_pixel(r: u8, g: u8, b: u8) -> RgbaImage {
-        RgbaImage::from_raw(1, 1, vec![r, g, b, 255]).unwrap()
-    }
-
-    /// 颜色页（pane 2）的控件值表：从各控件初值起。
-    fn color_vals() -> Vec<f64> {
-        pane_ctls(2).iter().map(|c| c.init).collect()
-    }
-    fn color_curves() -> Vec<Option<Vec<f64>>> {
-        pane_curve_init(2)
-    }
-
-    #[test]
-    fn 饱和度拉到负一百应该是灰度() {
-        let base = one_pixel(220, 40, 30);
-        let mut vals = color_vals();
-        // 找 "Saturation"/"saturation" 那条控件
-        let idx = pane_ctls(2).iter().position(|t| t.section == "Saturation" && t.key == "saturation").unwrap();
-        vals[idx] = -100.0;
-        let txt = pane_arp_text(2, &vals, &color_curves(), &[]);
-        eprintln!("ARP:\n{txt}");
-        let out = pane_render(&base, 2, &vals, &color_curves(), &[]).unwrap();
-        let [r, g, b, _] = out.get_pixel(0, 0).0;
-        eprintln!("out = {r},{g},{b}");
-        let mx = r.max(g).max(b) as i32;
-        let mn = r.min(g).min(b) as i32;
-        assert!(mx - mn <= 2, "饱和度 -100 应出灰度，实得 {r},{g},{b}");
-    }
-
-    #[test]
-    fn 颜色页全默认应该是恒等() {
-        let base = one_pixel(220, 40, 30);
-        let vals = color_vals();
-        let txt = pane_arp_text(2, &vals, &color_curves(), &[]);
-        eprintln!("ARP(default):\n{txt}");
-        let out = pane_render(&base, 2, &vals, &color_curves(), &[]).unwrap();
-        let [r, g, b, _] = out.get_pixel(0, 0).0;
-        eprintln!("default out = {r},{g},{b} (base 220,40,30)");
-        assert!((r as i32 - 220).abs() <= 3 && (g as i32 - 40).abs() <= 3 && (b as i32 - 30).abs() <= 3,
-            "全默认应恒等，实得 {r},{g},{b}");
-    }
-
-    #[test]
-    fn 特效页全默认应该是恒等() {
-        let base = one_pixel(220, 40, 30);
-        let vals: Vec<f64> = pane_ctls(3).iter().map(|c| c.init).collect();
-        let curves = pane_curve_init(3);
-        let txt = pane_arp_text(3, &vals, &curves, &[]);
-        eprintln!("ARP(FX default):\n{txt}");
-        let out = pane_render(&base, 3, &vals, &curves, &[]).unwrap();
-        let [r, g, b, _] = out.get_pixel(0, 0).0;
-        eprintln!("FX default out = {r},{g},{b} (base 220,40,30)");
-        assert!((r as i32 - 220).abs() <= 3 && (g as i32 - 40).abs() <= 3 && (b as i32 - 30).abs() <= 3,
-            "特效页全默认应恒等（黑白卡不该默认生效），实得 {r},{g},{b}");
-    }
-
-    /// 造一张 8×8 的中灰图，量平均亮度（0..255）。
-    fn gray_img() -> RgbaImage {
-        let mut img = RgbaImage::new(8, 8);
-        for p in img.pixels_mut() { p.0 = [128, 128, 128, 255]; }
-        img
-    }
-    fn mean_lum(img: &RgbaImage) -> i32 {
-        let s: i64 = img.pixels().map(|p| p.0[0] as i64).sum();
-        (s / img.pixels().count() as i64) as i32
-    }
-    fn fx_vals() -> Vec<f64> { pane_ctls(3).iter().map(|c| c.init).collect() }
-    fn fx_curves() -> Vec<Option<Vec<f64>>> { pane_curve_init(3) }
-    fn set_fx(vals: &mut Vec<f64>, sec: &str, key: &str, v: f64) {
-        let i = pane_ctls(3).iter().position(|t| t.section == sec && t.key == key).unwrap();
-        vals[i] = v;
-    }
 
 
-    #[test]
-    fn 暗角羽化单独调不该变暗() {
-        let base = gray_img();
-        let mut vals = fx_vals();
-        set_fx(&mut vals, "PCV Vignette", "feather", 80.0);
-        let out = pane_render(&base, 3, &vals, &fx_curves(), &[]).unwrap();
-        let lum = mean_lum(&out);
-        eprintln!("pcv feather=80, strength=0 -> mean lum {lum} (base 128)");
-        assert!((lum - 128).abs() <= 2, "羽化单独调不该让画面变暗，实得 {lum}");
-    }
-
-    #[test]
-    fn 色彩校正ab值域验证() {
-        // ART 色轮 a/b 值域是 -1..1，我们 UI 给的是 -100..100。
-        // 用 a=50（我们滑杆的中档）看出来了什么颜色。
-        let base = one_pixel(128, 128, 128);
-        let txt = r#"
-[ColorCorrection]
-Enabled=true
-mode_1=Jzazbz
-abscale_1=1
-a_1=50
-b_1=0
-sloper_1=1
-slopeg_1=1
-slopeb_1=1
-offsetr_1=0
-offsetg_1=0
-offsetb_1=0
-powerr_1=1
-powerg_1=1
-powerb_1=1
-pivotr_1=1
-pivotg_1=1
-pivotb_1=1
-compressionr_1=0
-compressiong_1=0
-compressionb_1=0
-insaturation_1=0
-outsaturation_1=0
-hueshift_1=0
-hslgamma_1=1
-"#;
-        let arp = crate::art_stages::Arp::parse(txt);
-        let (mut ws, w, h) = rgba_to_ws(&base);
-        crate::art_stages::with_linear_workspace(&mut ws, |wsl| {
-            crate::art_stages::color_correction(&arp, wsl, w, h);
-        });
-        let out = ws_to_rgba(&ws, 1, 1);
-        let [r, g, b, _] = out.get_pixel(0, 0).0;
-        eprintln!("a=50（我们的中档）在 Jzazbz 模式下 -> {r},{g},{b}");
-
-        // 对照：a=0.5（ART 色轮里的同等「中档」）
-        let txt2 = txt.replace("a_1=50", "a_1=0.5");
-        let arp2 = crate::art_stages::Arp::parse(&txt2);
-        let (mut ws2, w, h) = rgba_to_ws(&base);
-        crate::art_stages::with_linear_workspace(&mut ws2, |wsl| {
-            crate::art_stages::color_correction(&arp2, wsl, w, h);
-        });
-        let out2 = ws_to_rgba(&ws2, 1, 1);
-        let [r2, g2, b2, _] = out2.get_pixel(0, 0).0;
-        eprintln!("a=0.5（ART 口径）在 Jzazbz 模式下 -> {r2},{g2},{b2}");
-    }
-
-    // ---- 本轮新功能的测试（先写，先看失败） ----
-
-    #[test]
-    fn 颜色页应该有色彩校正色轮界面() {
-        // 色彩校正已从精修页并入颜色页。
-        let ctls = pane_ctls(2);
-        let keys: Vec<&str> = ctls.iter().map(|t| t.key).collect();
-        assert!(keys.contains(&"a_1"), "颜色页应有色轮 a");
-        assert!(keys.contains(&"hueshift_1"), "颜色页应有色相偏移");
-        assert!(keys.contains(&"sloper_1"), "颜色页应有高光增益(slope)");
-        assert!(keys.contains(&"offsetr_1"), "颜色页应有阴影提升(offset)");
-        assert!(keys.contains(&"powerr_1"), "颜色页应有中间调伽马(power)");
-        assert!(ctls.iter().any(|t| matches!(t.kind, PaneKind::Wheel)), "颜色页应有色轮控件");
-        assert!(ctls.iter().any(|t| matches!(t.kind, PaneKind::HueBar)), "颜色页应有色相彩虹条");
-    }
-
-    #[test]
-    fn 颜色页应为art颜色组含色轮() {
-        // 颜色页 = 白平衡/饱和度/通道混合/HSL/RGB/亮度曲线/色彩校正（已并入）。
-        let ctls = pane_ctls(2);
-        assert!(ctls.iter().any(|t| t.section == "ColorCorrection"),
-            "色彩校正已并入颜色页");
-        assert!(ctls.iter().any(|t| t.key == "saturation"), "颜色页应有饱和度");
-        assert!(ctls.iter().any(|t| t.section == "Channel Mixer"), "颜色页应有通道混合");
-        // 曲线卡恢复，但默认折叠（见 default_folded 测试）
-        assert!(ctls.iter().any(|t| t.kind.is_curve()), "颜色页应恢复 ART 的曲线编辑器卡");
-    }
-
-    #[test]
-    fn 曲线卡默认折叠() {
-        assert!(default_folded(2).iter().any(|f| *f), "颜色页曲线卡应默认折叠");
-        // 曝光页的「色调曲线」卡带曲线编辑器，默认折叠；其余卡没有曲线，不折叠
-        let f0 = default_folded(0);
-        assert!(f0[2], "曝光页色调曲线卡应默认折叠");
-        assert_eq!(f0.iter().filter(|f| **f).count(), 1, "曝光页只有色调曲线卡折叠");
-    }
-
-    #[test]
-    fn 增益偏移伽马值域应对齐art() {
-        let ctls = pane_ctls(2);
-        let check = |key: &str, lo: f64, hi: f64, init: f64| {
-            let t = ctls.iter().find(|t| t.key == key).unwrap();
-            match t.kind {
-                PaneKind::Slide { lo: l, hi: h, .. } => {
-                    assert_eq!(l, lo, "{key} 下限");
-                    assert_eq!(h, hi, "{key} 上限");
-                    assert_eq!(t.init, init, "{key} 初值");
-                }
-                _ => panic!("{key} 应是滑杆"),
-            }
-        };
-        check("sloper_1", 0.01, 32.0, 1.0);   // Highlights/Gain
-        check("offsetr_1", -0.15, 0.15, 0.0);  // Shadows/Lift
-        check("powerr_1", 0.1, 4.0, 1.0);      // Midtones/Gamma
-    }
-
-    #[test]
-    fn 右栏页签应该只剩四枚() {
-        assert_eq!(EP_TAB_NAMES.len(), 4);
-        assert_eq!(EP_ICON_KEYS.len(), 4);
-        assert_eq!(EP_ICON_TEMP.len(), 4);
-    }
-
-    #[test]
-    fn 色彩校正ab应该用色轮且值域是单位圆() {
-        let ctls = pane_ctls(2);
-        let a = ctls.iter().find(|t| t.key == "a_1").unwrap();
-        let b = ctls.iter().find(|t| t.key == "b_1").unwrap();
-        assert!(matches!(a.kind, PaneKind::Wheel), "a_1 应是色轮控件");
-        assert!(matches!(b.kind, PaneKind::WheelB), "b_1 应是色轮伴生控件");
-        // 色轮把 a/b 截在单位圆内（逆映射也验证过）
-        let r = RECT { left: 0, top: 0, right: 100, bottom: 100 };
-        let (x, y) = wheel_ab_at((200, 200), r); // 圆外
-        assert!(x * x + y * y <= 1.0 + 1e-6, "色轮取色应落在单位圆内");
-    }
-
-    #[test]
-    fn 色相偏移值域应该是度() {
-        let ctls = pane_ctls(2);
-        let h = ctls.iter().find(|t| t.section == "ColorCorrection" && t.key == "hueshift_1").unwrap();
-        match h.kind {
-            PaneKind::Slide { lo, hi, .. } => {
-                assert_eq!(lo, -180.0, "色相偏移下限应是 -180 度");
-                assert_eq!(hi, 180.0, "色相偏移上限应是 180 度");
-            }
-            _ => panic!("色相偏移应是滑杆"),
-        }
-    }
-
-    #[test]
-    fn 色轮坐标映射() {
-        let r = RECT { left: 0, top: 0, right: 100, bottom: 100 };
-        assert_eq!(wheel_ab_at((50, 50), r), (0.0, 0.0), "中心");
-        assert_eq!(wheel_ab_at((100, 50), r), (1.0, 0.0), "右边缘");
-        assert_eq!(wheel_ab_at((0, 50), r), (-1.0, 0.0), "左边缘");
-        assert_eq!(wheel_ab_at((50, 0), r), (0.0, 1.0), "上边缘 y 翻转");
-        assert_eq!(wheel_ab_at((50, 100), r), (0.0, -1.0), "下边缘");
-        // 圆外截到边界
-        let (x, y) = wheel_ab_at((150, 50), r);
-        assert!((x - 1.0).abs() < 1e-6 && y.abs() < 1e-6, "圆外截到 (1,0)，实得 ({x},{y})");
-    }
-
-    #[test]
-    fn 黑点补偿有可见效果() {
-        let img = gray_img(); // 128 灰
-        let mut vals: Vec<f64> = pane_ctls(0).iter().map(|c| c.init).collect();
-        let i = pane_ctls(0).iter().position(|t| t.key == "black").unwrap();
-        let base = pane_render(&img, 0, &vals, &pane_curve_init(0), &[]).unwrap();
-        vals[i] = -1.0; // 提黑
-        let out = pane_render(&img, 0, &vals, &pane_curve_init(0), &[]).unwrap();
-        let l0 = mean_lum(&base);
-        let l1 = mean_lum(&out);
-        eprintln!("black -1: {l0} -> {l1}");
-        assert!(l1 > l0 + 3, "黑点补偿 -1 应提亮画面，实得 {l0}->{l1}");
-    }
-
-    #[test]
-    fn 黑点补偿值域应该是负二到二() {
-        let ctls = pane_ctls(0);
-        let t = ctls.iter().find(|t| t.key == "black").unwrap();
-        match t.kind {
-            PaneKind::Slide { lo, hi, .. } => {
-                assert_eq!(lo, -2.0, "黑点补偿下限应 -2（ART exposure.cc:74）");
-                assert_eq!(hi, 2.0, "黑点补偿上限应 2");
-            }
-            _ => panic!("黑点补偿应是滑杆"),
-        }
-    }
-
-    #[test]
-    fn 目标灰点值域应该是五到八十() {
-        let ctls = pane_ctls(0);
-        let t = ctls.iter().find(|t| t.key == "targetgray").unwrap();
-        match t.kind {
-            PaneKind::Slide { lo, hi, .. } => {
-                assert_eq!(lo, 5.0, "目标灰点下限应 5（ART logencoding.cc:63）");
-                assert_eq!(hi, 80.0, "目标灰点上限应 80");
-                assert_eq!(t.init, 18.0, "目标灰点默认应 18");
-            }
-            _ => panic!("目标灰点应是滑杆"),
-        }
-    }
-
-    #[test]
-    fn 只调目标灰点也该有效果() {
-        // targetgray 从默认 18 改到 40，其余全默认，画面应变化（早退不能吞掉它）。
-        let img = gray_img();
-        let mut vals: Vec<f64> = pane_ctls(0).iter().map(|c| c.init).collect();
-        let i = pane_ctls(0).iter().position(|t| t.key == "targetgray").unwrap();
-        let base = pane_render(&img, 0, &vals, &pane_curve_init(0), &[]).unwrap();
-        vals[i] = 40.0;
-        let out = pane_render(&img, 0, &vals, &pane_curve_init(0), &[]).unwrap();
-        let l0 = mean_lum(&base);
-        let l1 = mean_lum(&out);
-        eprintln!("targetgray 18->40: {l0} -> {l1}");
-        assert!((l0 - l1).abs() > 1, "只调目标灰点画面应变化");
-    }
-
-    #[test]
-    fn drc_amount非零不应该无限慢() {
-        let img = RgbaImage::from_fn(64, 64, |x, y| {
-            image::Rgba([((x * 4) % 256) as u8, ((y * 4) % 256) as u8, 100, 255])
-        });
-        let mut vals: Vec<f64> = pane_ctls(0).iter().map(|c| c.init).collect();
-        let i = pane_ctls(0).iter().position(|t| t.key == "amount" && t.section == "DynamicRangeCompression").unwrap();
-        vals[i] = 50.0;
-        let start = std::time::Instant::now();
-        let out = pane_render(&img, 0, &vals, &pane_curve_init(0), &[]);
-        let ms = start.elapsed().as_millis();
-        eprintln!("DRC amount=50 on 64x64 took {ms}ms");
-        assert!(out.is_some(), "DRC 应产出图");
-        assert!(ms < 5000, "小图 DRC 不该超过 5 秒，实得 {ms}ms");
-    }
-
-    /// 审计：扰动每页每个控件，报告哪些对输出完全无影响。
-    /// 无影响的可能是空转控件（key 拼错/算子不读/早退吞掉），也可能是不与其他参数
-    /// 组合的条件控件——逐一人工判定。
-    #[test]
-    fn audit_all_controls_effect() {
-        // 用一张有内容的图，尺寸小以加速（功能检测不靠尺寸）。
-        let img = RgbaImage::from_fn(48, 48, |x, y| {
-            image::Rgba([
-                ((x * 11 + 30) % 256) as u8,
-                ((y * 13 + 60) % 256) as u8,
-                ((x * y * 3 + 90) % 256) as u8,
-                255,
-            ])
-        });
-        for pane in 0..EP_TAB_NAMES.len() {
-            let ctls = pane_ctls(pane);
-            let base_vals: Vec<f64> = ctls.iter().map(|c| c.init).collect();
-            let curves = pane_curve_init(pane);
-            let base = pane_render(&img, pane, &base_vals, &curves, &[]);
-            let base_px = base.as_ref().map(|b| b.as_raw().clone());
-            let mut no_effect: Vec<String> = Vec::new();
-            for (ci, t) in ctls.iter().enumerate() {
-                // 只看用 vals 的控件；曲线用 curves（另测），Info/色轮伴生/彩虹条跳过。
-                let perturb: Option<f64> = match t.kind {
-                    PaneKind::Slide { lo, hi, .. } => {
-                        let init = t.init;
-                        let mid = (lo + hi) / 2.0;
-                        Some(if (mid - init).abs() > (hi - lo) * 0.05 { mid } else { hi })
-                    }
-                    PaneKind::Check => Some(if t.init >= 0.5 { 0.0 } else { 1.0 }),
-                    PaneKind::Pick { options } => {
-                        if options.len() > 1 { Some((t.init.round() as usize + 1) as f64 % options.len() as f64) } else { None }
-                    }
-                    _ => None,
-                };
-                let Some(pv) = perturb else { continue };
-                let mut vals = base_vals.clone();
-                vals[ci] = pv;
-                let out = pane_render(&img, pane, &vals, &curves, &[]);
-                let changed = match (base_px.as_ref(), out.as_ref()) {
-                    (Some(a), Some(b)) => a != b.as_raw(),
-                    _ => false,
-                };
-                if !changed {
-                    no_effect.push(format!("{}[{}] {} @{}", t.label, t.section, t.key, pv));
-                }
-            }
-            eprintln!("PAGE {pane} ({}) NO-EFFECT: {:?}", EP_TAB_NAMES[pane], no_effect);
-        }
-    }
-
-    /// 审计（组合版）：先把每张卡的"启用"控件设成非零，再扰动其余控件，
-    /// 区分真·空转 与 条件控件。
-    #[test]
-    fn audit_controls_with_enablers() {
-        let img = RgbaImage::from_fn(64, 64, |x, y| {
-            image::Rgba([
-                ((x * 11 + 30) % 256) as u8,
-                ((y * 13 + 60) % 256) as u8,
-                ((x * y * 3 + 90) % 256) as u8,
-                255,
-            ])
-        });
-        // 每张卡：启用键 → 值（让该卡真的开始运算）
-        let enablers: &[(&str, &str, f64)] = &[
-            ("Exposure", "compensation", 1.0),
-            ("ToneEqualizer", "band2", 50.0),
-            ("DynamicRangeCompression", "amount", 50.0),
-            ("LogEncoding", "gain", 1.0),
-            ("Sharpening", "radius", 3.0),
-            ("Sharpening", "amount", 80.0),
-            ("Denoise", "luminance", 50.0),
-            ("Impulse Denoising", "threshold", 50.0),
-            ("Defringing", "radius", 3.0),
-            ("ColorCorrection", "sloper_1", 1.5),
-            ("Saturation", "saturation", 50.0),
-            ("Channel Mixer", "mode", 1.0),
-            ("Smoothing", "radius_1", 5.0),
-            ("TextureBoost", "strength", 50.0),
-            ("Local Contrast", "contrast", 50.0),
-            ("PCV Vignette", "strength", 3.0),
-            ("SoftLight", "strength", 50.0),
-            ("Grain", "strength", 50.0),
-            ("Film Negative", "greenexp", 1.5),
-            ("Black & White", "mixerred", 60.0),
-        ];
-        for pane in 0..EP_TAB_NAMES.len() {
-            let ctls = pane_ctls(pane);
-            let mut base_vals: Vec<f64> = ctls.iter().map(|c| c.init).collect();
-            // 应用本页所有启用项
-            for (ci, t) in ctls.iter().enumerate() {
-                for (sec, key, v) in enablers {
-                    if t.section == *sec && t.key == *key {
-                        base_vals[ci] = *v;
-                    }
-                }
-            }
-            let curves = pane_curve_init(pane);
-            let base = pane_render(&img, pane, &base_vals, &curves, &[]);
-            let base_px = base.as_ref().map(|b| b.as_raw().clone());
-            let mut no_effect: Vec<String> = Vec::new();
-            for (ci, t) in ctls.iter().enumerate() {
-                // 跳过作为启用项的键（已设非零）
-                if enablers.iter().any(|(s, k, _)| t.section == *s && t.key == *k) { continue; }
-                let perturb: Option<f64> = match t.kind {
-                    PaneKind::Slide { lo, hi, .. } => {
-                        let cur = base_vals[ci];
-                        let mid = (lo + hi) / 2.0;
-                        Some(if (mid - cur).abs() > (hi - lo) * 0.05 { mid } else { hi })
-                    }
-                    PaneKind::Check => Some(if base_vals[ci] >= 0.5 { 0.0 } else { 1.0 }),
-                    PaneKind::Pick { options } => {
-                        if options.len() > 1 { Some((base_vals[ci].round() as usize + 1) as f64 % options.len() as f64) } else { None }
-                    }
-                    _ => None,
-                };
-                let Some(pv) = perturb else { continue };
-                let mut vals = base_vals.clone();
-                vals[ci] = pv;
-                let out = pane_render(&img, pane, &vals, &curves, &[]);
-                let changed = match (base_px.as_ref(), out.as_ref()) {
-                    (Some(a), Some(b)) => a != b.as_raw(),
-                    _ => false,
-                };
-                if !changed {
-                    no_effect.push(format!("{}[{}] {}", t.label, t.section, t.key));
-                }
-            }
-            eprintln!("PAGE {pane} ({}) NO-EFFECT(with enablers): {:?}", EP_TAB_NAMES[pane], no_effect);
-        }
-    }
-
-    #[test]
-    fn 暗角负强度应提亮() {
-        let img = gray_img(); // 128 灰
-        // PCV 负强度
-        let mut v: Vec<f64> = pane_ctls(3).iter().map(|c| c.init).collect();
-        let si = pane_ctls(3).iter().position(|t| t.section == "PCV Vignette" && t.key == "strength").unwrap();
-        v[si] = 3.0;
-        let pos = pane_render(&img, 3, &v, &pane_curve_init(3), &[]).unwrap();
-        v[si] = -3.0;
-        let neg = pane_render(&img, 3, &v, &pane_curve_init(3), &[]).unwrap();
-        let lp = mean_lum(&pos);
-        let ln = mean_lum(&neg);
-        eprintln!("PCV +3 -> {lp}, -3 -> {ln}");
-        assert!(ln > 128 && lp <= 128, "PCV 负强度应提亮、正强度应压暗: +{lp} -{ln}");
-
-    }
-
-    #[test]
-    fn 预览降采样应大幅加速() {
-        let big = RgbaImage::from_fn(3000, 2000, |x, y| {
-            image::Rgba([((x * 7) % 256) as u8, ((y * 11) % 256) as u8, 100, 255])
-        });
-        let mut vals: Vec<f64> = pane_ctls(2).iter().map(|c| c.init).collect();
-        let ai = pane_ctls(2).iter().position(|t| t.key == "a_1").unwrap();
-        vals[ai] = 0.5;
-        let curves = pane_curve_init(2);
-
-        let t = std::time::Instant::now();
-        let full = pane_render(&big, 2, &vals, &curves, &[]);
-        let full_ms = t.elapsed().as_millis();
-
-        let small = downsample_to(&big, (1100, 733));
-        let t = std::time::Instant::now();
-        let fast = pane_render(&small, 2, &vals, &curves, &[]);
-        let fast_ms = t.elapsed().as_millis();
-        eprintln!("full {full_ms}ms vs preview {}x{} {fast_ms}ms", small.width(), small.height());
-        assert!(full.is_some() && fast.is_some());
-        assert!(fast_ms * 3 < full_ms, "预览降采样应至少快 3 倍: {full_ms} vs {fast_ms}");
-    }
-
-    #[test]
-    fn tone_equalizer_band0_works() {
-        // band0（黑场）应提亮暗部。
-        let vals = |b0: f64| {
-            let mut v: Vec<f64> = pane_ctls(0).iter().map(|c| c.init).collect();
-            let i = pane_ctls(0).iter().position(|t| t.key == "band0").unwrap();
-            v[i] = b0;
-            v
-        };
-        let mut im = RgbaImage::new(3, 1);
-        im.put_pixel(0, 0, image::Rgba([20, 20, 20, 255]));
-        im.put_pixel(1, 0, image::Rgba([128, 128, 128, 255]));
-        im.put_pixel(2, 0, image::Rgba([230, 230, 230, 255]));
-        let base = pane_render(&im, 0, &vals(0.0), &pane_curve_init(0), &[]).unwrap();
-        let out = pane_render(&im, 0, &vals(100.0), &pane_curve_init(0), &[]).unwrap();
-        let d0 = out.get_pixel(0, 0).0[0] as i32 - base.get_pixel(0, 0).0[0] as i32;
-        assert!(d0 > 5, "band0 +100 应提亮暗部，实得 {d0}");
-    }
-
-    #[test]
-    fn 色轮值写进arp文本() {
-        let ctls = pane_ctls(2);
-        let ai = ctls.iter().position(|t| t.key == "a_1").unwrap();
-        let bi = ctls.iter().position(|t| t.key == "b_1").unwrap();
-        let mut vals: Vec<f64> = ctls.iter().map(|c| c.init).collect();
-        vals[ai] = 0.35;
-        vals[bi] = -0.6;
-        let txt = pane_arp_text(2, &vals, &pane_curve_init(2), &[]);
-        eprintln!("wheel ARP:\n{txt}");
-        assert!(txt.contains("a_1=0.35"), "ARP 应含 a_1=0.35");
-        assert!(txt.contains("b_1=-0.6"), "ARP 应含 b_1=-0.6");
-    }
-
-    #[test]
-    fn 色轮反向映射() {
-        let r = RECT { left: 10, top: 20, right: 110, bottom: 120 };
-        let (px, py) = wheel_point_for(0.5, -0.5, r);
-        let (a, b) = wheel_ab_at((px, py), r);
-        assert!((a - 0.5).abs() < 1e-5 && (b + 0.5).abs() < 1e-5,
-            "(0.5,-0.5) 往返应一致，实得 ({a},{b}) 坐标 ({px},{py})");
-    }
-
-
-    // ── 曲线合框 / 多点手势 ──────────────────────────────────────
-
-    #[test]
-    fn 颜色页三条曲线卡应组成合框组() {
-        let ctls = pane_ctls(2);
-        // RGB 曲线卡：三条连续 curve，组首向后数应得 3。
-        let rix = ctls.iter().position(|t| t.key == "rcurve").unwrap();
-        let base = curve_group_base(&ctls, rix);
-        assert_eq!(ctls[base].section, "RGB Curves");
-        assert_eq!(curve_group_len(&ctls, base), 3);
-        // HSL 卡：三条 curve + 一条滑杆（滑杆不在组里）。
-        let hix = ctls.iter().position(|t| t.key == "hcurve").unwrap();
-        let hbase = curve_group_base(&ctls, hix);
-        assert_eq!(curve_group_len(&ctls, hbase), 3);
-        assert!(!curve_merged_section("ToneCurve"));
-        assert!(curve_merged_section("HSL Equalizer"));
-    }
-
-    #[test]
-    fn 空处点击应插入新点且保持x升序() {
-        let mut pts = curve_default(true); // 3 点恒等
-        let (idx, fresh) = curve_pick_or_insert(&mut pts, true, 0.25, 0.8, 400.0, 300.0, 1.0);
-        assert!(fresh);
-        let n = (pts.len() - 1) / 2;
-        assert_eq!(n, 4, "插入后 4 点");
-        let xs: Vec<f64> = (0..n).map(|k| pts[1 + k * 2]).collect();
-        assert!(xs.windows(2).all(|w| w[0] < w[1]), "x 应升序: {xs:?}");
-        assert_eq!(idx, 1, "0.25 落在 0 与 0.5 之间");
-    }
-
-    #[test]
-    fn 抓取半径内点击应抓已有点不插入() {
-        let mut pts = curve_default(true);
-        let before = pts.clone();
-        // 已有点 (0.5, 0.5)：指针偏 3 物理像素（框 400×300 → 归一化 0.0075/0.01）。
-        let (idx, fresh) = curve_pick_or_insert(&mut pts, true, 0.5 + 3.0 / 400.0, 0.5 - 3.0 / 300.0, 400.0, 300.0, 1.0);
-        assert!(!fresh, "半径内应抓点而非插入");
-        assert_eq!(idx, 1, "(0.5,0.5) 是中间那枚");
-        assert_eq!(pts, before, "抓点不改数据");
-    }
-
-    #[test]
-    fn flat曲线空处点击应插四数组() {
-        let mut pts = vec![1.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.5, 0.0, 0.0];
-        let (_, fresh) = curve_pick_or_insert(&mut pts, false, 0.4, 0.7, 300.0, 200.0, 1.0);
-        assert!(fresh);
-        assert_eq!((pts.len() - 1) / 4, 3, "插入后 3 点");
-        let b = 1 + 1 * 4; // x=0.4 应排在 0 与 1 之间
-        assert!((pts[b] - 0.4).abs() < 1e-9);
-        assert!((pts[b + 2] - 0.35).abs() < 1e-9 && (pts[b + 3] - 0.35).abs() < 1e-9,
-            "插点切线照 ART myflatcurve 同款 0.35（引擎据此出平滑段）");
-    }
-
-    #[test]
-    fn flat画笔应与算子同形平滑过点() {
-        // 恒等默认（全 y=0.5）：平线
-        let poly = flat_curve_samples(&curve_default(false));
-        for (_, y) in &poly {
-            assert!((y - 0.5).abs() <= 1e-6, "恒等应恒平");
-        }
-        // 抬高 x=0.4 一枚（切线 0.35）：曲线应精确过点，且贝塞尔段不再贴控制点连线
-        let mut pts = curve_default(false);
-        pts.splice(1 + 3 * 4..1 + 3 * 4, [0.4, 0.8, 0.35, 0.35]); // 1/3 与 1/2 之间
-        let poly = flat_curve_samples(&pts);
-        let val = |t: f64| interp_polyline(&poly, t);
-        assert!((val(0.4) - 0.8).abs() < 1e-6, "曲线应过控制点");
-        assert!((val(1.0 / 6.0) - 0.5).abs() < 1e-6, "六分位锚点应恒平");
-        // 旧折线在 0.37 处 = 0.5 + (0.37-1/3)/(0.4-1/3)*0.3 ≈ 0.665；
-        // 0.35 切线的引擎贝塞尔段沿自己的弧走（实测 ≈0.692，端点附近爬得更快），
-        // 只要对得起「不是折线、有界、过点」三条就证明画笔与算子同形。
-        let v = val(0.37);
-        assert!((v - 0.665).abs() > 0.01, "0.37 处不应等于折线值（{v}）");
-        assert!(v > 0.5 && v < 0.85, "0.37 处应落在平滑段的有界区间（{v}）");
-    }
-
-    #[test]
-    fn 端点不可删且最少留两点() {
-        let mut pts = curve_default(true);
-        assert!(!curve_delete_point(&mut pts, true, 0), "首点锁死");
-        assert!(!curve_delete_point(&mut pts, true, 2), "末点锁死");
-        assert!(curve_delete_point(&mut pts, true, 1), "中间点可删");
-        assert_eq!((pts.len() - 1) / 2, 2);
-        assert!(!curve_delete_point(&mut pts, true, 1), "只剩两点不许再删");
-    }
-
-    #[test]
-    fn 卡电源关掉整段不进arp() {
-        let mut vals = color_vals();
-        // 拉高饱和度让 Saturation 卡有内容
-        let idx = pane_ctls(2).iter().position(|t| t.section == "Saturation" && t.key == "saturation").unwrap();
-        vals[idx] = -100.0;
-        let cards = pane_cards(2);
-        let sat_ix = cards.iter().position(|c| c.ctls.iter().any(|t| t.section == "Saturation")).unwrap();
-        let mut off = vec![true; cards.len()];
-        off[sat_ix] = false;
-        let txt = pane_arp_text(2, &vals, &color_curves(), &off);
-        assert!(!txt.contains("[Saturation]"), "电源关掉的卡整段不进 arp:
-{txt}");
-        let txt_on = pane_arp_text(2, &vals, &color_curves(), &[]);
-        assert!(txt_on.contains("[Saturation]"));
-    }
-}

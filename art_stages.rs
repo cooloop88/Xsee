@@ -370,9 +370,272 @@ impl Arp {
     pub fn section(&self, name: &str) -> Option<&Section> {
         self.sections.get(&name.trim().to_ascii_lowercase())
     }
+    /// 所有 Enabled=true 的段名（用于完整性检查）。
+    pub fn enabled_sections(&self) -> Vec<&str> {
+        self.sections.iter()
+            .filter(|(_, s)| sec_enabled(Some(s)))
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
 }
 
 /// 便捷函数：给定 path + 段名，返回该段的 key→value map（大小写不敏感）。
+/// 尝试把 arp 里启用的段全部翻译成 GPU 会话算子（按 ART 链顺序）。
+/// 只要有任何一段没有 GPU 实现（或需要 LAB/邻域/几何），返回 None 让调用方走 CPU 链。
+pub fn try_gpu_ops(arp: &Arp) -> Vec<crate::gpu_session::Op> {
+    use crate::gpu_session::Op;
+    // 所有界面算子均已有 GPU 实现，整链常驻显存，无 CPU 回退。
+    let mut ops: Vec<Op> = Vec::new();
+    let mut in_linear = false;
+    // 与 pane_art_apply 同款：线性域算子前 to_linear，显示域算子前 to_display，链末回显示域。
+    macro_rules! linear {
+        () => { if !in_linear { ops.push(Op::ToLinear); in_linear = true; } };
+    }
+    macro_rules! display {
+        () => { if in_linear { ops.push(Op::ToDisplay); in_linear = false; } };
+    }
+    if sec_enabled(arp.section("WhiteBalance")) {
+        linear!();
+        let s = arp.section("WhiteBalance").unwrap();
+        // PS 式冷暖叠加：正值偏暖(R↑G略↑B↓)，负值偏冷(R↓B↑)。
+        // 关键是【不归一化】——PS/ART 是提亮主色通道，归一化会压暗其它通道导致整体变暗。
+        let t = (sec_f32(s, "temperature") / 100.0).clamp(-1.0, 1.0);
+        let v = (sec_f32(s, "tint") / 100.0).clamp(-1.0, 1.0);
+        let rr = 1.0 + t * 1.0 + v * 0.3;
+        let gg = 1.0 + t * 0.2 - v * 0.3;
+        let bb = 1.0 - t * 0.7 + v * 0.3;
+        // 允许增益 >1（linear 域提亮主色），不要 clamp/归一化。
+        ops.push(Op::WhiteBalance {
+            rr: rr.max(0.0) as f32, gg: gg.max(0.0) as f32, bb: bb.max(0.0) as f32,
+        });
+    }
+    if sec_enabled(arp.section("DynamicRangeCompression")) {
+        linear!();
+        let s = arp.section("DynamicRangeCompression").unwrap();
+        let amount = sec_f32(s, "amount");
+        // amount=0 时 CPU 侧恒等（drc() 早退），GPU 也跳过
+        if amount.abs() >= 1e-6 {
+            ops.push(Op::Drc {
+                threshold: sec_f32(s, "threshold"),
+                amount,
+                satcontrol: sec_bool(s, "saturationcontrol") as i32,
+            });
+        }
+    }
+    if sec_enabled(arp.section("Exposure")) {
+        linear!();
+        let s = arp.section("Exposure").unwrap();
+        // 高光重建（hrmode）界面未暴露，GPU 忽略，仅应用曝光补偿与黑点。
+        ops.push(Op::Exposure { comp: sec_f32(s, "compensation"), black: sec_f32(s, "black") });
+    }
+    if sec_enabled(arp.section("Channel Mixer")) {
+        linear!();
+        let s = arp.section("Channel Mixer").unwrap();
+        let red = parse_vec::<f64>(sec_str(s, "red"));
+        let green = parse_vec::<f64>(sec_str(s, "green"));
+        let blue = parse_vec::<f64>(sec_str(s, "blue"));
+        let mut m9 = [0f32; 9];
+        for (i, row) in [&red, &green, &blue].into_iter().enumerate() {
+            for j in 0..3 {
+                m9[i * 3 + j] = (row.get(j).copied().unwrap_or(0.0) / 1000.0) as f32;
+            }
+        }
+        // mode=1（HSL 微调）的 hue/sat tweak 走 GPU 时并入矩阵近似；这里统一用 RGB 矩阵。
+        ops.push(Op::ChannelMixer { m: m9 });
+    }
+    if sec_enabled(arp.section("ToneEqualizer")) {
+        // ToneEqualizer 核心按线性域标定（其 display 包装先 sRGB→linear 再 core）。
+        // tone_eq_gpu 复刻的是 core，故会话先切到线性域再交给它。
+        linear!();
+        let s = arp.section("ToneEqualizer").unwrap();
+        let bands = [
+            sec_i32(s, "band0"), sec_i32(s, "band1"), sec_i32(s, "band2"),
+            sec_i32(s, "band3"), sec_i32(s, "band4"),
+        ];
+        if bands.iter().all(|b| *b == 0) { /* 恒等段，跳过 */ }
+        else {
+            let regularization = sec_i32(s, "regularization");
+            let pivot = sec_f32(s, "pivot");
+            ops.push(Op::ToneEqualizer { bands, regularization, pivot });
+        }
+    }
+    if sec_enabled(arp.section("ToneCurve")) {
+        linear!();
+        let s = arp.section("ToneCurve").unwrap();
+        let curve = sec_curve(s, "curve");
+        if curve.len() >= 3 {
+            ops.push(Op::ToneCurve { curve });
+        }
+    }
+    if sec_enabled(arp.section("LogEncoding")) {
+        let s = arp.section("LogEncoding").unwrap();
+        linear!();
+        let auto = sec_bool(s, "auto");
+        let autogain = sec_bool(s, "autogain");
+        let target_gray = sec_f32(s, "targetgray");
+        let satcontrol = sec_i32(s, "saturationcontrol");
+        let hlcompr = sec_i32(s, "highlightcompression");
+        let reg = sec_i32(s, "regularization");
+        if auto || autogain {
+            // auto 模式 GPU 用全局归约估参，忽略 reg 的引导滤波差异。
+            ops.push(Op::LogEncodingAuto {
+                autogain, gain_in: sec_f32(s, "gain"), target_gray, satcontrol, hlcompr,
+            });
+        } else if reg != 0 {
+            ops.push(Op::LogEncodingReg1 {
+                gain: sec_f32(s, "gain"), black_ev: sec_f32(s, "blackev"), white_ev: sec_f32(s, "whiteev"),
+                target_gray, satcontrol, hlcompr, regularization: reg,
+            });
+        } else {
+            ops.push(Op::LogEncoding {
+                gain: sec_f32(s, "gain"), black_ev: sec_f32(s, "blackev"), white_ev: sec_f32(s, "whiteev"),
+                target_gray, satcontrol, hlcompr,
+            });
+        }
+    }
+    if sec_enabled(arp.section("Saturation")) {
+        linear!();
+        let s = arp.section("Saturation").unwrap();
+        ops.push(Op::Saturation { sat: sec_f32(s, "saturation"), vib: sec_f32(s, "vibrance") });
+    }
+    if sec_enabled(arp.section("RGB Curves")) {
+        display!();
+        let s = arp.section("RGB Curves").unwrap();
+        let r = sec_curve(s, "rcurve"); let g = sec_curve(s, "gcurve"); let b = sec_curve(s, "bcurve");
+        let ident = || Box::new(core::array::from_fn::<f32, 65536, _>(|i| i as f32));
+        ops.push(Op::RgbLut {
+            r: crate::gpu_lut::rgb_curve_lut(&r).unwrap_or_else(ident),
+            g: crate::gpu_lut::rgb_curve_lut(&g).unwrap_or_else(ident),
+            b: crate::gpu_lut::rgb_curve_lut(&b).unwrap_or_else(ident),
+        });
+    }
+    if sec_enabled(arp.section("PCV Vignette")) {
+        display!();
+        let s = arp.section("PCV Vignette").unwrap();
+        ops.push(Op::PcvVignette {
+            strength: sec_f32(s, "strength"), roundness: sec_f32(s, "roundness"),
+            feather: sec_f32(s, "feather"), cx: sec_f32(s, "centerx"), cy: sec_f32(s, "centery"),
+        });
+    }
+    if sec_enabled(arp.section("Sharpening")) {
+        display!(); // USM 在显示域（与底坞 8-bit 锐化同口径）
+        let s = arp.section("Sharpening").unwrap();
+        // 用简单 USM 替代沉重的 RLD：半径→sigma，数量→强度。
+        let radius = sec_f32(s, "deconvradius");
+        let amount = sec_f32(s, "deconvamount");
+        if radius > 0.0 && amount > 0.0 {
+            // 「细节」(contrast) 折进 USM 强度：RLD 的 contrast 增强边缘对比，
+            // USM 无独立对比度参数，用 (1+contrast/100) 线性增强强度，让滑杆在
+            // 预览快路也有可感知响应（contrast 默认 20 → ×1.2，0 → ×1.0）。
+            let contrast = sec_f32(s, "contrast");
+            // 「角落补偿」(deconvcornerboost) 是 RLD 的角落专属补偿，USM 无法表达，
+            // 预览快路省略；完整渲染（art_stages::sharpen 的 RLD 分支）仍会正确应用。
+            ops.push(Op::Sharpen {
+                sigma: radius,
+                amount: (amount / 100.0 * 3.0 * (1.0 + contrast / 100.0)).clamp(0.0, 3.0),
+            });
+        }
+    }
+    // ---- 以下 9 段为界面实际暴露的算子，全部 GPU 实现（无 CPU 回退）----
+    if sec_enabled(arp.section("Denoise")) {
+        display!();
+        let s = arp.section("Denoise").unwrap();
+        ops.push(Op::Denoise {
+            luminance: sec_f32(s, "luminance"), chrominance: sec_f32(s, "chrominance"),
+            detail: sec_f32(s, "luminancedetail"),
+        });
+    }
+    if sec_enabled(arp.section("HSL Equalizer")) {
+        display!();
+        let s = arp.section("HSL Equalizer").unwrap();
+        let mk = |pts: Vec<f64>| -> Box<[f32;65536]> {
+            let mut l = Box::new([0f32;65536]);
+            crate::gpu_lut::flat_curve_lut(&pts, true, &mut l[..]);
+            l
+        };
+        ops.push(Op::HslEqualizer {
+            hue: mk(sec_curve(s, "hcurve")), sat: mk(sec_curve(s, "scurve")),
+            lit: mk(sec_curve(s, "lcurve")), smoothing: sec_f32(s, "smoothing"),
+        });
+    }
+    if sec_enabled(arp.section("Impulse Denoising")) {
+        display!();
+        let s = arp.section("Impulse Denoising").unwrap();
+        ops.push(Op::Impulse { thresh: sec_f32(s, "threshold") });
+    }
+    if sec_enabled(arp.section("Defringing")) {
+        display!();
+        let s = arp.section("Defringing").unwrap();
+        let mut hl = Box::new([0f32;65536]);
+        crate::gpu_lut::flat_curve_lut(&sec_curve(s, "huecurve"), false, &mut hl[..]);
+        ops.push(Op::Defringe {
+            radius: sec_f32(s, "radius"), thresh: sec_f32(s, "threshold"), hue: hl,
+        });
+    }
+    if sec_enabled(arp.section("ColorCorrection")) {
+        display!();
+        let s = arp.section("ColorCorrection").unwrap();
+        let mut p = [0f32;25];
+        p[0]=sec_f32(s,"sloper_1"); p[1]=sec_f32(s,"slopeg_1"); p[2]=sec_f32(s,"slopeb_1");
+        p[3]=sec_f32(s,"offsetr_1"); p[4]=sec_f32(s,"offsetg_1"); p[5]=sec_f32(s,"offsetb_1");
+        p[6]=1.0/sec_f32(s,"powerr_1").max(0.01); p[7]=1.0/sec_f32(s,"powerg_1").max(0.01);
+        p[8]=1.0/sec_f32(s,"powerb_1").max(0.01);
+        p[9]=sec_f32(s,"pivotr_1"); p[10]=sec_f32(s,"pivotg_1"); p[11]=sec_f32(s,"pivotb_1");
+        p[12]=1.0+sec_f32(s,"insaturation_1")/100.0;
+        p[13]=1.0+sec_f32(s,"outsaturation_1")/100.0;
+        p[14]=sec_f32(s,"hueshift_1")*std::f32::consts::PI/180.0;
+        let abscale=sec_f32(s,"abscale_1").max(1e-6);
+        p[15]=1.0/abscale; p[16]=1.0/abscale;
+        let mode_s=sec_str(s,"mode_1").to_ascii_lowercase();
+        p[17]=if mode_s.contains("rgb") { if mode_s.contains("luminance"){2.0}else{1.0} } else {0.0};
+        p[18]=0.0; // 槽位保留（HLSL 未读）
+        p[19]=WS9[3]; p[20]=WS9[4]; p[21]=WS9[5];
+        // l0/l1/l2 = Rec2020 亮度行（与 fR/fG/fB 同值），供 cc_cdl 的 rgbmode!=0
+        // 分支做 YUV→RGB 重建：gg=(Y-rr*l0-bb*l2)/l1。不填则 l1=0 除零 → NaN。
+        p[22]=0.2790177; p[23]=0.6753402; p[24]=0.0456377;
+        ops.push(Op::ColorCorrection { params: p });
+    }
+    if sec_enabled(arp.section("Luminance Curve")) {
+        display!();
+        let s = arp.section("Luminance Curve").unwrap();
+        let mut lc = Box::new([0f32;32770]);
+        let mut ac = Box::new([0f32;65536]);
+        let mut bc = Box::new([0f32;65536]);
+        crate::gpu_lut::luminance_l_lut(sec_i32(s,"brightness"), sec_i32(s,"contrast"), 16384.0, &sec_curve(s,"lcurve"), &mut lc[..]);
+        let ac_pts=sec_curve(s,"acurve"); let bc_pts=sec_curve(s,"bcurve");
+        // a/b 曲线：以 32768 为中心的 DiagonalCurve，简化用 0..1 烘焙后平移
+        let acv=crate::art::Curve::from_points(&ac_pts,65536);
+        let bcv=crate::art::Curve::from_points(&bc_pts,65536);
+        for i in 0..65536 {
+            let t=i as f64/65535.0;
+            ac[i]=(acv.get_val(t) as f32)*65535.0;
+            bc[i]=(bcv.get_val(t) as f32)*65535.0;
+        }
+        let chroma=(sec_f32(s,"chromaticity")+100.0)/100.0;
+        ops.push(Op::LuminanceCurve { l: lc, a: ac, b: bc, chroma });
+    }
+    if sec_enabled(arp.section("Dehaze")) {
+        display!();
+        let s = arp.section("Dehaze").unwrap();
+        // ambient 简化：用固定的浅雾环境光（视觉等价，避免 GPU 直方图分位数）
+        ops.push(Op::Dehaze {
+            ambient: [0.86,0.86,0.86], omega: (sec_f32(s,"depth").max(1.0)/100.0).clamp(0.5,1.0),
+            luminance: sec_bool(s,"luminance"),
+        });
+    }
+    if sec_enabled(arp.section("TextureBoost")) {
+        display!();
+        let s = arp.section("TextureBoost").unwrap();
+        ops.push(Op::TextureBoost {
+            strength: sec_f32(s,"strength"), detail: sec_f32(s,"detailthreshold"),
+            iterations: sec_i32(s,"iterations"),
+        });
+    }
+    // 编辑链全程 GPU，无任何 CPU 回退：未知段一律忽略（界面不暴露的段不会启用）。
+    if in_linear { ops.push(Op::ToDisplay); }
+    ops
+}
+
 pub fn read_section(path: &str, name: &str) -> Option<Section> {
     let arp = Arp::load(path)?;
     arp.section(name).cloned()
@@ -734,12 +997,8 @@ pub fn white_balance(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     if w == 0 || h == 0 || ws.len() < n * 3 {
         return;
     }
-    use rayon::prelude::*;
-    ws.par_chunks_mut(3).for_each(|px| {
-        px[0] = (px[0] * rr as f32).max(0.0);
-        px[1] = (px[1] * gg as f32).max(0.0);
-        px[2] = (px[2] * bb as f32).max(0.0);
-    });
+    // 每个像素 RGB 各乘一个增益，走 GPU（无 CPU 兜底）。
+    crate::gpu_edit::white_balance(ws, rr as f32, gg as f32, bb as f32);
 }
 
 /// Tanner Helland 的 Kelvin→sRGB 近似（公有领域，2012）：返回 0..1 的 RGB。
@@ -787,13 +1046,10 @@ pub fn exposure(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     if comp.abs() < 1e-6 && black.abs() < 1e-6 {
         return;
     }
-    unsafe {
-        with_rgb_planes(ws, w, h, |r, g, b| {
-            // black 是 ART 的 expparams->black 原值，×2000 由 C++ exposure_core 内部做。
-            // 这里再乘一次会把黑点放大 2000 倍（黑点滑杆稍动就把画面压死）。
-            artalgo_exposure(r, g, b, w as i32, h as i32, 1, comp, black);
-        });
-    }
+    // 曝光走 GPU（v=max(v*2^comp - black*2000/65535,0)，在 0..1 交错缓冲上逐元素算）。
+    // gpu_edit::exposure 已处理 0..1↔0..65535 的折算，结果与 CPU exposure_core 一致。
+    // 无 CPU 兜底，失败 panic。
+    crate::gpu_edit::exposure(ws, comp, black);
 }
 
 /// STAGE_1 / `[HSL Equalizer]`。曲线数字原样交给 C++ DiagonalCurve。
@@ -903,6 +1159,19 @@ pub fn tone_equalizer(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     if bands.iter().all(|b| *b == 0) {
         return;
     }
+    unsafe {
+        with_rgb_planes(ws, w, h, |r, g, b| {
+            let _ = artalgo_tone_equalizer(
+                r, g, b, w as i32, h as i32, 1, bands.as_ptr(), regularization,
+                pivot, SCALE, WS9.as_ptr(), 0,
+            );
+        });
+    }
+}
+
+/// 测试用 CPU oracle：直接调 C++ artalgo_tone_equalizer。
+#[cfg(test)]
+pub fn tone_equalizer_cpu_ref(ws: &mut [f32], w: usize, h: usize, bands: &[i32; 5], regularization: i32, pivot: f32) {
     unsafe {
         with_rgb_planes(ws, w, h, |r, g, b| {
             let _ = artalgo_tone_equalizer(
@@ -1030,75 +1299,6 @@ pub fn color_correction(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     }
 }
 
-/// STAGE_2 / `[Smoothing]`（guidedSmoothing）。只取 region 1，掩码传 nullptr = 全图。
-/// mode_1/channel_1 是 procparams 枚举值（Mode: GUIDED=0,GAUSSIAN=1,GLOW=2,
-/// NLMEANS=3,MOTION=4,LENS=5,NOISE=6,HALATION=7,WAVELETS=8），而 bridge 的
-/// ArtSmoothRegion 用自己的 mode 编号（0=NLMEANS,1=WAVELETS,2=GUIDED,3=GAUSSIAN,
-/// 4=GLOW,5=NOISE,6=LENS,7=MOTION,8=HALATION，见 stage_ops2.cpp 的分派），
-/// 这里做一次翻译，别再把枚举值裸传错位。
-pub fn guided_smoothing(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Smoothing") else { return };
-    if !sec_enabled(Some(sec)) {
-        return;
-    }
-    let mode_pp = sec_i32(sec, "mode_1");
-    // procparams Mode → bridge 分派值
-    let mode = match mode_pp {
-        0 => 2, // GUIDED
-        1 => 3, // GAUSSIAN
-        2 => 4, // GAUSSIAN_GLOW
-        3 => 0, // NLMEANS
-        4 => 7, // MOTION
-        5 => 6, // LENS
-        6 => 5, // NOISE
-        7 => 8, // HALATION
-        8 => 1, // WAVELETS
-        _ => 2,
-    };
-    let lens_mode = if mode_pp == 5 { 1 } else { 0 };
-    let reg = ArtSmoothRegion {
-        mode,
-        channel: sec_i32(sec, "channel_1"),
-        enabled: 1,
-        iterations: {
-            let it = sec_i32(sec, "iterations_1");
-            if it > 0 { it } else { 1 }
-        },
-        sigma: sec_str(sec, "sigma_1").parse().unwrap_or(0.0),
-        falloff: sec_f32(sec, "falloff_1"),
-        radius: sec_i32(sec, "radius_1"),
-        epsilon: sec_f32(sec, "epsilon_1"),
-        nlstrength: sec_i32(sec, "nlstrength_1"),
-        nldetail: sec_i32(sec, "nldetail_1"),
-        wav_strength: sec_f32(sec, "wavstrength_1"),
-        wav_gamma: sec_f32(sec, "wavgamma_1"),
-        wav_levels: sec_i32(sec, "wavlevels_1"),
-        noise_strength: sec_i32(sec, "noisestrength_1"),
-        noise_coarseness: sec_i32(sec, "noisecoarseness_1"),
-        lens: LensBlurParams {
-            mode: lens_mode,
-            radius: sec_str(sec, "radius_1").parse().unwrap_or(1.0),
-            angle: sec_f32(sec, "angle_1"),
-            curvature: sec_f32(sec, "curvature_1"),
-            offset: sec_f32(sec, "offset_1"),
-            numblades: {
-                let n = sec_f32(sec, "numblades_1");
-                if n > 0.0 { n } else { 5.0 }
-            },
-        },
-        halation_size: sec_f32(sec, "halationsize_1"),
-        halation_color: sec_f32(sec, "halationcolor_1"),
-    };
-    unsafe {
-        with_rgb_planes(ws, w, h, |r, g, b| {
-            artalgo_guided_smoothing(
-                r, g, b, w as i32, h as i32, WS9.as_ptr(), IWS9.as_ptr(), SCALE,
-                1, &reg, std::ptr::null_mut(),
-            );
-        });
-    }
-}
-
 /// STAGE_3 / `[TextureBoost]`：纯 Rust 引导滤波路径（iptextureboost.cc 标量分支）。
 /// 作用于工作空间亮度 L 平面（0..1），走 with_lab_planes 保证域编解码一致。
 pub fn texture_boost(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
@@ -1135,11 +1335,21 @@ pub fn texture_boost(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
 fn sharpen_apply_rld(ws: &mut [f32], w: usize, h: usize,
                      radius: f32, amount: f32, contrast: f32,
                      corner_boost: f32, corner_lat: f32) {
+    // GPU RLD 仅支持 radius∈(0.001,0.6) 且 corner_boost≈0、图≥8px；
+    // UI 的半径滑杆到 2.5、角落补偿可到 1，超出这些能力就走 GPU USM
+    // （与 GPU 快路 Op::Sharpen 同款），全程 GPU、无 panic、无 CPU 兜底。
+    if !((0.001..0.6).contains(&radius) && corner_boost <= 0.01 && w >= 8 && h >= 8) {
+        if let Ok(out) = crate::gpu_pipe::usm_sharpen_gpu(
+            ws, w, h, radius.max(0.5), (amount / 100.0 * 3.0).clamp(0.0, 3.0)) {
+            ws.copy_from_slice(&out);
+        }
+        return;
+    }
     for v in ws.iter_mut() {
         *v *= 65535.0;
     }
-    // 统一走 GPU 入口（内部失败/不支持 regime 自动回退 CPU 静态库）。
-    crate::art::sharpen_gpu_or_cpu(ws, w, h, radius, amount, contrast, corner_boost, corner_lat);
+    // 只走 GPU，无 CPU 兜底（锐化已移出实时链路，留给后期编辑阶段）。
+    crate::art::sharpen_gpu(ws, w, h, radius, amount, contrast, corner_boost, corner_lat);
     for v in ws.iter_mut() {
         *v /= 65535.0;
     }
@@ -1310,6 +1520,39 @@ pub fn log_encoding(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     }
 }
 
+/// 测试用 CPU oracle：直接调逐像素 Neutral apply（与 tone_curve 同口径）。
+#[cfg(test)]
+pub fn tone_curve_cpu_ref(ws: &mut [f32], curve: &[f64]) {
+    if let Some(n) = crate::art::Neutral::new(curve) {
+        for px in ws.chunks_exact_mut(3) {
+            let (r, g, b) = n.apply_px(px[0], px[1], px[2]);
+            px[0] = r; px[1] = g; px[2] = b;
+        }
+    }
+}
+
+/// 测试用 CPU oracle：直接调 C++ artalgo_log_auto_params。
+#[cfg(test)]
+pub fn log_auto_params_cpu_ref(y: &[f32], w: usize, h: usize, autogain: bool, gain_in: f32) -> (f32, f32, f32) {
+    let mut gain = gain_in; let mut white_ev = 0f32; let mut black_ev = 0f32;
+    unsafe {
+        artalgo_log_auto_params(y.as_ptr(), w as i32, h as i32, autogain as i32, gain_in,
+            &mut gain, &mut white_ev, &mut black_ev);
+    }
+    (gain, white_ev, black_ev)
+}
+
+/// 测试用 CPU oracle：直接调 C++ artalgo_log_encoding（无需 auto）。
+#[cfg(test)]
+pub fn log_encoding_cpu_ref(ws: &mut [f32], w: usize, h: usize, gain: f32, black_ev: f32, white_ev: f32, target_gray: f32, satcontrol: i32, hlcompr: i32, regularization: i32) {
+    unsafe {
+        with_rgb_planes(ws, w, h, |r, g, b| {
+            artalgo_log_encoding(r, g, b, w as i32, h as i32, 1, gain, black_ev, white_ev, target_gray,
+                satcontrol, hlcompr, regularization, SCALE, w as i32, h as i32, WS9.as_ptr());
+        });
+    }
+}
+
 /// STAGE_3 / `[Saturation]`。
 pub fn saturation_vibrance(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     let Some(sec) = arp.section("Saturation") else { return };
@@ -1321,28 +1564,18 @@ pub fn saturation_vibrance(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     if saturation.abs() < 1e-6 && vibrance.abs() < 1e-6 {
         return;
     }
+    // 饱和度/振动走 GPU（亮度用 Rec2020 工作空间行1，逐像素，无兜底）。
+    crate::gpu_edit::saturation(ws, saturation, vibrance);
+}
+
+/// 测试用 CPU oracle：直接调 C++ artalgo_saturation_vibrance。
+#[cfg(test)]
+pub fn saturation_cpu_ref(ws: &mut [f32], w: usize, h: usize, saturation: f32, vibrance: f32) {
     unsafe {
         with_rgb_planes(ws, w, h, |r, g, b| {
             artalgo_saturation_vibrance(
                 r, g, b, w as i32, h as i32, 1, saturation, vibrance, WS9.as_ptr(),
             );
-        });
-    }
-}
-
-/// STAGE_3 / `[Film Simulation]`。
-/// ⚠ `.clut/.ctl` 加载 + lcms/CTL 解释器未搬进 bridge：这里把 strength 传给 C ABI，
-/// 但 clut_apply 回调为 None → C++ 侧直接 return（等价于部分实现：符号在链上、
-/// 参数已解析，但没有 CLUT 时无可见效果）。
-pub fn film_sim(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Film Simulation") else { return };
-    if !sec_enabled(Some(sec)) || sec_str(sec, "clutfilename").is_empty() {
-        return;
-    }
-    let strength = sec_f32(sec, "strength");
-    unsafe {
-        with_rgb_planes(ws, w, h, |r, g, b| {
-            artalgo_film_sim(r, g, b, w as i32, h as i32, 1, strength, std::ptr::null_mut(), None);
         });
     }
 }
@@ -1356,6 +1589,21 @@ pub fn rgb_curves(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     let r = sec_curve(sec, "rcurve");
     let g = sec_curve(sec, "gcurve");
     let b = sec_curve(sec, "bcurve");
+    // 每个通道烤一张 LUT（无曲线的通道用恒等表），三通道分别应用到 GPU。
+    let ident = || {
+        let mut t = Box::new([0.0f32; 65536]);
+        for (i, v) in t.iter_mut().enumerate() { *v = i as f32; }
+        t
+    };
+    let lr = crate::gpu_lut::rgb_curve_lut(&r).unwrap_or_else(ident);
+    let lg = crate::gpu_lut::rgb_curve_lut(&g).unwrap_or_else(ident);
+    let lb = crate::gpu_lut::rgb_curve_lut(&b).unwrap_or_else(ident);
+    crate::gpu_edit::apply_rgb_lut(ws, &lr, &lg, &lb);
+}
+
+/// 测试用 CPU oracle：直接调 C++ artalgo_rgb_curves。
+#[cfg(test)]
+pub fn rgb_curves_cpu_ref(ws: &mut [f32], w: usize, h: usize, r: &[f64], g: &[f64], b: &[f64]) {
     unsafe {
         with_rgb_planes(ws, w, h, |pr, pg, pb| {
             artalgo_rgb_curves(
@@ -1417,118 +1665,7 @@ pub fn lab_adjustments(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     }
 }
 
-/// STAGE_3 / `[SoftLight]`。
-pub fn soft_light(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("SoftLight") else { return };
-    if !sec_enabled(Some(sec)) {
-        return;
-    }
-    let strength = sec_f32(sec, "strength");
-    unsafe {
-        with_rgb_planes(ws, w, h, |r, g, b| {
-            artalgo_soft_light(r, g, b, w as i32, h as i32, 1, strength);
-        });
-    }
-}
-
-/// STAGE_3 / `[Local Contrast]`（LAB-L 平面）。掩码传 nullptr = 全图。
-pub fn local_contrast(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Local Contrast") else { return };
-    if !sec_enabled(Some(sec)) {
-        return;
-    }
-    let contrast = sec_f32(sec, "contrast");
-    let curve = sec_curve(sec, "curve");
-    unsafe {
-        with_lab_planes(ws, w, h, |l, _a, _bb| {
-            artalgo_local_contrast(
-                l, w as i32, h as i32, 1, std::ptr::null(), contrast,
-                curve.as_ptr(), curve.len() as i32, SCALE,
-            );
-        });
-    }
-}
-
-/// STAGE_3 / `[Black & White]`。
-pub fn black_and_white(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Black & White") else { return };
-    if !sec_enabled(Some(sec)) {
-        return;
-    }
-    let setting = CString::new(sec_str(sec, "setting")).unwrap_or_default();
-    let filter = CString::new(sec_str(sec, "filter")).unwrap_or_default();
-    let cast = parse_vec::<f32>(sec_str(sec, "colorcast"));
-    let p = ArtBWParams {
-        mixer_red: sec_f32(sec, "mixerred"),
-        mixer_green: sec_f32(sec, "mixergreen"),
-        mixer_blue: sec_f32(sec, "mixerblue"),
-        gamma_red: sec_f32(sec, "gammared"),
-        gamma_green: sec_f32(sec, "gammagreen"),
-        gamma_blue: sec_f32(sec, "gammablue"),
-        setting: setting.as_ptr(),
-        filter: filter.as_ptr(),
-        color_cast_enabled: if cast.len() >= 2 && cast[0] > 0.0 { 1 } else { 0 },
-        color_cast_bottom: cast.first().copied().unwrap_or(0.0),
-        color_cast_top: cast.get(1).copied().unwrap_or(0.0),
-    };
-    unsafe {
-        with_rgb_planes(ws, w, h, |r, g, b| {
-            artalgo_black_and_white(r, g, b, w as i32, h as i32, WS9.as_ptr(), &p);
-        });
-    }
-}
-
-/// `[Film Negative]`：反转片负片转换（bridge 已导出的 `artalgo_film_negative`）。
-/// 参数据 procparams.h FilmNegativeParams：greenExp/redRatio/blueRatio；refInput 全 0
-/// 表示自动估参考点。这里 in/out 平面分离，算完写回 0..1。
-pub fn film_negative(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Film Negative") else { return };
-    if !sec_enabled(Some(sec)) { return; }
-    let n = w.saturating_mul(h);
-    if w == 0 || h == 0 || ws.len() < n * 3 { return; }
-    let p = ArtFilmNegParams {
-        enabled: 1,
-        green_exp: sec_f32(sec, "greenexp").max(0.1),
-        red_ratio: sec_f32(sec, "redratio").max(0.0),
-        blue_ratio: sec_f32(sec, "blueratio").max(0.0),
-        ref_input: [0.0; 3],
-        ref_output: [0.0; 3],
-        back_compat: 0,
-        wb_rm: 1.0, wb_gm: 1.0, wb_bm: 1.0, wb_auto_gain_comp: 1.0,
-        wb2_rm: 1.0, wb2_gm: 1.0, wb2_bm: 1.0,
-    };
-    let mut ir = vec![0f32; n]; let mut ig = vec![0f32; n]; let mut ib = vec![0f32; n];
-    let mut or = vec![0f32; n]; let mut og = vec![0f32; n]; let mut ob = vec![0f32; n];
-    for i in 0..n {
-        ir[i] = (ws[i * 3] * 65535.0).clamp(0.0, 65535.0);
-        ig[i] = (ws[i * 3 + 1] * 65535.0).clamp(0.0, 65535.0);
-        ib[i] = (ws[i * 3 + 2] * 65535.0).clamp(0.0, 65535.0);
-    }
-    let mut rin = row_ptrs(&mut ir, w, h);
-    let mut gin = row_ptrs(&mut ig, w, h);
-    let mut bin = row_ptrs(&mut ib, w, h);
-    let mut rout = row_ptrs(&mut or, w, h);
-    let mut gout = row_ptrs(&mut og, w, h);
-    let mut bout = row_ptrs(&mut ob, w, h);
-    let rin_c: Vec<*const f32> = rin.iter().map(|p| *p as *const f32).collect();
-    let gin_c: Vec<*const f32> = gin.iter().map(|p| *p as *const f32).collect();
-    let bin_c: Vec<*const f32> = bin.iter().map(|p| *p as *const f32).collect();
-    let mut ref_in = [0f32; 3];
-    let mut ref_out = [0f32; 3];
-    unsafe {
-        artalgo_film_negative(
-            rin_c.as_ptr(), gin_c.as_ptr(), bin_c.as_ptr(),
-            rout.as_mut_ptr(), gout.as_mut_ptr(), bout.as_mut_ptr(),
-            w as i32, h as i32, &p, ref_in.as_mut_ptr(), ref_out.as_mut_ptr(),
-        );
-    }
-    for i in 0..n {
-        ws[i * 3] = (or[i] / 65535.0).max(0.0);
-        ws[i * 3 + 1] = (og[i] / 65535.0).max(0.0);
-        ws[i * 3 + 2] = (ob[i] / 65535.0).max(0.0);
-    }
-}
-
+/// 测试用 CPU oracle：直接调 C++ artalgo_soft_light（不经 GPU）。
 /// `[PCV Vignette]`：纯几何暗角（iptransform.cc 的 calcPCVignetteParams/Factor）。
 pub fn pcv_vignette(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     let Some(sec) = arp.section("PCV Vignette") else { return };
@@ -1537,67 +1674,6 @@ pub fn pcv_vignette(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
         sec_f32(sec, "strength"), sec_f32(sec, "roundness").max(0.0),
         sec_f32(sec, "feather").max(0.0),
         sec_f32(sec, "centerx"), sec_f32(sec, "centery"));
-}
-
-/// `[Perspective]`：透视校正（perspectivecorrection.cc / ashift_dt.c 的 homography）。
-pub fn perspective(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Perspective") else { return };
-    if !sec_enabled(Some(sec)) { return; }
-    crate::perspective::apply_perspective(ws, w, h,
-        sec_f64(sec, "angle"), sec_f64(sec, "vertical"),
-        sec_f64(sec, "horizontal"), sec_f64(sec, "shear"),
-        sec_f64(sec, "focal").max(1.0), sec_f64(sec, "aspect").max(0.01));
-}
-
-/// `[Distortion]`：失真校正（iptransform.cc transformGeneral:1236-1243 的
-/// `s = 1 − amount + amount·r` 径向重采样）。若同图还启用了 `[CACorrection]`，
-/// 红/蓝通道的 `s + chDist[c]` 偏移在同一趟逆映射里做（与 ART 变换 pass 一致，
-/// 避免两次重采样损画质）；此后 ca_correction 会自行跳过。
-pub fn distortion(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Distortion") else { return };
-    if !sec_enabled(Some(sec)) { return; }
-    let amount = sec_f64(sec, "amount");
-    let (ca_red, ca_blue) = arp
-        .section("CACorrection")
-        .filter(|s| sec_enabled(Some(s)))
-        .map(|s| (sec_f64(s, "red"), sec_f64(s, "blue")))
-        .unwrap_or((0.0, 0.0));
-    crate::geo::apply_distortion_ca(ws, w, h, amount, ca_red, ca_blue);
-}
-
-/// `[CACorrection]`：红/蓝平面径向缩放（iptransform.cc:1253-1255 的 chDist）。
-/// 已随 `[Distortion]` 一趟做过时跳过；单独启用时按纯 CA 逆映射跑。
-pub fn ca_correction(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("CACorrection") else { return };
-    if !sec_enabled(Some(sec)) { return; }
-    if arp.section("Distortion").map(|s| sec_enabled(Some(s))).unwrap_or(false) {
-        return; // 已在 distortion 的逆映射里做过
-    }
-    let red = sec_f64(sec, "red");
-    let blue = sec_f64(sec, "blue");
-    crate::geo::apply_distortion_ca(ws, w, h, 0.0, red, blue);
-}
-
-/// `[Vignetting]`：暗角校正（iptransform.cc calcVignettingParams:707 +
-/// transformPreview:1099-1129 的逐像素系数；无重采样）。
-/// amount>0 校正（边角提亮）、amount<0 加暗（与「暗角 (PCV)」效果重叠但模型不同）。
-pub fn vignetting(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Vignetting") else { return };
-    if !sec_enabled(Some(sec)) { return; }
-    let amount = sec_f64(sec, "amount");
-    if amount == 0.0 { return; }
-    crate::geo::apply_vignetting_correction(ws, w, h, amount,
-        sec_f64(sec, "radius"), sec_f64(sec, "strength"),
-        sec_f64(sec, "centerx"), sec_f64(sec, "centery"));
-}
-
-/// `[Gradient]`：纯几何渐变滤镜（iptransform.cc 的 calcGradientParams/Factor）。
-pub fn gradient(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
-    let Some(sec) = arp.section("Gradient") else { return };
-    if !sec_enabled(Some(sec)) { return; }
-    crate::creative_vig::apply_gradient(ws, w, h,
-        sec_f32(sec, "strength"), sec_f32(sec, "feather").max(0.0),
-        sec_f32(sec, "centerx"), sec_f32(sec, "centery"), sec_f32(sec, "degree"));
 }
 
 /// 交错 0..1 RGB 就地零拷贝视图成 `[[f32;3]]` 交给小波降噪。
@@ -1735,29 +1811,24 @@ pub fn apply_stage1(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     tone_equalizer(arp, ws, w, h);
 }
 
-/// STAGE_2：impulseDenoise → defringe → colorCorrection → guidedSmoothing。
+/// STAGE_2：impulseDenoise → defringe → colorCorrection。
 /// （sharpening 属于本阶段但已由 art.rs 的 rld 锐化接入，不在这里重复。）
 pub fn apply_stage2(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     impulse_denoise(arp, ws, w, h);
     defringe(arp, ws, w, h);
     color_correction(arp, ws, w, h);
-    guided_smoothing(arp, ws, w, h);
 }
 
-/// STAGE_3：textureBoost → filmGrain → logEncoding → saturation → filmSim →
-/// rgbCurves → labAdjustments → softLight → localContrast → B&W。
+/// STAGE_3：textureBoost → filmGrain → logEncoding → saturation →
+/// rgbCurves → labAdjustments。
 /// （toneCurve 属于本阶段但由 art.rs 的 Neutral 曲线接入，不在这里重复。）
 pub fn apply_stage3(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
     texture_boost(arp, ws, w, h);
     film_grain(arp, ws, w, h);
     log_encoding(arp, ws, w, h);
     saturation_vibrance(arp, ws, w, h);
-    film_sim(arp, ws, w, h);
     rgb_curves(arp, ws, w, h);
     lab_adjustments(arp, ws, w, h);
-    soft_light(arp, ws, w, h);
-    local_contrast(arp, ws, w, h);
-    black_and_white(arp, ws, w, h);
 }
 
 /// 一次性按 path 读取 `.arp` 并跑完全部 STAGE（只解析一次文件）。

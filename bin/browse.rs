@@ -58,7 +58,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use xsee_host::{
     Rgba,
     anim::{MOTION, ease_css, inflate_rect, step_t, union_rect},
-    appicon, assoc, cache, catdb, clip, encode, extcmd, fmticon, fx, glass, glyphs, iconzoom, job,
+    appicon, assoc, cache, catdb, clip, encode, extcmd, fmticon, fx, glass, glyphs, gpu, iconzoom, job,
     menuicons, pick, cmp,
     pool::Pool,
     preview, refwin, scan, shot, sim, stamp_now, sysicon,
@@ -4363,6 +4363,17 @@ impl App {
         // 只在本目录本来就开着资源管理器窗口时跟随它的排列方式；
         // 同一个目录刷新不算换目录，否则用户刚点列头选的顺序会被打回去。
         let changed = self.dir.as_path() != Path::new(&d);
+        // 往上一层时把选中项放回"刚从哪个文件夹出来"，而不是停在".."那一行。
+        // 用旧目录是不是新目录的直接子目录来判断：刷新、前进、跳到别的分支都不还原。
+        let prev_dir = self.dir.to_string_lossy().replace('/', "\\");
+        let prev_trim = prev_dir.trim_end_matches('\\');
+        let up_target = d.trim_end_matches('\\');
+        let restore_up = prev_trim
+            .rsplit_once('\\')
+            .map(|(par, _)| {
+                !par.is_empty() && par.trim_end_matches('\\').eq_ignore_ascii_case(up_target)
+            })
+            .unwrap_or(false);
         self.dir = PathBuf::from(&d);
         self.src = Src::Folder;
         self.view_title = d.clone();
@@ -4390,6 +4401,12 @@ impl App {
         self.apply_sort();
         self.sel = if self.entries.is_empty() {
             usize::MAX
+        } else if restore_up {
+            // 返回上一层：按完整路径找回刚出来的那个文件夹；被过滤掉就退回第一张。
+            self.entries
+                .iter()
+                .position(|e| e.path.trim_end_matches('\\').eq_ignore_ascii_case(prev_trim))
+                .unwrap_or_else(|| self.entries.iter().position(|e| !e.is_dir).unwrap_or(0))
         } else {
             self.entries.iter().position(|e| !e.is_dir).unwrap_or(0)
         };
@@ -4398,7 +4415,13 @@ impl App {
         // 换目录时先记下"去问资源管理器这个文件夹怎么排"（列 + 方向），
         // 实际询问由主循环放锁后做，见主循环里的 follow_pending。
         if changed {
-            let sel0 = self.entries.get(self.sel).map(|e| e.path.clone());
+            // 还原出来的文件夹不是"进目录自动选的第一张"，别让排完序后的
+            // 那段跟随逻辑把光标又拽回第一张图。
+            let sel0 = if restore_up {
+                None
+            } else {
+                self.entries.get(self.sel).map(|e| e.path.clone())
+            };
             self.follow_pending = Some((d.clone(), sel0));
         }
         self.marked.clear();
@@ -34389,7 +34412,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
             let p = app_lock().selected_paths().into_iter().next();
             let (msg, ok) = match p {
                 Some(p) => match clip::copy_image(&p) {
-                    Ok(()) => ("图像已复制到剪贴板".to_string(), true),
+                    Ok(()) => ("图像和路径已复制到剪贴板".to_string(), true),
                     Err(e) => (e, false),
                 },
                 None => ("没有选中图片".to_string(), false),
@@ -39246,6 +39269,12 @@ fn main() {
             );
         }
     }));
+    // GPU 设备与着色器在后台预热（约 0.6s）：枚举适配器 + 编译 16 个着色器 PSO。
+    // 放主线程会把窗口创建整体推迟半秒多，秒开就没了（他 2026-11 报"没原来快"）。
+    // warmup 只是提前填 DEVICE 的 OnceLock 缓存，锐化路径 rld_sharpen 用到时会自己
+    // lazy init，所以后台失败静默忽略即可，不弹窗、不退出——真正的锐化阶段仍按
+    // 原有"失败即 panic、无 CPU 兜底"纪律处理（见 art.rs sharpen_gpu）。
+    std::thread::spawn(gpu::warmup);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // DoDragDrop 要求发起线程是单线程套间；主线程本来就有消息循环

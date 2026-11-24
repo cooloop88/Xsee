@@ -11,3 +11,7 @@
 /.trae/
 /.workbuddy/
 /work/
+
+# 调试日志 / 验证截图（程序或探针运行时产生的临时产物）
+/dbg_*.log
+/gpu_*_verify*.png

@@ -4,22 +4,6 @@
 use image::RgbaImage;
 use image::imageops::FilterType;
 
-/// 灰度：按亮度加权，alpha 不动。
-pub fn grayscale(img: &mut RgbaImage) {
-    for p in img.pixels_mut() {
-        let [r, g, b, a] = p.0;
-        let y = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32).round() as u8;
-        p.0 = [y, y, y, a];
-    }
-}
-
-pub fn invert(img: &mut RgbaImage) {
-    for p in img.pixels_mut() {
-        let [r, g, b, a] = p.0;
-        p.0 = [255 - r, 255 - g, 255 - b, a];
-    }
-}
-
 /// 自动调整：每个通道各自拉满直方图；本来就从 0 铺到 255 的通道不动。
 pub fn auto_adjust(img: &mut RgbaImage) {
     let mut lo = [255u8; 3];
@@ -83,26 +67,6 @@ fn apply_lut(img: &mut RgbaImage, lut: &[[u8; 256]; 3]) {
     }
 }
 
-/// 曝光：ev 是光圈档，+1 = 亮一倍；gamma 用查表折算。
-pub fn exposure(img: &mut RgbaImage, ev: f64, gamma: f64) {
-    let gain = 2f64.powf(ev);
-    let inv = if gamma.is_finite() && gamma > 0.01 {
-        1.0 / gamma
-    } else {
-        1.0
-    };
-    let mut lut = [0u8; 256];
-    for v in 0..256usize {
-        let x = (v as f64 / 255.0 * gain).clamp(0.0, 1.0);
-        lut[v] = (255.0 * x.powf(inv)).round().clamp(0.0, 255.0) as u8;
-    }
-    for p in img.pixels_mut() {
-        for c in 0..3 {
-            p.0[c] = lut[p.0[c] as usize];
-        }
-    }
-}
-
 /// 色相/饱和度：色相加角度（-180..180），饱和度乘系数，亮度加偏移（-1..1）。
 pub fn hue_sat(img: &mut RgbaImage, hue_deg: f64, sat: f64, bright: f64) {
     let hs = hue_deg / 360.0;
@@ -133,16 +97,6 @@ pub fn color_balance(img: &mut RgbaImage, dr: f64, dg: f64, db: f64) {
         for c in 0..3 {
             p.0[c] = (p.0[c] as i32 + sh[c]).clamp(0, 255) as u8;
         }
-    }
-}
-
-pub fn threshold(img: &mut RgbaImage, thr: u8) {
-    grayscale(img);
-    for p in img.pixels_mut() {
-        let v = if p.0[0] > thr { 255 } else { 0 };
-        p.0[0] = v;
-        p.0[1] = v;
-        p.0[2] = v;
     }
 }
 
@@ -349,33 +303,6 @@ pub fn sharpen(img: &mut RgbaImage, sigma: f32, amount: f32) {
     }
 }
 
-/// 消除斑点：3×3 中值，只动 RGB。
-pub fn despeckle(img: &mut RgbaImage) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w < 3 || h < 3 {
-        return;
-    }
-    let src = img.as_raw().clone();
-    let mut out = src.clone();
-    let mut v = [0u8; 9];
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            for c in 0..3 {
-                let mut k = 0;
-                for dy in 0..3 {
-                    for dx in 0..3 {
-                        v[k] = src[((y + dy - 1) * w + (x + dx - 1)) * 4 + c];
-                        k += 1;
-                    }
-                }
-                v.sort_unstable();
-                out[(y * w + x) * 4 + c] = v[4];
-            }
-        }
-    }
-    img.copy_from_slice(&out);
-}
-
 pub fn rotate90(img: &RgbaImage, times: u8) -> RgbaImage {
     let t = times % 4;
     let (w, h) = (img.width(), img.height());
@@ -466,19 +393,6 @@ pub fn crop(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
     let w = w.max(1).min(img.width() - x);
     let h = h.max(1).min(img.height() - y);
     image::imageops::crop_imm(img, x, y, w, h).to_image()
-}
-
-/// 透明底压成指定颜色。
-pub fn flatten_bg(img: &RgbaImage, c: [u8; 3]) -> RgbaImage {
-    let mut out = img.clone();
-    for p in out.pixels_mut() {
-        let a = p.0[3] as f32 / 255.0;
-        for i in 0..3 {
-            p.0[i] = (p.0[i] as f32 * a + c[i] as f32 * (1.0 - a)).round() as u8;
-        }
-        p.0[3] = 255;
-    }
-    out
 }
 
 fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {

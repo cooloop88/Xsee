@@ -3404,31 +3404,13 @@ fn auto_wb(planes: &[[f32; 3]], w: usize, h: usize, sat_our: [f32; 3]) -> Option
     Some(m)
 }
 
-/// RLD 锐化：默认走 GPU（失败/不支持 regime 自动回退 CPU）。
-/// `XSEE_GPU_RLD=0` 可显式关掉（排障用）；全幅档和预览降采样档共用。
-pub fn sharpen_gpu_or_cpu(ws: &mut [f32], w: usize, h: usize, radius: f32,
-                          amount: f32, contrast: f32, corner_boost: f32, corner_lat: f32) {
-    let gpu_off = std::env::var("XSEE_GPU_RLD").map(|s| s == "0").unwrap_or(false);
-    if !gpu_off {
-        match crate::gpu::rld_sharpen(ws, w as u32, h as u32, radius, amount,
-                                      contrast, corner_boost, corner_lat) {
-            Ok(()) => {
-                if std::env::var_os("XSEE_ART_DEBUG").is_some() {
-                    eprintln!("art sharpen rld: GPU {w}x{h}");
-                }
-                return;
-            }
-            Err(e) => {
-                if std::env::var_os("XSEE_ART_DEBUG").is_some() {
-                    eprintln!("art sharpen rld: GPU fallback {w}x{h} ({e})");
-                }
-            }
-        }
-    }
-    unsafe {
-        artalgo_rld_sharpen(ws.as_mut_ptr(), w as i32, h as i32,
-            radius, amount, contrast, corner_boost, corner_lat, 0.0, 0.0, w as i32, h as i32);
-    }
+/// RLD 锐化：只走 GPU，失败即 panic——没有 CPU 兜底。
+/// 实时编辑链路已移除锐化；此入口留给后期编辑/导出阶段使用。
+pub fn sharpen_gpu(ws: &mut [f32], w: usize, h: usize, radius: f32,
+                   amount: f32, contrast: f32, corner_boost: f32, corner_lat: f32) {
+    crate::gpu::rld_sharpen(ws, w as u32, h as u32, radius, amount,
+                            contrast, corner_boost, corner_lat)
+        .expect("GPU RLD 锐化失败（无 CPU 兜底）");
 }
 
 /// 全幅显影：planes 为相机 RGB（sensor 归一到 0..1），返回 BGRA。
@@ -3460,8 +3442,8 @@ pub fn render_emit(
     w: usize,
     h: usize,
     pm: Option<[f32; 4]>,
-    deconv_radius: f32,
-    want: (u32, u32),
+    _deconv_radius: f32,
+    _want: (u32, u32),
     emit: &mut dyn FnMut(Vec<u8>),
 ) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || planes.len() < w * h {
@@ -3667,47 +3649,8 @@ pub fn render_emit(
     // 供编辑窗口先贴屏（约 0.9s 出图），锐化在后台继续算，算完由最终返回值替换。
     emit(convert_ws_to_bgra(&ws, w, h));
 
-    // ② rld 锐化：ART 在 0..65535 工作空间域做，临时缩放进去再缩回。
-    // 半径优先用从 raw CFA 现算的自动半径（.arp DeconvAutoRadius=true），
-    // 否则用 .arp 写死的 DeconvRadius。
-    if let Some(sh) = arp_sharpening(path) {
-        let radius = if sh.auto_radius && deconv_radius > 0.0 { deconv_radius } else { sh.deconv_radius };
-        // amount 传原始 deconvamount（bridge 内部做 /100，和 ART 一致）
-        let amount = sh.deconv_amount;
-        if radius >= 0.2 && amount > 0.0 && w >= 8 && h >= 8 {
-            if std::env::var_os("XSEE_ART_DEBUG").is_some() {
-                eprintln!("art sharpen rld radius={} amount={} contrast={}", radius, amount, sh.contrast);
-            }
-            // 拍板①（2026-11-22）：查看档（盒子小于原图，fit-to-screen）去卷积
-            // 降到长边≤2560 算完双线性升回——超屏细节本来就被显示器抹掉；
-            // 1:1/导出（want=(0,0) 或整幅盒子）仍全幅。半径按缩放比折算。
-            let preview = want.0 > 0 && (want.0 < w as u32 || want.1 < h as u32);
-            const SHARP_CAP: usize = 2560;
-            if preview && w.max(h) > SHARP_CAP && w >= 16 && h >= 16 {
-                let mut cur = ws.clone();
-                let (mut cw, mut ch) = (w, h);
-                let mut dscale = 1.0f32;
-                while cw.max(ch) > SHARP_CAP && cw >= 16 && ch >= 16 {
-                    let (small, nw, nh) =
-                        crate::art_stages::rgb_downsample_half(&cur, cw, ch);
-                    dscale *= cw as f32 / nw as f32;
-                    cur = small;
-                    cw = nw;
-                    ch = nh;
-                }
-                for v in cur.iter_mut() { *v *= 65535.0; }
-                sharpen_gpu_or_cpu(&mut cur, cw, ch, radius / dscale, amount,
-                    sh.contrast, sh.corner_boost, sh.corner_lat);
-                for v in cur.iter_mut() { *v /= 65535.0; }
-                crate::art_stages::rgb_upsample_bilinear(&cur, cw, ch, &mut ws, w, h);
-            } else {
-                for v in &mut ws { *v *= 65535.0; }
-                sharpen_gpu_or_cpu(&mut ws, w, h, radius, amount,
-                    sh.contrast, sh.corner_boost, sh.corner_lat);
-                for v in &mut ws { *v /= 65535.0; }
-            }
-        }
-    }
+    // ② 锐化：已从实时链路移除，放到后期编辑阶段（见 sharpen_gpu）。
+    // emit 的「无锐化快速帧」与最终返回值现在内容相同，保留 emit 以维持两段式贴屏节奏。
     art_mark!("锐化");
 
     // ART STAGE_2（improcfun.cc:675-690）：sharpening(上面已做) → impulsedenoise →

@@ -28,3 +28,25 @@
   - 已删除，`xsee_glass.exe` 与 `verify.exe` 均重新编译通过（仅原有 warning）
 - [ ] T7 交用户真机双击 SRF 确认
   - 说明：颜色与缩略图/机内预览一致；细节保留的是显影全分辨率（不是 640×480 放大）
+
+# 已完成：曝光/影调类控件禁止指数放大（用户要求）
+
+用户明确要求：UI 数值不得直接当作 EV 做 2^x 指数放大（「调 1 翻倍、调 3 爆 8 倍」绝对不允许）。**一级二级全部已改**，统一为线性百分比：增益 = 1 + 值/100。
+
+- [x] E1 一级：`gpu_session.rs` `Op::Exposure` 的 `2^comp` → `1 + comp/100`（右栏曝光实际走这条）
+- [x] E2 一级：`gpu_edit.rs` `exposure()` 的 `2^comp` → `1 + comp/100`
+- [x] E3 一级：`gpu_edit.rs` 测试基准 `2^comp` → `1 + comp/100`
+- [x] E4 一级：`edit.rs` 底部弹窗 `PK::Exposure` 的 `2^ev` → `1 + ev/100`
+- [x] E5 一级：右栏曝光控件 `S_EV` → `S_PCT`（值域 −100..100 与线性公式对齐）
+- [x] E6 二级：`gpu_lut.rs` ToneEqualizer band 的 `2^(v/100×f)` → `1 + v/100×f×0.25`（v=100 最大 1.75 倍）
+- [x] E7 二级：`creative_vig.rs` 暗角 strength 的 `2^(-strength)` → `1 - strength/12`（最小 0.25，两处）
+- [x] E8 二级：`gpu_pipe.rs` ToneEqualizer pivot 的 `2^(-pivot)` → `1 - pivot/12`（两处：`tone_eq_gpu`、`record_tone_eq`）
+- 全仓扫描 `2^comp / 2^ev / 2^-pivot / 2^-strength` 已清零。未编译（按用户要求）。
+
+# 待办：自然饱和度调负值时颜色反向
+
+- [ ] S1 `gpu_point.hlsl:159-178` 的 `saturation_main`：自造公式 `boost = 1 + vib*3*(1-chroma)` 两向都错。
+  - 负值：vib=-1 且 chroma<0.667 时 boost<0，色差符号翻转 → 颜色反向；ART 保号幂函数永不反向，只趋向黑白。
+  - 正值：×3 系数让低饱和色最多放大 3.85 倍，比普通饱和度 100（统一 2 倍）还浓烈；ART 用 `|x|^(1-param/1000)` 只有 1.02~1.35 倍，所以才叫「自然」饱和度。
+  - 另有两个机制差异：ART 逐色差分量各自算幂（色差小的放大更多），我们三个通道共用一个由最大色差决定的 boost；ART 口径 /1000，我们 /100，同数值强度差 10 倍。
+  - 已改：`gpu_point.hlsl` 的 vibrance 分支改为 GPU 版保号幂函数 `sign(d)*pow(|d|, 1-vib*0.1)`（vib=v/100，等价 ART 的 1-param/1000），逐色差分量各自变换，中性灰/噪声保护保留。系数 3 的自造放大已删除。

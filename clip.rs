@@ -534,8 +534,44 @@ pub fn copy_image(path: &str) -> Result<(), String> {
             }
         }
         let _ = GlobalUnlock(mem);
-        put_clipboard(mem)
+        put_clipboard_with_path(mem, path)
     }
+}
+
+/// 图像连同它的文件路径一起进剪贴板：CF_DIB 给 Word/PS 粘贴图片，
+/// CF_UNICODETEXT 让粘到地址栏/聊天框里的是这张图的路径。
+/// 两种格式必须在同一次 OpenClipboard 里投放，否则 EmptyClipboard 会把先放的清掉。
+unsafe fn put_clipboard_with_path(mem: HGLOBAL, path: &str) -> Result<(), String> {
+    OpenClipboard(None).map_err(|e| e.to_string())?;
+    let inner = (|| -> Result<(), String> {
+        EmptyClipboard().map_err(|e| e.to_string())?;
+        SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(mem.0))).map_err(|e| e.to_string())?;
+        // 路径只是附加项：分配或投放失败不该让"复制图像"整体失败。
+        // 和资源管理器一样把正斜杠归一，粘出去的路径能直接用。
+        let wide: Vec<u16> = path
+            .replace('/', "\\")
+            .encode_utf16()
+            .chain(std::iter::once(0u16))
+            .collect();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let p = GlobalLock(h);
+            if p.is_null() {
+                let _ = GlobalFree(Some(h));
+            } else {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p as *mut u16, wide.len());
+                let _ = GlobalUnlock(h);
+                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(h.0))).is_err() {
+                    let _ = GlobalFree(Some(h));
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = CloseClipboard();
+    if inner.is_err() {
+        let _ = GlobalFree(Some(mem));
+    }
+    inner
 }
 
 /// 把一块已经填好的 HGLOBAL 投进剪贴板。打开/清空/投放三步任何一步失败都不能把

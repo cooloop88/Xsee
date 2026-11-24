@@ -68,10 +68,6 @@ fn bench_stage1_点算子() {
         crate::art_stages::tone_equalizer(&arp, ws, PW, PH)
     });
 
-    let arp = mk("[SoftLight]\nEnabled=true\nstrength=30\n");
-    bench("soft_light", 8, &pristine, |ws| {
-        crate::art_stages::soft_light(&arp, ws, PW, PH)
-    });
 
     let arp = mk("[WhiteBalance]\nEnabled=true\ntemperature=8000\ntint=10\n");
     bench("white_balance", 8, &pristine, |ws| {
@@ -104,10 +100,6 @@ fn bench_stage2_lab与降噪() {
         crate::art_stages::color_correction(&arp, ws, PW, PH)
     });
 
-    let arp = Arp::parse("[Smoothing]\nEnabled=true\nmode_1=0\nchannel_1=0\nradius_1=3\nepsilon_1=0.01\niterations_1=1\n");
-    bench("guided_smoothing", 3, &pristine, |ws| {
-        crate::art_stages::guided_smoothing(&arp, ws, PW, PH)
-    });
 
     let arp = Arp::parse("[Denoise]\nEnabled=true\nluminance=15\nchrominance=15\nnlstrength=10\nnldetail=0\n");
     bench("denoise_小波+nlmeans", 2, &pristine, |ws| {
@@ -159,15 +151,7 @@ fn bench_stage3_特效() {
         crate::art_stages::lab_adjustments(&arp, ws, PW, PH)
     });
 
-    let arp = Arp::parse("[Local Contrast]\nEnabled=true\ncontrast=20\ncurve=DCT_Linear;\n");
-    bench("local_contrast", 3, &pristine, |ws| {
-        crate::art_stages::local_contrast(&arp, ws, PW, PH)
-    });
 
-    let arp = Arp::parse("[Black & White]\nEnabled=true\nsetting=Custom\nmixerred=40\nmixergreen=30\nmixerblue=30\n");
-    bench("black_and_white", 8, &pristine, |ws| {
-        crate::art_stages::black_and_white(&arp, ws, PW, PH)
-    });
 
     let arp = Arp::parse("[RGB Curves]\nEnabled=true\nrcurve=DCT_Spline;0;0;0.5;0.5;1;1;\ngcurve=DCT_Spline;0;0;0.5;0.5;1;1;\nbcurve=DCT_Spline;0;0;0.5;0.5;1;1;\n");
     bench("rgb_curves", 8, &pristine, |ws| {
@@ -184,20 +168,8 @@ fn bench_stage3_特效() {
 fn bench_几何变换() {
     let pristine = make_ws(PW, PH);
 
-    let arp = Arp::parse("[Distortion]\nEnabled=true\namount=0.05\n[CACorrection]\nEnabled=true\nred=0.0002\nblue=-0.0002\n");
-    bench("distortion+ca(rust)", 5, &pristine, |ws| {
-        crate::art_stages::distortion(&arp, ws, PW, PH)
-    });
 
-    let arp = Arp::parse("[Perspective]\nEnabled=true\nvertical=0.05\nhorizontal=0\nshear=0\nfocal=1\naspect=1\nangle=0\n");
-    bench("perspective(rust)", 5, &pristine, |ws| {
-        crate::art_stages::perspective(&arp, ws, PW, PH)
-    });
 
-    let arp = Arp::parse("[Vignetting]\nEnabled=true\namount=20\nradius=50\nstrength=1\ncenterx=0\ncentery=0\n");
-    bench("vignetting_correction(rust)", 8, &pristine, |ws| {
-        crate::art_stages::vignetting(&arp, ws, PW, PH)
-    });
 }
 
 #[test]
@@ -371,7 +343,6 @@ mod heap_probe {
         probe("impulse_denoise", &mk("[Impulse Denoising]\nEnabled=true\nthreshold=20\n"), |a, ws, w, h| crate::art_stages::impulse_denoise(a, ws, w, h));
         probe("defringe", &mk("[Defringing]\nEnabled=true\nradius=2\nthreshold=13\nhuecurve=DCT_Linear;\n"), |a, ws, w, h| crate::art_stages::defringe(a, ws, w, h));
         probe("color_correction", &mk("[ColorCorrection]\nEnabled=true\nmode_1=Combined\nabscale_1=1\na_1=0\nb_1=0\nsloper_1=1\nslopeg_1=1\nslopeb_1=1\noffsetr_1=0\noffsetg_1=0\noffsetb_1=0\npowerr_1=1\npowerg_1=1\npowerb_1=1\npivotr_1=1\npivotg_1=1\npivotb_1=1\ncompressionr_1=0\ncompressiong_1=0\ncompressionb_1=0\ninsaturation_1=20\noutsaturation_1=0\nhueshift_1=30\nhslgamma_1=1\n"), |a, ws, w, h| crate::art_stages::color_correction(a, ws, w, h));
-        probe("guided_smoothing", &mk("[Smoothing]\nEnabled=true\nmode_1=0\nchannel_1=0\nradius_1=3\nepsilon_1=0.01\niterations_1=1\n"), |a, ws, w, h| crate::art_stages::guided_smoothing(a, ws, w, h));
         probe("denoise", &mk("[Denoise]\nEnabled=true\nluminance=15\nchrominance=15\nnlstrength=10\nnldetail=0\n"), |a, ws, w, h| crate::art_stages::denoise(a, ws, w, h));
         probe("sharpen_usm", &mk("[Sharpening]\nEnabled=true\nmethod=usm\nradius=2\namount=100\ncontrast=20\nthreshold=0\n"), |a, ws, w, h| crate::art_stages::sharpen(a, ws, w, h));
         probe("texture_boost", &mk("[TextureBoost]\nEnabled=true\nstrength=30\ndetailthreshold=20\niterations=2\n"), |a, ws, w, h| crate::art_stages::texture_boost(a, ws, w, h));
@@ -380,9 +351,6 @@ mod heap_probe {
         probe("saturation", &mk("[Saturation]\nEnabled=true\nsaturation=20\nvibrance=10\n"), |a, ws, w, h| crate::art_stages::saturation_vibrance(a, ws, w, h));
         probe("rgb_curves", &mk("[RGB Curves]\nEnabled=true\nrcurve=DCT_Spline;0;0;0.5;0.5;1;1;\ngcurve=DCT_Spline;0;0;0.5;0.5;1;1;\nbcurve=DCT_Spline;0;0;0.5;0.5;1;1;\n"), |a, ws, w, h| crate::art_stages::rgb_curves(a, ws, w, h));
         probe("lab_adjustments", &mk("[Luminance Curve]\nEnabled=true\nbrightness=10\ncontrast=10\nchromaticity=5\n"), |a, ws, w, h| crate::art_stages::lab_adjustments(a, ws, w, h));
-        probe("soft_light", &mk("[SoftLight]\nEnabled=true\nstrength=30\n"), |a, ws, w, h| crate::art_stages::soft_light(a, ws, w, h));
-        probe("local_contrast", &mk("[Local Contrast]\nEnabled=true\ncontrast=20\ncurve=DCT_Linear;\n"), |a, ws, w, h| crate::art_stages::local_contrast(a, ws, w, h));
-        probe("black_and_white", &mk("[Black & White]\nEnabled=true\nsetting=Custom\nmixerred=40\nmixergreen=30\nmixerblue=30\n"), |a, ws, w, h| crate::art_stages::black_and_white(a, ws, w, h));
         println!("HEAP_PROBE 全部 22 个算子跑完，堆结构合法");
     }
 }

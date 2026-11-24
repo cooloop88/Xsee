@@ -28,24 +28,24 @@ fn normn(a: f32, b: f32, n: i32) -> f32 {
 
 // ============================================================ PCV 暗角
 
-struct PcvParams {
-    oe_a: f32, oe_b: f32,
-    oe1_a: f32, oe1_b: f32,
-    oe2_a: f32, oe2_b: f32,
-    ie_mul: f32, ie1_mul: f32, ie2_mul: f32,
-    sepmix: f32, feather: f32,
-    x1: i32, x2: i32, y1: i32, y2: i32,
-    ex: i32, ey: i32, ew: i32, eh: i32,
-    sep: i32,
-    super_ellipse: bool,
-    portrait: bool,
-    scale: f32,
-    fadeout_mul: f32,
+pub struct PcvParams {
+    pub oe_a: f32, pub oe_b: f32,
+    pub oe1_a: f32, pub oe1_b: f32,
+    pub oe2_a: f32, pub oe2_b: f32,
+    pub ie_mul: f32, pub ie1_mul: f32, pub ie2_mul: f32,
+    pub sepmix: f32, pub feather: f32,
+    pub x1: i32, pub x2: i32, pub y1: i32, pub y2: i32,
+    pub ex: i32, pub ey: i32, pub ew: i32, pub eh: i32,
+    pub sep: i32,
+    pub super_ellipse: bool,
+    pub portrait: bool,
+    pub scale: f32,
+    pub fadeout_mul: f32,
 }
 
 /// 对应 iptransform.cc:891 `calcPCVignetteParams`（crop 恒关：ew/eh=整图）。
-fn pcv_params(w: usize, h: usize, strength: f32, roundness: f32, feather: f32,
-              center_x: f32, center_y: f32) -> PcvParams {
+pub fn pcv_params(w: usize, h: usize, strength: f32, roundness: f32, feather: f32,
+                  center_x: f32, center_y: f32) -> PcvParams {
     let oW = w as f32;
     let oH = h as f32;
     let rnd = roundness / 100.0;
@@ -100,7 +100,7 @@ fn pcv_params(w: usize, h: usize, strength: f32, roundness: f32, feather: f32,
             x1, x2, y1, y2, ex, ey,
             ew: ew.round() as i32, eh: eh.round() as i32,
             sep: sep_v, super_ellipse, portrait: ew < eh,
-            scale: if strength >= 6.0 { 0.0 } else { 2.0f32.powf(-strength) },
+            scale: (1.0 - strength / 12.0).max(0.25),
             fadeout_mul,
         };
     }
@@ -113,7 +113,7 @@ fn pcv_params(w: usize, h: usize, strength: f32, roundness: f32, feather: f32,
         x1, x2, y1, y2, ex, ey,
         ew: ew.round() as i32, eh: eh.round() as i32,
         sep: sep_v, super_ellipse, portrait: ew < eh,
-        scale: if strength >= 6.0 { 0.0 } else { 2.0f32.powf(-strength) },
+        scale: (1.0 - strength / 6.0).max(0.0),
         fadeout_mul,
     }
 }
@@ -154,104 +154,6 @@ fn pcv_factor(p: &PcvParams, x: i32, y: i32) -> f32 {
     val
 }
 
-// ============================================================ 渐变
-
-struct GradParams {
-    angle_is_zero: bool,
-    transpose: bool,
-    bright_top: bool,
-    scale: f32,
-    topmul: f32,
-    botmul: f32,
-    ta: f64,
-    xc: f64,
-    yc: f64,
-    ys: f64,
-    ys_inv: f64,
-    top_edge_0: f64,
-    saved_h: i32, // 原始 h（gp.h），transpose 分支算 gx 用
-}
-
-/// 对应 iptransform.cc:737 `calcGradientParams`。
-fn grad_params(w: usize, h: usize, strength: f32, feather: f32,
-               center_x: f32, center_y: f32, degree: f32) -> GradParams {
-    let saved_h = h as i32;
-    let (mut ww, mut hh) = (w as f64, h as f64);
-    let mut angle = (degree as f64 / 180.0) * PI;
-    angle = angle.rem_euclid(2.0 * PI);
-    let mut cx = center_x as f64 / 200.0 + 0.5;
-    let mut cy = center_y as f64 / 200.0 + 0.5;
-    let mut transpose = false;
-    let mut bright_top = false;
-    let mut angle_is_zero = false;
-    if angle.cos().abs() < 0.707 {
-        transpose = true;
-        angle += 0.5 * PI;
-        std::mem::swap(&mut cx, &mut cy);
-        cx = 1.0 - cx;
-    }
-    angle = angle.rem_euclid(2.0 * PI);
-    if angle > 0.5 * PI && angle < PI {
-        angle += PI;
-        bright_top = true;
-    } else if angle >= PI && angle < 1.5 * PI {
-        angle -= PI;
-        bright_top = true;
-    }
-    if angle.abs() < 0.001 || (angle - 2.0 * PI).abs() < 0.001 {
-        angle = 0.0;
-        angle_is_zero = true;
-    }
-    if transpose { bright_top = !bright_top; std::mem::swap(&mut ww, &mut hh); }
-    let scale = 1.0 / 2.0f64.powf(strength as f64);
-    let (topmul, botmul) = if bright_top { (1.0, scale) } else { (scale, 1.0) };
-    let ta = angle.tan();
-    let xc = ww * cx;
-    let yc = hh * cy;
-    let mut ys = (hh * hh + ww * ww).sqrt() * (feather as f64 / 100.0) / angle.cos();
-    let mut ys_inv = 1.0 / ys;
-    let top_edge_0 = yc - ys / 2.0;
-    if ys < 1.0 / hh { ys_inv = 0.0; ys = 0.0; }
-    GradParams {
-        angle_is_zero, transpose, bright_top,
-        scale: scale as f32, topmul: topmul as f32, botmul: botmul as f32,
-        ta, xc, yc, ys, ys_inv, top_edge_0, saved_h,
-    }
-}
-
-/// 对应 iptransform.cc:826 `calcGradientFactor`。
-fn grad_factor(g: &GradParams, x: i32, y: i32) -> f32 {
-    let gy = if g.transpose { x } else { y };
-    if g.angle_is_zero {
-        let edge = g.top_edge_0;
-        if (gy as f64) < edge { return g.topmul; }
-        if (gy as f64) >= edge + g.ys { return g.botmul; }
-        let mut val = ((gy as f64 - edge) * g.ys_inv) as f32;
-        if g.bright_top { val = 1.0 - val; }
-        val *= (PI / 2.0) as f32;
-        let shaped = if g.scale < 1.0 { pow3f(val.sin()) } else { 1.0 - pow3f(val.cos()) };
-        return g.scale + shaped * (1.0 - g.scale);
-    }
-    let gx = if g.transpose { g.hh_i32() - y - 1 } else { x };
-    let top_edge = g.top_edge_0 - g.ta * (gx as f64 - g.xc);
-    if (gy as f64) < top_edge { return g.topmul; }
-    if (gy as f64) >= top_edge + g.ys { return g.botmul; }
-    let mut val = ((gy as f64 - top_edge) * g.ys_inv) as f32;
-    val = if g.bright_top { 1.0 - val } else { val };
-    val *= (PI / 2.0) as f32;
-    let shaped = if g.scale < 1.0 { pow3f(val.sin()) } else { 1.0 - pow3f(val.cos()) };
-    g.scale + shaped * (1.0 - g.scale)
-}
-
-impl GradParams {
-    #[inline]
-    fn hh_i32(&self) -> i32 {
-        // transpose 时 gx = h - y - 1，h 是转置后的高（原 w），用 xc/ww 无法直接取，
-        // 这里存一份：见 grad_params 里 hh 已在 xc/yc 计算时用掉，补一个字段更稳妥。
-        self.saved_h
-    }
-}
-
 // ============================================================ 公开入口
 
 /// PCV 暗角：对交错 RGB(0..1) 逐像素乘 PCV 因子。
@@ -274,21 +176,3 @@ pub fn apply_pcv(ws: &mut [f32], w: usize, h: usize,
     }
 }
 
-/// 渐变滤镜：对交错 RGB(0..1) 逐像素乘渐变因子。
-pub fn apply_gradient(ws: &mut [f32], w: usize, h: usize,
-                      strength: f32, feather: f32,
-                      center_x: f32, center_y: f32, degree: f32) {
-    let n = w.saturating_mul(h);
-    if w == 0 || h == 0 || ws.len() < n * 3 { return; }
-    // strength==0 恒等跳过；负值提亮（ART Gradient −5..5），scale=1/2^strength>1。
-    if strength == 0.0 { return; }
-    let g = grad_params(w, h, strength, feather, center_x, center_y, degree);
-    for y in 0..h {
-        for x in 0..w {
-            let f = grad_factor(&g, x as i32, y as i32);
-            if (f - 1.0).abs() < 1e-6 { continue; }
-            let k = (y * w + x) * 3;
-            ws[k] *= f; ws[k + 1] *= f; ws[k + 2] *= f;
-        }
-    }
-}
