@@ -58,7 +58,7 @@ use windows::core::{HSTRING, PCWSTR, PWSTR};
 use xsee_host::{
     Rgba,
     anim::{MOTION, ease_css, inflate_rect, step_t, union_rect},
-    appicon, assoc, cache, catdb, clip, encode, extcmd, fmticon, fx, glass, glyphs, gpu, iconzoom, job,
+    appicon, assoc, cache, catdb, clip, encode, extcmd, fmticon, fx, glass, glyphs, iconzoom, job,
     menuicons, pick, cmp,
     pool::Pool,
     preview, refwin, scan, shot, sim, stamp_now, sysicon,
@@ -5595,6 +5595,34 @@ fn zones(a: &App, rc: RECT, _menu_h: i32) -> Zones {
         row: s.row,
     };
     let zr = s.layout.zone_rects(rc, k, &zi);
+    // 右栏开合那 0.22 秒里，网格右缘冻结到终态：卡片只按终态列数排一次，动画全程
+    // 不重排（编辑窗同款，用户 2026-11-24 定的规矩）。根因是几何每帧变——右栏是推挤
+    // 网格的，grid.right 跟着 insp_t 逐帧变，列数跟着变，卡片就逐帧挪；跟采样/重画
+    // 速度无关，靠改采样治不好。右栏本体仍用实时 insp_t 照常滑过——它本就是浮在
+    // 网格上的一层。拨到终态让卡片在动画起步那一帧跳一次（那时注意力在刚点的按钮
+    // 上），到动画终点实时 grid 正好等于冻结值，收尾不会再跳。
+    // 左栏这里不用管：layout 里 grid.left 用的是固定 left_w，不随 rail_t 变，浮层
+    // 布局下网格本来就冻结，开合只是把栏盖上去/撤下来。
+    // 阈值和下面"动画中走 insp_bake 烘焙"的 moving 判定（insp_t>0 && <1）严格一致：
+    // 两头那两帧若一边冻结、一边还走烘焙/现画，口径对不上就是右栏面板/滚动条"抖一下"。
+    let insp_animating = a.insp_t > 0.0 && a.insp_t < 1.0;
+    let (grid_r, gsb_r, page_r) = if insp_animating {
+        let mut zf = zi;
+        zf.insp_t = if any_page { 1.0 } else { 0.0 };
+        // 切页那 3px 推入(page_dy)也拨到终态 0：它直接叠在 page 的 top/bottom 上，
+        // 点页签开栏时 page_t 和 insp_t 两条动画同时在跑，page_dy 每帧变 → 冻结的
+        // 页矩形每帧上下挪几像素 → 烘焙图跟着重烘，面板里的字/滚动条就轻微上下抖
+        // （用户 2026-11-24 报的"面板里面内容还有点抖"）。insp_bake 里同样钉 0。
+        zf.page_dy = 0;
+        let fr = s.layout.zone_rects(rc, k, &zf);
+        // page 也冻结到终态：insp_bake 永远按终态宽烘焙（want 强制 insp_t=1），绘制的
+        // page 必须是同一终态矩形，烘焙图与现画才逐像素一致——否则落位/起步切换那两帧
+        // 内容（含页内滚动条）会跳。面板 insp 仍用实时 insp_t 滑动，clip 到它即可实现
+        // "内容随面板展开逐渐露出"，全程不重排。
+        (fr.grid, fr.gsb, fr.page)
+    } else {
+        (zr.grid, zr.gsb, zr.page)
+    };
     // 目录树浮片贴着**展开后**的左栏右缘往外摆，并留一道和弹层同宽的缝。
     // `zone_rects` 里的 x 是按 `L.left.w`（栏收起那条边）算的：栏一摊开，树就压进栏里，
     // 看着像挂在"展开前"的位置（他 2026-11-08 报的）。这里改读当前栏右缘——展开动画
@@ -5626,7 +5654,7 @@ fn zones(a: &App, rc: RECT, _menu_h: i32) -> Zones {
         right: zr.dock.left,
         bottom: zr.dock.top,
     };
-    let page_rect = zr.page;
+    let page_rect = page_r;
     let pv = if a.pane_pv && a.dock_tab == 2 {
         page_rect
     } else {
@@ -5647,8 +5675,8 @@ fn zones(a: &App, rc: RECT, _menu_h: i32) -> Zones {
         insp: if any_page { zr.insp } else { none },
         tree,
         pv,
-        grid: zr.grid,
-        gsb: zr.gsb,
+        grid: grid_r,
+        gsb: gsb_r,
         hint: if a.bar_status { hint } else { none },
         status: if a.bar_status { zr.dock } else { none },
         spv: none,
@@ -26894,6 +26922,12 @@ fn retire_overlay(legacy: &Path) {
 /// 打开编辑器窗口。整合进主程序后，编辑器是主进程内的一个窗口（和查看窗口同一范式），
 /// 由主消息循环驱动；保存后仍通过 WM_COPYDATA 回传主窗口，主窗口在 WM_EDIT_SAVED 重扫目录。
 unsafe fn launch_editor(hwnd: HWND, path: &str) {
+    // 只有编辑链才用 GPU，而且它走的是 dx12::shared() 那台设备（gpu::DEVICE 是 RLD
+    // 独立那条，现在只有测试在用）。后台把共享设备建起来，和建窗并行；PSO 仍在
+    // gpu_session/gpu_pipe 首次用到时编译。失败静默忽略，执行阶段照旧报错。
+    std::thread::spawn(|| {
+        let _ = xsee_host::dx12::shared();
+    });
     let (skin, density) = {
         let g = app_lock();
         (g.skin.clone(), g.density.clone())
@@ -28317,9 +28351,12 @@ unsafe fn insp_bake(
     }
     // 摊开到底那一档的页矩形：把 insp_t 临时拨到 1 让 zones 算一遍，算完立刻还回去。
     let keep_t = a.insp_t;
+    let keep_dy = a.page_dy;
     a.insp_t = 1.0;
+    a.page_dy = 0; // 与 zones 冻结口径一致：页矩形不许带逐帧的切页推入偏移
     let zf = zones(a, rc, mh);
     a.insp_t = keep_t;
+    a.page_dy = keep_dy;
     let want = if zf.pv.right > zf.pv.left {
         zf.pv
     } else {
@@ -30184,11 +30221,12 @@ unsafe fn anim_tick(hwnd: HWND) {
         g.page_t = 0.0;
     }
     g.page_t = step_t(g.page_t, true, dt, MOTION);
-    g.page_dy = if g.page_t < 1.0 {
-        ((1.0 - ease_css(g.page_t)) * 3.0 * g.th.scale).round() as i32
-    } else {
-        0
-    };
+    // 切页那 3px 推入偏移取消：它是 `round((1-ease)*3*scale)`，按整数像素阶梯跳变，
+    // 0.22 秒里从 3~4px 一格一格掉到 0，整块页内容（文字+滚动条）跟着上下挪两三次——
+    // 用户 2026-11-24 报的「页签开/关时面板内容抖两三下」就是这个。右栏已开着时
+    // insp_t=1，不走 zones 里的开合冻结分支，这一路之前没人管。切页的视觉反馈本来
+    // 就靠页签颜色/下划线切换表达，不再挪内容，page_t 继续跑只用于驱动重画脏区。
+    g.page_dy = 0;
     // 顶条胶囊的长度：目标就是这一帧量出来的内容宽（`path_w`），实际宽度沿底坞摊开
     // 那一个拍子（MOTION）追过去。换目录时路径段数一变，胶囊是"长出来 / 缩回去"，
     // 而不是瞬间跳一截——和下栏展开、收回是同一套观感（他 2026-11-02 要的）。
@@ -39269,12 +39307,9 @@ fn main() {
             );
         }
     }));
-    // GPU 设备与着色器在后台预热（约 0.6s）：枚举适配器 + 编译 16 个着色器 PSO。
-    // 放主线程会把窗口创建整体推迟半秒多，秒开就没了（他 2026-11 报"没原来快"）。
-    // warmup 只是提前填 DEVICE 的 OnceLock 缓存，锐化路径 rld_sharpen 用到时会自己
-    // lazy init，所以后台失败静默忽略即可，不弹窗、不退出——真正的锐化阶段仍按
-    // 原有"失败即 panic、无 CPU 兜底"纪律处理（见 art.rs sharpen_gpu）。
-    std::thread::spawn(gpu::warmup);
+    // GPU 不在这里预热：浏览路径（含 RAW 显影）已经把锐化移出实时链路，根本不用 GPU。
+    // 共享设备改到打开编辑窗时再在后台建（见 launch_editor），免得没开编辑器的人
+    // 平白为 NVIDIA 用户态驱动那 200 MB 映像和几十兆工作集买单。
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // DoDragDrop 要求发起线程是单线程套间；主线程本来就有消息循环

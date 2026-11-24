@@ -1143,6 +1143,20 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
         row: 0,
     };
     let z = th.layout.zone_rects(rc, k, &zi);
+    // 右栏开合的 0.22 秒里，画布右缘锁定到**终态**：图只在第一帧按终态算一次尺寸，
+    // 动画全程不重缩。否则 wall_r 每帧变 → zoom_at 每帧变 → 图整块重缩，
+    // 采样点逐帧挪，看着就是"中间图像像素在跳"（用户 2026-11-24 确认的抖）。
+    // 右栏本体仍用 z.insp（真实 insp_t）照常滑动——它本来就是浮在画布上的一层。
+    // 拨到终态会在动画起步时让图尺寸跳一次，但那时注意力在刚点的按钮上；
+    // 到动画终点 z.wall_r 正好等于这个值，收尾不会再跳。
+    let animating = g.insp_t > 0.001 && g.insp_t < 0.999;
+    let wall_r = if animating {
+        let mut zf = zi;
+        zf.insp_t = if g.insp_open { 1.0 } else { 0.0 };
+        th.layout.zone_rects(rc, k, &zf).wall_r
+    } else {
+        z.wall_r
+    };
     let mut title = z.pill;
     // 关闭栏并进上栏本体，和主窗同一条规则：顶条的面一直铺到窗钮右缘（同一个圆角、
     // 同一条边）。右缘位置与三枚钮的格子/内衬/缝全部取同一批皮肤槽
@@ -1186,7 +1200,8 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
             // 编辑窗没有左栏：画布左边直接贴窗口内缘，只留一道边距。
             left: rc.left + e_l + th.layout.left.gap_px(k, m),
             top: z.wall_t,
-            right: z.wall_r,
+            // 右栏动画期间锁终态（见上），图不跟着每帧重缩。
+            right: wall_r,
             bottom: z.wall_b,
         },
     }
@@ -1203,6 +1218,12 @@ fn shown_wh(g: &Ed) -> (u32, u32) {
         (g.iw, g.ih)
     }
 }
+
+/// 缩放手感：滚一格标准滚轮（delta=120）/ 点一次菜单 = 1.25 倍，总量和改造前一致。
+/// 滚轮按 delta 大小取幂：高精度滚轮/触控板给小 delta 时按比例小幅缩放（如 delta=30
+/// 仅 ×1.057），把一个物理滚轮格拆成多"小格"平滑放大，滚一格总量仍是 1.25。
+const ZOOM_PER_NOTCH: f64 = 1.25;
+const WHEEL_DELTA: f64 = 120.0;
 
 fn zoom_at(g: &Ed, cv: RECT) -> f64 {
     if g.fit {
@@ -2913,7 +2934,7 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             let rc = client(hwnd);
             let l = lay(rc, &g);
             let z = zoom_at(&g, l.canvas);
-            let nz = if id == M_ZOOMIN { z * 1.25 } else { z / 1.25 };
+            let nz = if id == M_ZOOMIN { z * ZOOM_PER_NOTCH } else { z / ZOOM_PER_NOTCH };
             g.fit = false;
             g.zoom = nz.clamp(0.02, 32.0);
         }
@@ -3659,12 +3680,10 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
                 let qy = sy + ((clip.top - ir.top) as f64 * fy).round() as i32;
                 let qw = ((clip.right - clip.left) as f64 * fx).round().max(1.0) as i32;
                 let qh = ((clip.bottom - clip.top) as f64 * fy).round().max(1.0) as i32;
-                // 图在动时人眼分辨不出插值细节，用系统快速采样换流畅：
-                // ① 拖动平移——每帧重缩整块可见图；
-                // ② 右栏摊开/收拢动画——wall_r 跟着 insp_t 变，画布每帧跟着重缩，
-                //    这一路 drag_pan 是空的，之前漏了，还是走 HALFTONE，收回一次卡一次。
-                // 两种情形任一成立都用 COLORONCOLOR；动画到头/松手那一帧条件自然失效，
-                // 自动恢复 HALFTONE 高画质，静观无损。
+                // 拖动平移 / 右栏开合都用 COLORONCOLOR：跟手优先，且几何已在 lay() 里
+                // 冻结到右栏终态，动画期间每帧源矩形和目标矩形完全相同，快速采样不会
+                // 逐帧挪采样点；HALFTONE 在这里只会白烧 CPU（用户 2026-11-24 实测掉帧）。
+                // 动画到头条件自然失效，自动恢复 HALFTONE 高画质。
                 let pane_animating = g.insp_t > 0.001 && g.insp_t < 0.999;
                 let stretch_mode = if g.drag_pan.is_some() || pane_animating {
                     COLORONCOLOR
@@ -8554,7 +8573,8 @@ unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
         return;
     }
     let z = zoom_at(&g, l.canvas);
-    let nz = (z * if delta > 0 { 1.25 } else { 0.8 }).clamp(0.02, 32.0);
+    // 按 delta 比例取幂：标准一格(120)=1.25 倍，与改造前总量一致；小 delta 则细分。
+    let nz = (z * ZOOM_PER_NOTCH.powf(delta as f64 / WHEEL_DELTA)).clamp(0.02, 32.0);
     let ir = img_rect(&g, l.canvas, l.client);
     let ix = (x - ir.left) as f64 / z;
     let iy = (y - ir.top) as f64 / z;
