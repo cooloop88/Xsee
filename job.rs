@@ -1130,6 +1130,12 @@ fn psd_scaled(path: &str, bw: u32, bh: u32) -> Option<(u32, u32, u32, u32, Vec<u
             None => raw,
         }
     };
+    // 目标就是原尺寸（编辑窗的 PSD 打开、看图线的整幅）时**不要再过一遍 WIC**：
+    // 那条路会先把 bgra 抄进一张 WIC 位图、再抄出一份同尺寸结果，白搭两整幅
+    // 内存与两次全幅拷贝（50MP = 每份 200MB，打开那一刻的峰值就是这么来的）。
+    if crate::dec::fit(sw, sh, bw, bh) == (sw, sh) {
+        return Some((sw, sh, sw, sh, bgra));
+    }
     let factory = FACTORY.with(|f| f.clone());
     unsafe {
         let bmp = factory

@@ -6,6 +6,13 @@
 //
 // 每个新算子在这里加一个 entry，Rust 侧在 gpu_edit.rs 里加对应调用即可。
 
+// 逐像素 kernel 的线性下标。`Dispatch` 每个维度的线程组上限是 65535：
+// 大图（> 65535*256 = 1677 万像素）groups.x 会溢出（22MP 算出 87310），
+// D3D12 直接判非法参数、整条 GPU 链静默失败。CPU 侧因此把 (g,1,1) 折成
+// (65535, ceil(g/65535), 1) 两维发（见 dx12::Cmd::dispatch），这里把 y 折回线性。
+// **只用于 256 线程的逐像素 kernel**；按行处理（64 线程）的不要用这个宏。
+#define PX_ID(tid) ((tid).x + (tid).y * (65535u * 256u))
+
 cbuffer Uni : register(b0)
 {
     uint  n          : packoffset(c0.x);  // 元素总数（w*h*3）
@@ -47,7 +54,7 @@ RWStructuredBuffer<float> buf : register(u0);
 [numthreads(256, 1, 1)]
 void exposure_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n) { return; }
     float v = buf[i];
     buf[i] = max(v * exp_scale - blackv, 0.0);
@@ -58,7 +65,7 @@ void exposure_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void white_balance_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n) { return; }
     uint c = i % 3u;
     float gain = (c == 0u) ? gr : ((c == 1u) ? gg : gb);
@@ -70,7 +77,7 @@ void white_balance_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void lut_apply_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n) { return; }
     uint k = (uint)(buf[i] * 65535.0); // C++ f[(int)x] 是截断
     k = min(k, lut_n - 1u);
@@ -81,7 +88,7 @@ void lut_apply_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void rgb_lut_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n) { return; }
     uint k = (uint)(buf[i] * 65535.0);
     k = min(k, lut_n - 1u);
@@ -94,7 +101,7 @@ void rgb_lut_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void channel_mixer_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n || i % 3u != 0u) { return; }
     float r = buf[i], g = buf[i + 1], b = buf[i + 2];
     buf[i]     = max(r * m00 + g * m01 + b * m02, 0.0);
@@ -106,7 +113,7 @@ void channel_mixer_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void to_linear_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n) { return; }
     float v = buf[i];
     buf[i] = v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
@@ -115,7 +122,7 @@ void to_linear_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void to_display_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n) { return; }
     float v = saturate(buf[i]);
     buf[i] = v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
@@ -127,7 +134,7 @@ void to_display_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void bgra_to_ws_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint p = tid.x;
+    uint p = PX_ID(tid);
     if (p >= n) { return; }
     uint c = asuint(lutbuf[p]);                 // u1: 打包 BGRA（按位重解释 float→uint）
     float b = float(c & 0xFFu) / 255.0;
@@ -141,7 +148,7 @@ void bgra_to_ws_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void ws_to_bgra_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint p = tid.x;
+    uint p = PX_ID(tid);
     if (p >= n) { return; }
     float r = buf[p * 3u];
     float g = buf[p * 3u + 1u];
@@ -158,7 +165,7 @@ void ws_to_bgra_main(uint3 tid : SV_DispatchThreadID)
 [numthreads(256, 1, 1)]
 void saturation_main(uint3 tid : SV_DispatchThreadID)
 {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= n || i % 3u != 0u) { return; } // 每像素只算一次（i 是像素首通道）
     float rv = buf[i], gv = buf[i + 1], bv = buf[i + 2];
     float l = rv * lum_r + gv * lum_g + bv * lum_b;

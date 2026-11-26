@@ -335,12 +335,19 @@ struct Ed {
     look: Look,
     hwnd: HWND,
     path: PathBuf,
-    img: RgbaImage,
-    orig: RgbaImage,
+    /// 当前显示图 = `render_all_panes(基准, 四页参数)`。只**整体换掉**、从不就地改像素，
+    /// 所以能和 `orig` / 基准共引用同一块内存（state 为空时三者就是同一块）。
+    img: Arc<RgbaImage>,
+    /// 原始图（重放基准链的源）。与 `img` 同源时是同一块内存，`Arc::ptr_eq` 能判。
+    orig: Arc<RgbaImage>,
     /// 首图还在后台解码（RAW 全分辨率显影要 1 秒级）：窗口已弹出，画布显示"加载中"。
     loading: bool,
     /// 解码失败的提示（画布上替代"加载中"显示）。
     load_err: Option<String>,
+    /// 最近一次存盘的结果（一句话），挂在标题栏上。
+    /// 存盘失败必须让用户看见：否则「点了保存什么也没发生」和「已经存好」
+    /// 在界面上完全无法区分——这正是 2026-11-26 那次「保存不了」的实际成因。
+    save_msg: Option<String>,
     /// 当前加载代号：后台解完回传时比一下，过期的结果丢掉（换图快时不会把旧图贴上来）。
     load_gen: u64,
     iw: u32,
@@ -348,9 +355,15 @@ struct Ed {
     zoom: f64,
     fit: bool,
     pan: (i32, i32),
-    // 命令历史：一步一条 HistoryOp，无限步数。撤销=反做、重做=重做。
-    undo: Vec<HistoryOp>,
-    redo: Vec<HistoryOp>,
+    // 编辑状态：所有改动都落成参数，显示图由 render_base + 四页参数现算。
+    /// 算子链，按用户实际操作顺序排列（裁剪/旋转/缩放/调色都在这一条里）。
+    ops: Vec<EditOp>,
+    // 历史：一步一份全量参数快照（几 KB，零像素）。撤销 = 换快照重算。
+    undo: Vec<EditState>,
+    redo: Vec<EditState>,
+    /// 打开这张图时的初始状态（全默认）。撤销回它就等于没改，用来判脏——
+    /// 比全图像素比较便宜得多，也不受「参数换了但图恰好一样」干扰。
+    base_state: EditState,
     /// 正在进行的操作（同控件反复调合并成一步，换控件/离开功能才定案）。
     active_op: Option<ActiveOp>,
     crop_mode: bool,
@@ -395,17 +408,24 @@ struct Ed {
     /// 右栏曲线控件的控制点序列 `[pane][ci]`：曲线类控件存 `Some(vec)`，其余 None。
     /// 与 pane_vals 平行，拖动/序列化/预览快照都按同一扁平 ci 索引。
     pane_curves: Vec<Vec<Option<Vec<f64>>>>,
-    /// 右栏预览基准：进编辑页/确定后 = 当前图；拖滑杆在这张上算，取消就还回它。
+    /// 基准 = `orig` 经 geoms/docks 算出来的那张（**不含**右栏参数）。
+    /// 它是**可丢弃缓存**，不是历史：state 一变就置 None，下次要用时由 `ensure_base`
+    /// 按 state 现算。所以它永远等于原图经参数链的结果，不会把右栏参数烘第二遍。
     pane_prev: Option<Arc<RgbaImage>>,
+    /// 超限图（>26.8MP）的视口块。None = 显存里放的是整幅（正常路径，行为不变）。
+    /// 基准一变就清空，由 `ensure_view_tile` 按当前可见区域重裁。
+    view: Option<ViewBlock>,
     /// 右栏预览底图缓存（全分辨率，按基准 Arc 身份判命中）。
     pane_small: SmallPair,
     /// 右栏正拖着第几条滑杆（和底坞的 `row_drag` 分开）。
     pane_drag: Option<usize>,
-    /// 右栏正在键盘输入的数值框：`(扁平控件序号, 输入缓冲)`。
+    /// 右栏正在键盘输入的数值框：`(扁平控件序号, 输入缓冲, 是否已敲过键)`。
+    /// 第三项支撑「第一次按键替换整串」：没有它，点进框再打 5 会得到
+    /// 「12.505」而不是「5」（2026-11-26 核对发现）。
     /// 数值框是自绘的，不走原生 EDIT 子窗（那种要建/毁子窗，锁内 DestroyWindow
     /// 会同步回调把 UI 线程钉死）；这里沿用底坞 Resize 框那套软件输入：
     /// 点进框 → 收数字/退格 → Enter 提交、Esc 取消，光标复用 caret 定时器。
-    pane_num: Option<(usize, String)>,
+    pane_num: Option<(usize, String, bool)>,
     /// 合框曲线编辑器（RGB 曲线 / HSL 均衡 / 亮度曲线）的当前通道：
     /// 组首扁平序号 → 组内通道下标（0..组员数）。ART 的形式：一框多通道 + 切换钮。
     pane_curve_chn: std::collections::HashMap<usize, usize>,
@@ -462,9 +482,12 @@ struct Ed {
     /// 先登记的排在表尾，反序命中就是"先登记者优先"，和旧 `dlg_rows` 逐点一致。
     dlg_ui: crate::ui::control::Ui,
     /// 打开参数框时那张图。拖滑块时的预览一律从它身上算，取消就整张还回它
-    dlg_base: Option<RgbaImage>,
-    /// 预览底图：整张原图（确定/取消仍走 `dlg_base`）。实际出图尺寸由 preview_async
-    /// 按当前 zoom 经 `preview_target_wh` 决定，不再固定 1100px。
+    /// 打开参数框时那张图（取消就整张还回它）。用 `Arc` 与 `dlg_prev` 共引用：
+    /// 以前这两份是各自深拷的同一张图，50MP 就是白占 200MB；预览每次拖动还会再
+    /// 深拷一份（`Arc::new(g.dlg_base.clone())`）——三份拷贝全没了。
+    dlg_base: Option<Arc<RgbaImage>>,
+    /// 预览底图：与 `dlg_base` **同一个 Arc**（不再深拷第二份）。实际出图尺寸由
+    /// `preview_async` 按当前 zoom 经 `preview_target_wh` 决定，不再固定 1100px。
     /// 几何类（Resize/Rotate）始终整张原图、不降采样。
     /// Arc 是给后台预览线用的——每次拖动快照只加引用计数，不整张深拷贝。
     dlg_prev: Option<Arc<RgbaImage>>,
@@ -513,18 +536,21 @@ fn ed() -> &'static Mutex<Ed> {
             look: Look::default(),
             hwnd: HWND::default(),
             path: PathBuf::new(),
-            img: RgbaImage::new(1, 1),
-            orig: RgbaImage::new(1, 1),
+            img: Arc::new(RgbaImage::new(1, 1)),
+            orig: Arc::new(RgbaImage::new(1, 1)),
             loading: false,
             load_err: None,
+            save_msg: None,
             load_gen: 0,
             iw: 1,
             ih: 1,
             zoom: 1.0,
             fit: true,
             pan: (0, 0),
+            ops: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            base_state: EditState::default(),
             active_op: None,
             crop_mode: false,
             crop: None,
@@ -559,6 +585,7 @@ fn ed() -> &'static Mutex<Ed> {
                 .collect(),
             wheel_cache: None,
             pane_prev: None,
+            view: None,
             pane_small: SmallPair::default(),
             pane_drag: None,
             pane_num: None,
@@ -1209,14 +1236,27 @@ fn lay(rc: RECT, g: &Ed) -> Lay {
 
 /// 当前实际贴屏的图尺寸：与 paint 里贴屏三分支同优先级（右栏预览 > 底坞预览 > 主图）。
 /// 显示映射（fit/zoom/pan）统一用它，保证预览帧与完整帧尺寸不跳、位置不偏。
+/// 图片在屏幕上的逻辑尺寸：**永远等于原图/基准图的尺寸**，与"这一帧贴的是哪张缓冲"无关。
+///
+/// 这里原先会在有预览缓冲时返回缓冲尺寸，前提是"预览与主图同尺寸"。预览改成
+/// 降采样出图（`preview_target_wh` 封顶 4MP）之后这个前提就不成立了：
+/// 186MP 的图（19308×9654）拖滑杆时 `shown_wh` 变成 2828×1414，`img_rect` 按它乘
+/// zoom，画面立刻缩成一小块；松手预览缓冲被清空后又"还原"——就是 2026-11-26 用户
+/// 实测的「改一下变成很小的图，改完又恢复」。
+///
+/// 贴图那条路用的是 `cover_crop(src_w, src_h, ir)`，本来就把任意尺寸的源盖进 ir，
+/// 所以矩形按原图算不会让降采样预览画偏。
 fn shown_wh(g: &Ed) -> (u32, u32) {
-    if g.pane_out_wh.0 > 0 && !g.pane_out_bgra.is_empty() {
-        g.pane_out_wh
-    } else if g.prev_wh.0 > 0 && !g.prev_bgra.is_empty() {
-        g.prev_wh
-    } else {
-        (g.iw, g.ih)
+    // 加载中能上屏的只有快速帧（半尺寸真解码，几秒的大图靠它先占位）：
+    // 显示映射必须按快速帧自己的尺寸算。
+    //
+    // 恒返回 `(g.iw, g.ih)` 之后这里出过两个问题：首次打开时 `iw/ih` 还是 0，
+    // `img_rect` 宽高为 0、整帧不贴，用户对着空白等好几秒才见图；换图时又按
+    // **上一张**的尺寸铺，新旧宽高比不同就被 `cover_crop` 裁掉一边。
+    if g.loading && g.prev_wh.0 > 0 && g.prev_wh.1 > 0 {
+        return g.prev_wh;
     }
+    (g.iw, g.ih)
 }
 
 /// 缩放手感：滚一格标准滚轮（delta=120）/ 点一次菜单 = 1.25 倍，总量和改造前一致。
@@ -1439,26 +1479,25 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
     });
     // 记下这一张：拖滑块时的预览都从它身上算，取消就还回它。
     // 关闭询问那一页没有参数也不预览，没必要为此复制一整张图。
-    g.dlg_base = if kind == PK::Exit || kind == PK::About {
+    // **只取一个 Arc**：`dlg_base` 与 `dlg_prev` 以前各深拷一份同一张图，
+    // 50MP 白占 400MB；现在两份共引用，拖动预览也只加引用计数。
+    let base = if kind == PK::Exit || kind == PK::About {
         None
     } else {
         Some(g.img.clone())
     };
+    g.dlg_base = base.clone();
     // 参数功能占住底坞那一条：预览基准就是整张原图（和 dlg_base 同一张）。
     // 出图尺寸不在这里定死——由 preview_async 按当前 zoom 经 preview_target_wh 决定：
     // fit 时≈画布尺寸、1:1 时=原图分辨率，缩放变了自动重出，不再固定 1100px 发虚。
     // Resize/Rotate 是几何类、松手才算，preview_async 里保留整张原图不降采样。
     DLG_SMALL.lock().unwrap().clear();
-    if !kind.docked() {
-        g.dlg_prev = None;
-    } else {
-        g.dlg_prev = Some(Arc::new(g.img.clone()));
-    }
-    g.prev_bgra.clear();
+    g.dlg_prev = if kind.docked() { base } else { None };
+    release_vec(&mut g.prev_bgra);
     g.prev_wh = (0, 0);
     // 打开下栏参数框时也要清右栏预览缓冲：paint 优先贴 pane_out_bgra，
     // 不清就一直显示上次右栏调参那帧，下栏拖滑块看不到效果（表现为"下栏失效"）。
-    g.pane_out_bgra.clear();
+    release_vec(&mut g.pane_out_bgra);
     g.pane_out_wh = (0, 0);
     // 上一代的预览结果全作废：旧后台线就算算完也贴不上来。
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
@@ -1485,247 +1524,433 @@ unsafe fn open_param(hwnd: HWND, g: &mut Ed, kind: PK) {
 unsafe fn refresh_dib(g: &mut Ed) {
     g.iw = g.img.width();
     g.ih = g.img.height();
+    // 基准换了，视口块跟着作废：下一帧按新几何重裁重传。
+    g.view = None;
+    // 任何改基准图的路径（加载/旋转/翻转/裁剪/撤销重放/换图）都经这里。
+    // GPU 权威模式下同步把新基准上传显存，显示链才不会采到旧尺寸/旧像素。
+    gpu_upload_base(g);
+    // 诊断落点：设了 XSEE_MEM_DUMP 才会写（没设时只多一次 env::var）。
+    mem_dump(g, "refresh");
+    // 尺寸可能刚变（裁剪/旋转/改尺寸/撤销重放）：旧平移量按新边界重夹，
+    // 否则放大状态裁一刀，图就整个飞出画布（见 reclamp_view）。
+    reclamp_view(g);
 }
 
-/// 一步历史：记录「哪个控件从什么变成了什么」，撤销 = 反做（写回 old），重做 = 重做。
-/// 参数是绝对的，所以「反做」只需把值写回 old 再统一重渲，不需要反向推演。
-/// 这是 Photoshop 式命令历史——每一步独立、可反做、可分步，天然处理先后依赖。
-enum HistoryOp {
-    /// 右栏标量控件（滑杆/勾选/下拉）变更：页 + 扁平序号 + 旧值。
-    PaneVal { pane: usize, i: usize, old: f64 },
-    /// 右栏成对控件（色轮 a/b）变更：一次拖动同时改两个相邻控件，合并成一步。
-    PanePair { pane: usize, i: usize, old_a: f64, old_b: f64 },
-    /// 右栏曲线控件变更：页 + 扁平序号 + 旧点序列。
-    PaneCurve { pane: usize, i: usize, old: Vec<f64> },
-    /// 右栏卡片电源开关变更：页 + 卡序号 + 旧开关态。
-    PaneCard { pane: usize, card: usize, old: bool },
-    /// 旋转 90/180/270（times∈1..=3）：可逆，撤销 = 反向旋转 (4-times)%4 次。
-    /// 作用在 img 与 pane_prev（基准）两张上，右栏参数保留（选 A 语义）。
-    Rotate { times: u8 },
-    /// 水平/垂直翻转：可逆，撤销 = 再翻一次。同样双写 img 与 pane_prev。
+/// 丢掉一份全幅 Vec 的**容量**。`Vec::clear()` 只把长度清零、容量照留：一帧 50MP
+/// 的 BGRA 是 200MB，预览/快速帧用过一次之后这块堆会一直挂在 `Ed` 上，直到下次
+/// 同尺寸写入才复用、否则永远不还——这是「拖过一次滑块，内存就再也下不来」的真凶之一。
+/// 大缓冲一律换成新的空 Vec（8MB 以下留给小图，反复分配不划算）。
+fn release_vec(v: &mut Vec<u8>) {
+    if v.capacity() >= (8 << 20) {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+// ---------------------------------------------------------------- 编辑状态（ART 式全参数）
+//
+// 编辑窗的每一处改动都落成「参数」，不再有「把算子写进基准」这种破坏性动作。
+// 任意时刻的显示图 = render_all_panes(render_base(orig, ops), 四页参数)。
+// 历史存的是 EditState 全量快照，一步一份、零像素——这就是 ART 的 ProcParams 做法，
+// 也是「历史绝不存图」铁律的最终形态：不再需要逆操作，撤销 = 换一份快照重算。
+
+/// 一条编辑算子。**顺序有意义**：先缩放再裁剪和先裁剪再缩放不是同一件事，
+/// 所以几何与底坞必须装在同一个列表里，按用户实际操作的先后重放。
+#[derive(Clone, Copy, PartialEq)]
+enum EditOp {
+    /// 裁掉一块。坐标相对「当前图」（不是原图），因为前序算子可能已经改过尺寸。
+    Crop { x: u32, y: u32, w: u32, h: u32 },
+    /// 顺转 90° 的倍数（1..=3）。
+    Rotate90 { times: u8 },
+    /// 水平/垂直翻转。
     Flip { horizontal: bool },
-    /// 改像素操作（裁剪/灰度/反相/自动色阶/归一化/消除斑点/底坞确定）：存改前整图用于还原。
-    /// 这类操作不可「反演」，只能靠整图还原（数量少、频率低，代价可接受）。
-    /// `old_prev` 是改前的右栏基准：撤销时一起还原。否则基准丢了，右栏参数会叠到
-    /// 「已经带参数的那张旧图」上再算一遍——双重烘焙（选 A 语义：参数保留、只动基准）。
-    Image { old_img: RgbaImage, old_prev: Option<Arc<RgbaImage>> },
+    /// 底坞：改尺寸。
+    Resize { w: f64, h: f64 },
+    /// 底坞：任意角旋转（双线性，画布扩大到刚好装下）。
+    RotateAny { deg: f64 },
+    Hue { vals: [f64; 3] },
+    Sharpen { vals: [f64; 3] },
+    Balance { vals: [f64; 3] },
+    /// 自动色阶：只存统计结果（6 字节），重放时原样重建 LUT，不重新统计。
+    AutoLevel { lo: [u8; 3], hi: [u8; 3] },
 }
 
-/// 正在进行的操作（尚未定案进历史）。同一个控件上反复调只更新、不 push；
-/// 换控件 / 离开功能时才把上一步定案写进 undo 栈。
+/// 底坞参数框的确定动作 → 一条算子。不进历史的页种（退出/选文件/关于）返回 None。
+impl EditOp {
+    fn from_dlg(d: &Dlg) -> Option<EditOp> {
+        let v = d.vals;
+        Some(match d.kind {
+            PK::Resize => EditOp::Resize { w: v[0], h: v[1] },
+            PK::Rotate => EditOp::RotateAny { deg: v[0] },
+            PK::Hue => EditOp::Hue { vals: v },
+            PK::Sharpen => EditOp::Sharpen { vals: v },
+            PK::Balance => EditOp::Balance { vals: v },
+            PK::Exit | PK::Pick | PK::About => return None,
+        })
+    }
+}
+
+/// 一步编辑的完整参数快照。**零像素**——这是历史栈里唯一被反复克隆的东西。
+/// 一份大约几 KB（四页参数 + 曲线点 + 算子表），对齐 ART 的 2~8KB/步。
+#[derive(Clone)]
+struct EditState {
+    /// 算子链，按发生顺序排列：裁剪/旋转/缩放/调色全在这一条里。
+    ops: Vec<EditOp>,
+    vals: Vec<Vec<f64>>,
+    curves: Vec<Vec<Option<Vec<f64>>>>,
+    card_on: Vec<Vec<bool>>,
+}
+
+impl Default for EditState {
+    fn default() -> Self {
+        Self {
+            ops: Vec::new(),
+            vals: Vec::new(),
+            curves: Vec::new(),
+            card_on: Vec::new(),
+        }
+    }
+}
+
+/// 正在进行的操作：一份「改之前」的全量快照 + 控件身份。
+/// 同一控件反复调只保留最早那份快照；换控件 / 离开功能时定案进 undo 栈。
 struct ActiveOp {
-    /// 控件身份：区分「同一控件」用。pane + 扁平序号；卡片用 pane + 负下标；像素操作用特殊值。
+    /// 控件身份：区分「同一控件」用。pane + 扁平序号；卡片也是 pane + 卡序号。
     key: (usize, i32),
-    /// 定案时要写进历史的旧值（该控件第一次被改时的值）。
-    old_val: f64,
-    /// 成对控件（色轮）的第二个旧值。
-    old_b: f64,
-    /// 曲线控件的旧点序列。
-    old_curve: Vec<f64>,
-    /// 卡片开关的旧态。
-    old_card: bool,
-    /// 这一步是哪种控件。
-    kind: ActiveKind,
+    /// 该控件第一次被改之前的状态（全量，零像素）。
+    before: EditState,
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum ActiveKind {
-    Val,
-    Pair,
-    Curve,
-    Card,
+/// 抓一份当前状态的快照。几 KB，零像素。
+fn snapshot(g: &Ed) -> EditState {
+    EditState {
+        ops: g.ops.clone(),
+        vals: g.pane_vals.clone(),
+        curves: g.pane_curves.clone(),
+        card_on: g.pane_card_on.clone(),
+    }
 }
 
-/// 把当前正在进行的操作定案，写进撤销栈（若其值与初值不同）。
+/// 把一份快照写回工作状态。基准是 state 的派生物，state 一变就整块作废，
+/// 下次需要时由 `ensure_base` 按新 state 现算。
+fn restore(g: &mut Ed, s: EditState) {
+    g.ops = s.ops;
+    g.pane_vals = s.vals;
+    g.pane_curves = s.curves;
+    g.pane_card_on = s.card_on;
+    g.pane_prev = None;
+    g.pane_small = SmallPair::default();
+    g.pane_num = None;
+}
+
+/// 两份快照是不是同一状态。浮点按 1e-9 判等——滑杆吸附后是稳定值，
+/// 但也别用 `==` 去赌两次 clone 出来的位模式。
+fn same_state(a: &EditState, b: &EditState) -> bool {
+    if a.ops != b.ops || a.card_on != b.card_on {
+        return false;
+    }
+    if a.vals.len() != b.vals.len() || a.curves.len() != b.curves.len() {
+        return false;
+    }
+    for (x, y) in a.vals.iter().zip(&b.vals) {
+        if x.len() != y.len() {
+            return false;
+        }
+        for (p, q) in x.iter().zip(y) {
+            if (p - q).abs() > 1e-9 {
+                return false;
+            }
+        }
+    }
+    a.curves == b.curves
+}
+
+/// 一条算子作用到 base 上。失败返回 Err——宁可报错，也不静默跳过让状态停在半路。
+fn apply_op(base: &RgbaImage, op: &EditOp) -> Result<RgbaImage, String> {
+    match op {
+        EditOp::Crop { x, y, w, h } => Ok(edit::crop(base, *x, *y, *w, *h)),
+        EditOp::Rotate90 { times } => Ok(edit::rotate90(base, *times % 4)),
+        EditOp::Flip { horizontal } => Ok(if *horizontal {
+            edit::flip_h(base)
+        } else {
+            edit::flip_v(base)
+        }),
+        EditOp::Resize { w, h } => dock_render(base, PK::Resize, [*w, *h, 0.0]),
+        EditOp::RotateAny { deg } => dock_render(base, PK::Rotate, [*deg, 0.0, 0.0]),
+        EditOp::Hue { vals } => dock_render(base, PK::Hue, *vals),
+        EditOp::Sharpen { vals } => dock_render(base, PK::Sharpen, *vals),
+        EditOp::Balance { vals } => dock_render(base, PK::Balance, *vals),
+        EditOp::AutoLevel { lo, hi } => dlg_run_gpu(base, &auto_levels_lut(*lo, *hi))
+            .ok_or_else(|| "自动色阶重放失败（GPU 链无输出）".to_string()),
+    }
+}
+
+/// 底坞那几种页 → 复用既有 `render_param` 分支。只为传 kind+vals 造一个占位 Dlg。
+fn dock_render(base: &RgbaImage, kind: PK, vals: [f64; 3]) -> Result<RgbaImage, String> {
+    let d = Dlg {
+        kind,
+        rect: RECT::default(),
+        vals,
+        focus: usize::MAX,
+        buf: String::new(),
+        keep: true,
+        aspect: 1.0,
+    };
+    render_param(base, &d).ok_or_else(|| format!("「{}」重放失败（GPU 链无输出）", kind.title()))
+}
+
+/// 按 state 算出基准：原图 → 算子链。
+/// 空 state 直接还回 `orig` 的 Arc（零拷贝）——打开图那一刻基准就是原图。
+fn render_base_arc(orig: &Arc<RgbaImage>, ops: &[EditOp]) -> Result<Arc<RgbaImage>, String> {
+    if ops.is_empty() {
+        return Ok(orig.clone());
+    }
+    let mut base = (**orig).clone();
+    for op in ops {
+        base = apply_op(&base, op)?;
+    }
+    Ok(Arc::new(base))
+}
+
+/// 保证 `pane_prev` 可用：没有就按当前 state 现算一次。
+/// 这是**唯一**的基准确立入口——不再有「拿当前显示图当基准」的兜底，
+/// 所以基准永远等于 `orig` 经参数链的结果，不会把右栏参数烘第二遍。
+fn ensure_base(g: &mut Ed) -> bool {
+    if g.pane_prev.is_some() {
+        return true;
+    }
+    match render_base_arc(&g.orig, &g.ops) {
+        Ok(b) => {
+            g.pane_prev = Some(b);
+            true
+        }
+        Err(e) => {
+            gpu_log(&format!("ensure_base FAIL（{e}）"));
+            false
+        }
+    }
+}
+
+/// 定案：把这轮拖动的起点快照压进 undo 栈，前提是状态真的变了。
+/// 值没实际变（拖回原值 / 点了一下没动）就不记一步。
 fn commit_active(g: &mut Ed) {
     let Some(a) = g.active_op.take() else { return };
-    // 值没实际变（拖回原值 / 点了一下没动）就不记一步。
-    let changed = match a.kind {
-        ActiveKind::Val => {
-            let cur = g.pane_vals.get(a.key.0).and_then(|v| v.get(a.key.1.max(0) as usize)).copied();
-            cur.map(|c| (c - a.old_val).abs() > 1e-9).unwrap_or(false)
-        }
-        ActiveKind::Pair => {
-            let i = a.key.1.max(0) as usize;
-            let ca = g.pane_vals.get(a.key.0).and_then(|v| v.get(i)).copied();
-            let cb = g.pane_vals.get(a.key.0).and_then(|v| v.get(i + 1)).copied();
-            ca.zip(cb).map(|(x, y)| (x - a.old_val).abs() > 1e-9 || (y - a.old_b).abs() > 1e-9).unwrap_or(false)
-        }
-        ActiveKind::Curve => {
-            let cur = g.pane_curves.get(a.key.0).and_then(|v| v.get(a.key.1.max(0) as usize)).cloned().flatten();
-            cur.map(|c| c != a.old_curve).unwrap_or(false)
-        }
-        ActiveKind::Card => {
-            let cur = g.pane_card_on.get(a.key.0).and_then(|v| v.get(a.key.1.max(0) as usize)).copied();
-            cur.map(|c| c != a.old_card).unwrap_or(false)
-        }
-    };
-    if !changed {
+    if same_state(&a.before, &snapshot(g)) {
         return;
     }
-    let op = match a.kind {
-        ActiveKind::Val => {
-            HistoryOp::PaneVal { pane: a.key.0, i: a.key.1.max(0) as usize, old: a.old_val }
-        }
-        ActiveKind::Pair => {
-            HistoryOp::PanePair { pane: a.key.0, i: a.key.1.max(0) as usize, old_a: a.old_val, old_b: a.old_b }
-        }
-        ActiveKind::Curve => {
-            HistoryOp::PaneCurve { pane: a.key.0, i: a.key.1.max(0) as usize, old: a.old_curve }
-        }
-        ActiveKind::Card => {
-            HistoryOp::PaneCard { pane: a.key.0, card: a.key.1.max(0) as usize, old: a.old_card }
-        }
-    };
-    g.undo.push(op);
+    g.undo.push(a.before);
     g.redo.clear();
-}
-
-/// 改值前调用：记录该控件的旧值到 active_op，实现「同控件反复调合并成一步」。
-/// 若 active_op 指向不同控件/不同类型，先把旧的那步定案，再开新的。
-fn record_pane_change(g: &mut Ed, pane: usize, i: usize, kind: ActiveKind) {
-    let key = (pane, i as i32);
-    if let Some(a) = &g.active_op {
-        if a.key == key && a.kind == kind {
-            return; // 同一控件：旧值已记录，不再重复
-        }
-        commit_active(g); // 换控件/换类型：定案上一步
-    }
-    // 改值即置脏：右栏参数 commit 是异步的，若等 WM_EDCOMMIT 落地才在 set_img 里
-    // 置脏，那「改值后、落地前」这窗口关窗/切图会误判不脏而丢改动。
     g.dirty = true;
-    let (old_val, old_b, old_curve, old_card) = match kind {
-        ActiveKind::Val => {
-            let old = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(0.0);
-            (old, 0.0, Vec::new(), false)
-        }
-        ActiveKind::Pair => {
-            let a = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(0.0);
-            let b = g.pane_vals.get(pane).and_then(|v| v.get(i + 1)).copied().unwrap_or(0.0);
-            (a, b, Vec::new(), false)
-        }
-        ActiveKind::Curve => {
-            let old = g.pane_curves.get(pane).and_then(|v| v.get(i)).cloned().flatten().unwrap_or_default();
-            (0.0, 0.0, old, false)
-        }
-        ActiveKind::Card => {
-            let old = g.pane_card_on.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(true);
-            (0.0, 0.0, Vec::new(), old)
-        }
-    };
-    g.active_op = Some(ActiveOp { key, old_val, old_b, old_curve, old_card, kind });
 }
 
-/// 记一步「改像素」操作（裁剪/旋转/底坞确定/灰度/反相/归一化/翻转/消除斑点等）：
-/// 把改前的 img/bgra 存进撤销栈，撤销时整张还原。这类操作不可反演，只能整图还原。
-fn push_image_op(g: &mut Ed) {
-    g.undo.push(HistoryOp::Image {
-        old_img: g.img.clone(),
-        old_prev: g.pane_prev.clone(),
-    });
-    g.redo.clear();
+/// 改值前调用：第一次碰这个控件时抓一份全量快照，之后同控件的连续改动都算同一步。
+/// 换控件先把上一步定案，再开新的。
+fn begin_edit(g: &mut Ed, key: (usize, i32)) {
+    let same = g.active_op.as_ref().map(|a| a.key == key).unwrap_or(false);
+    if same {
+        return; // 同一控件：起点快照已抓，不再重复
+    }
+    commit_active(g); // 换控件：定案上一步
+    // 改值即置脏：右栏参数 commit 是异步的，若等 WM_EDCOMMIT 落地才置脏，
+    // 那「改值后、落地前」这窗口关窗/切图会误判不脏而丢改动。
+    g.dirty = true;
+    g.active_op = Some(ActiveOp { key, before: snapshot(g) });
 }
 
-/// 反做/重做一步历史操作，并返回「逆操作」（用于压入反向栈实现 redo）。
-/// 参数类：读出当前值生成逆 op，再写回 op 里的 old 值。
-/// 像素类：当前整图即逆 op，再还原整图。
-fn apply_history_op(g: &mut Ed, op: HistoryOp) -> HistoryOp {
-    match op {
-        HistoryOp::PaneVal { pane, i, old } => {
-            let cur = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(old);
-            if pane < g.pane_vals.len() && i < g.pane_vals[pane].len() {
-                g.pane_vals[pane][i] = old;
-            }
-            HistoryOp::PaneVal { pane, i, old: cur }
-        }
-        HistoryOp::PanePair { pane, i, old_a, old_b } => {
-            let ca = g.pane_vals.get(pane).and_then(|v| v.get(i)).copied().unwrap_or(old_a);
-            let cb = g.pane_vals.get(pane).and_then(|v| v.get(i + 1)).copied().unwrap_or(old_b);
-            if pane < g.pane_vals.len() {
-                if i < g.pane_vals[pane].len() {
-                    g.pane_vals[pane][i] = old_a;
-                }
-                if i + 1 < g.pane_vals[pane].len() {
-                    g.pane_vals[pane][i + 1] = old_b;
-                }
-            }
-            HistoryOp::PanePair { pane, i, old_a: ca, old_b: cb }
-        }
-        HistoryOp::PaneCurve { pane, i, old } => {
-            let cur = g.pane_curves.get(pane).and_then(|v| v.get(i)).cloned().flatten().unwrap_or_else(|| old.clone());
-            if pane < g.pane_curves.len() && i < g.pane_curves[pane].len() {
-                g.pane_curves[pane][i] = Some(old);
-            }
-            HistoryOp::PaneCurve { pane, i, old: cur }
-        }
-        HistoryOp::PaneCard { pane, card, old } => {
-            let cur = g.pane_card_on.get(pane).and_then(|v| v.get(card)).copied().unwrap_or(old);
-            if pane < g.pane_card_on.len() && card < g.pane_card_on[pane].len() {
-                g.pane_card_on[pane][card] = old;
-            }
-            HistoryOp::PaneCard { pane, card, old: cur }
-        }
-        HistoryOp::Rotate { times } => {
-            // 撤销旋转 = 反向旋转 (4 - times) % 4 次。逆操作 = 原来的 times。
-            unsafe { rotate_img_state(g, (4 - times % 4) % 4); }
-            HistoryOp::Rotate { times }
-        }
-        HistoryOp::Flip { horizontal } => {
-            // 翻转是自逆：再翻一次即还原。逆操作 = 自己。
-            unsafe { flip_img_state(g, horizontal); }
-            HistoryOp::Flip { horizontal }
-        }
-        HistoryOp::Image { old_img, old_prev } => {
-            let cur_img = g.img.clone();
-            let cur_prev = g.pane_prev.clone();
-            g.img = old_img;
-            g.iw = g.img.width();
-            g.ih = g.img.height();
-            // 基准跟着一起还原：右栏参数继续相对改前的基准叠加，不会双重烘焙。
-            g.pane_prev = old_prev;
-            g.pane_small = SmallPair::default();
-            HistoryOp::Image { old_img: cur_img, old_prev: cur_prev }
-        }
+/// GPU 权威模式：基准刚换过，显存里的那一帧已作废。按最终参数补跑一次，
+/// 让 `current_image` 立刻是撤销/重放后的画面。和 `pane_commit` 同一个出口。
+fn gpu_rerun_panes(g: &Ed) {
+    let (txt, any) = render_all_arp_text(&g.pane_vals, &g.pane_curves, &g.pane_card_on);
+    if !any {
+        return;
+    }
+    let arp = crate::art_stages::Arp::parse(&txt);
+    let ops = crate::art_stages::try_gpu_ops(&arp);
+    if let Err(e) = crate::gpu_session::run_gpu(&ops) {
+        gpu_log(&format!("history rerun FAIL {e}"));
     }
 }
 
-/// 撤销/重做后统一重渲：把 base + 四页参数重新叠加成 g.img，并刷新贴屏缓冲。
-/// 需要 base（pane_prev）；若 base 已被清（如 Image 还原后），用当前 g.img 重建。
-unsafe fn re_render_after_history(g: &mut Ed) {
-    let base = g.pane_prev.clone().unwrap_or_else(|| Arc::new(g.img.clone()));
-    g.pane_prev = Some(base.clone());
-    let img = render_all_panes(&base, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
-    g.img = img;
-    refresh_dib(g);
-    // 预览缓冲与降采样缓存作废，避免贴旧帧。
-    g.pane_out_bgra.clear();
+/// 换图后的公共收尾：作废预览缓冲、降采样缓存、在飞回执与裁剪框。
+unsafe fn after_image_change(g: &mut Ed) {
+    release_vec(&mut g.pane_out_bgra);
     g.pane_out_wh = (0, 0);
     g.pane_small = SmallPair::default();
-    g.prev_bgra.clear();
+    release_vec(&mut g.prev_bgra);
     g.prev_wh = (0, 0);
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
     *COMMIT_OUT.lock().unwrap() = None;
     caret_stop(g);
     g.crop = None;
     g.crop_mode = false;
 }
 
+/// 追加一条算子并出图。**基于当前基准增量应用，不从头重放**——
+/// 正常编辑的代价是一条算子，只有撤销/重做才需要按快照重放整条链。
+///
+/// 失败时不推进 state：历史与画面都停在上一步，宁可这一下没生效，
+/// 也不留「历史里有、画面上没有」的半截状态。
+unsafe fn push_op(g: &mut Ed, op: EditOp) {
+    commit_active(g);
+    if !ensure_base(g) {
+        gpu_log("push_op: 基准不可用，放弃这一步");
+        return;
+    }
+    let Some(cur) = g.pane_prev.clone() else { return };
+    let next = match apply_op(cur.as_ref(), &op) {
+        Ok(v) => Arc::new(v),
+        Err(e) => {
+            gpu_log(&format!("push_op FAIL（{e}），这一步没记"));
+            return;
+        }
+    };
+    g.ops.push(op);
+    g.pane_prev = Some(next.clone());
+    if gpu_authoritative() {
+        // GPU 权威：CPU 侧 img 只当基准，结果留在显存；补跑一次让画面立刻跟上。
+        g.img = next;
+        refresh_dib(g);
+        gpu_rerun_panes(g);
+    } else {
+        g.img = render_all_panes_arc(&next, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
+        refresh_dib(g);
+    }
+    after_image_change(g);
+    g.dirty = true;
+}
+
+/// 撤销/重做后统一重渲：按当前 state 重算基准，再叠四页参数出图。
+/// 基准永远是 `orig` 经参数链算出来的唯一结果，不接受调用方塞进来的旧基准，
+/// 也不缓存任何中间图——这是「历史绝不存像素」的落点。
+unsafe fn re_render_after_history(g: &mut Ed) {
+    let base = match render_base_arc(&g.orig, &g.ops) {
+        Ok(b) => b,
+        Err(e) => {
+            // 重放失败：留着上一份基准继续画（宁可画面不更新，也不拿带参数的显示图当基准）。
+            eprintln!("重渲：基准重算失败（{e}）");
+            g.pane_prev.clone().unwrap_or_else(|| g.orig.clone())
+        }
+    };
+    if gpu_authoritative() {
+        // GPU 权威：CPU 侧 img 只当基准，结果留在显存。若在这里把结果图写回 img，
+        // 下一轮右栏参数就会叠在结果图上（双重烘焙）——`pane_commit` 特意不写回，
+        // 这里同理；补跑一次让画面立刻跟上。
+        g.pane_prev = Some(base.clone());
+        g.img = base;
+        refresh_dib(g);
+        gpu_rerun_panes(g);
+    } else {
+        g.pane_prev = Some(base.clone());
+        g.img = render_all_panes_arc(&base, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
+        refresh_dib(g);
+    }
+    // 预览缓冲与降采样缓存作废，避免贴旧帧。
+    after_image_change(g);
+}
+
+
+/// 诊断：设置 XSEE_MEM_DUMP=<路径> 后，每次换图把各常驻整图缓冲的字节数追加到文件。
+/// 只在设置了环境变量时工作，不开时零开销、不碰渲染。
+///
+/// 末两列是重点：`uniq=` 是按像素指针去重后的常驻总量（img/orig/pane_prev/dlg_base
+/// 现在经常共引用同一块），`sess/gpipe` 是 GPU 常驻与会话缓冲。
+fn proc_mem() -> (u64, u64) {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut c = PROCESS_MEMORY_COUNTERS::default();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
+        (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    }
+}
+
+fn mem_dump(g: &Ed, tag: &str) {
+    let Ok(path) = std::env::var("XSEE_MEM_DUMP") else { return };
+    let mb = |b: usize| (b / 1048576) as u64;
+    let (rn, rb) = crate::gpu_session::mem_stats();
+    let (bn, bb) = crate::gpu_pipe::mem_stats();
+    let px = |w: u32, h: u32| (w as usize) * (h as usize) * 4;
+    // 去重统计：同一块像素（Arc 共引用）只算一次。
+    let mut seen: Vec<usize> = Vec::new();
+    let mut add = |p: *const u8, bytes: usize, seen: &mut Vec<usize>, uniq: &mut usize| {
+        if !seen.contains(&(p as usize)) {
+            seen.push(p as usize);
+            *uniq += bytes;
+        }
+    };
+    let mut uniq = 0usize;
+    add(g.img.as_raw().as_ptr(), px(g.img.width(), g.img.height()), &mut seen, &mut uniq);
+    add(g.orig.as_raw().as_ptr(), px(g.orig.width(), g.orig.height()), &mut seen, &mut uniq);
+    if let Some(a) = g.pane_prev.as_ref() {
+        add(a.as_raw().as_ptr(), px(a.width(), a.height()), &mut seen, &mut uniq);
+    }
+    if let Some(a) = g.dlg_base.as_ref() {
+        add(a.as_raw().as_ptr(), px(a.width(), a.height()), &mut seen, &mut uniq);
+    }
+    if let Some((_, _, a)) = g.pane_small.full.as_ref() {
+        add(a.as_raw().as_ptr(), px(a.width(), a.height()), &mut seen, &mut uniq);
+    }
+    if let Some(o) = LAST_PANE_PREVIEW.lock().unwrap().as_ref() {
+        if !o.px.is_empty() {
+            add(o.px.as_ptr(), o.px.len(), &mut seen, &mut uniq);
+        }
+    }
+    if let Some(o) = PREV_OUT.lock().unwrap().as_ref() {
+        if !o.px.is_empty() {
+            add(o.px.as_ptr(), o.px.len(), &mut seen, &mut uniq);
+        }
+    }
+    add(g.pane_out_bgra.as_ptr(), g.pane_out_bgra.len(), &mut seen, &mut uniq);
+    add(g.prev_bgra.as_ptr(), g.prev_bgra.len(), &mut seen, &mut uniq);
+    let (ws, pv) = proc_mem();
+    let line = format!(
+        "[{tag}] ws={}MB priv={}MB uniq={}MB img={}MB orig={}MB prev={}MB pane_small={}MB dlg_base={}MB dlg_prev={}MB pane_out={}MB/{}MB prev_bgra={}MB/{}MB last_pane={}MB prev_out={}MB base_bgra={}MB gpu_res={}x{}MB gpu_buf={}x{}MB\n",
+        ws / 1048576,
+        pv / 1048576,
+        mb(uniq),
+        mb(px(g.img.width(), g.img.height())),
+        mb(px(g.orig.width(), g.orig.height())),
+        g.pane_prev.as_ref().map(|a| mb(px(a.width(), a.height()))).unwrap_or(0),
+        g.pane_small.full.as_ref().map(|(_, _, a)| mb(px(a.width(), a.height()))).unwrap_or(0),
+        g.dlg_base.as_ref().map(|a| mb(px(a.width(), a.height()))).unwrap_or(0),
+        g.dlg_prev.as_ref().map(|a| mb(px(a.width(), a.height()))).unwrap_or(0),
+        mb(g.pane_out_bgra.len()),
+        mb(g.pane_out_bgra.capacity()),
+        mb(g.prev_bgra.len()),
+        mb(g.prev_bgra.capacity()),
+        LAST_PANE_PREVIEW.lock().unwrap().as_ref().map(|o| mb(o.px.len())).unwrap_or(0),
+        PREV_OUT.lock().unwrap().as_ref().map(|o| mb(o.px.len())).unwrap_or(0),
+        crate::gpu_session::base_bgra_bytes() / 1048576,
+        rn, mb(rb as usize), bn, mb(bb as usize),
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
 
 unsafe fn set_img(g: &mut Ed, img: RgbaImage) {
-    g.img = img;
-    // 主图一旦被外部改过（撤销/重做/底坞确定/换图/旋转/裁剪），右栏那张稳定基准就过期；
-    // 下次点右栏控件会重新取当前图当基准。右栏自己的 commit 走同一条路，但会在
-    // pane_commit 里把基准原样还回去——否则绝对参数会被反复烘焙，越调越乱。
+    g.img = Arc::new(img);
+    // 换图 = 基准换掉，gpu_session 里那份「base 的 BGRA」已经过期，立刻放掉：
+    // 它是一整幅常驻（50MP = 200MB），留着等于白白多一张图。下一次拖动会重转一次。
+    crate::gpu_session::drop_base_cache();
+    mem_dump(g, "set_img");
+    // 换图/提交结果后基准缓存作废：下次要用时 ensure_base 按 state 现算。
+    // 右栏自己的 commit 走同一条路，但会在 pane_commit 里把同一个 Arc 还回去，
+    // 免得整场拖动反复重算基准。
     g.pane_prev = None;
     // 降采样缓存跟着基准一起作废：它攥着旧基准的 Arc，不清会多留一整张原图。
     g.pane_small = SmallPair::default();
     g.pane_num = None;
     // 同 apply_undo_entry：主图被外部改过，旧预览缓冲不能再贴（否则还原/旋转后
     // 画布还挂着旧调色那帧低清图）。换代作废在飞回执。
-    g.pane_out_bgra.clear();
+    release_vec(&mut g.pane_out_bgra);
     g.pane_out_wh = (0, 0);
-    g.prev_bgra.clear();
+    release_vec(&mut g.prev_bgra);
     g.prev_wh = (0, 0);
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
@@ -1736,73 +1961,6 @@ unsafe fn set_img(g: &mut Ed, img: RgbaImage) {
     g.dirty = true;
     g.crop = None;
     g.crop_mode = false;
-}
-
-/// 把旋转/翻转同时作用在「显示图 img」和「右栏基准 pane_prev」两张上，
-/// 刷新贴屏缓冲并作废预览缓存。这样几何变换只换「基准的方向」，右栏参数
-/// 始终相对基准叠加，撤销几何变换后参数不双重烘焙（选 A 语义）。
-/// 若基准不存在（还没进过右栏），只动显示图。
-unsafe fn rotate_img_state(g: &mut Ed, times: u8) {
-    g.img = edit::rotate90(&g.img, times);
-    if let Some(p) = g.pane_prev.take() {
-        g.pane_prev = Some(Arc::new(edit::rotate90(&p, times)));
-    }
-    finish_geom(g);
-}
-
-unsafe fn flip_img_state(g: &mut Ed, horizontal: bool) {
-    g.img = if horizontal { edit::flip_h(&g.img) } else { edit::flip_v(&g.img) };
-    if let Some(p) = g.pane_prev.take() {
-        g.pane_prev = Some(Arc::new(if horizontal { edit::flip_h(&p) } else { edit::flip_v(&p) }));
-    }
-    finish_geom(g);
-}
-
-/// 几何变换后的公共收尾：刷新 dib、作废预览/降采样/在飞回执、置脏。
-unsafe fn finish_geom(g: &mut Ed) {
-    refresh_dib(g);
-    g.pane_out_bgra.clear();
-    g.pane_out_wh = (0, 0);
-    g.pane_small = SmallPair::default();
-    g.prev_bgra.clear();
-    g.prev_wh = (0, 0);
-    PREV_GEN.fetch_add(1, Ordering::SeqCst);
-    *PREV_OUT.lock().unwrap() = None;
-    *LAST_PANE_PREVIEW.lock().unwrap() = None;
-    *COMMIT_OUT.lock().unwrap() = None;
-    caret_stop(g);
-    g.dirty = true;
-    g.crop = None;
-    g.crop_mode = false;
-}
-
-/// 一次「改像素」操作同时落到「显示图」和「右栏基准」两张上。
-/// 底坞的色调调整/颜色均衡/锐化/自动色阶/标准化都属于这种：它们只该换「基准的内容」，
-/// 右栏参数继续相对基准叠加。否则基准被 set_img 清掉后，下次点右栏控件会拿「已经带
-/// 参数的显示图」当新基准、再把参数加一遍——双重烘焙（选 A 语义：参数保留、只动基准）。
-/// `base_new` = 对旧基准跑同一算子得到的结果；None 表示基准不存在或跑不出来，
-/// 此时按老路只动显示图（基准由 set_img 清空，右栏下次重新取当前图当基准）。
-unsafe fn set_img_keep_base(g: &mut Ed, img: RgbaImage, base_new: Option<RgbaImage>) {
-    set_img(g, img);
-    if let Some(b) = base_new {
-        g.pane_prev = Some(Arc::new(b));
-    }
-}
-
-/// 底坞「一步到位」类操作（自动色阶/标准化）的公共出口：`ops` 由当前显示图统计得到，
-/// 同一条链也作用到右栏基准（尺寸一致时），还回 (新显示图, 新基准)。
-/// 基准按「同一组拉伸量」跑，差的是输入而不是拉伸强度，和只动显示图的观感最接近。
-fn run_ops_dual(
-    g: &Ed,
-    ops: &[crate::gpu_session::Op],
-) -> Option<(RgbaImage, Option<RgbaImage>)> {
-    let img = dlg_run_gpu(&g.img, ops)?;
-    let prev_new = g
-        .pane_prev
-        .as_ref()
-        .filter(|p| p.width() == g.img.width() && p.height() == g.img.height())
-        .and_then(|p| dlg_run_gpu(p.as_ref(), ops));
-    Some((img, prev_new))
 }
 
 /// 地坞参数框的 GPU 出口：base → 常驻显存会话一次跑完 → 还回 RGBA。
@@ -1810,7 +1968,6 @@ fn run_ops_dual(
 /// 全程没有 CPU 逐像素回退；出错就是 `None`，不偷着走 CPU 版。
 fn dlg_run_gpu(base: &RgbaImage, ops: &[crate::gpu_session::Op]) -> Option<RgbaImage> {
     let (w, h) = (base.width(), base.height());
-    let npix = (w as usize) * (h as usize);
     let bgra = crate::gpu_session::base_bgra(base.as_raw(), w, h);
     let out = match crate::gpu_session::run(bgra.as_slice(), w, h, ops) {
         Ok(v) => v,
@@ -1819,14 +1976,13 @@ fn dlg_run_gpu(base: &RgbaImage, ops: &[crate::gpu_session::Op]) -> Option<RgbaI
             return None;
         }
     };
-    let mut rgba = vec![0u8; npix * 4];
-    for i in 0..npix {
-        rgba[i * 4] = out[i * 4 + 2];
-        rgba[i * 4 + 1] = out[i * 4 + 1];
-        rgba[i * 4 + 2] = out[i * 4];
-        rgba[i * 4 + 3] = out[i * 4 + 3];
+    // 读回的 BGRA 就地换序成 RGBA：以前这里另开一整幅 rgba 再逐像素搬，
+    // 50MP 就是白搭一趟 200MB 分配 + 拷贝。
+    let mut out = out;
+    for q in out.chunks_exact_mut(4) {
+        q.swap(0, 2);
     }
-    image::RgbaImage::from_raw(w, h, rgba)
+    image::RgbaImage::from_raw(w, h, out)
 }
 
 /// 拼一段内存 arp：`section_defaults` 的缺省键在前、调用方的键在后（覆盖）。
@@ -1867,17 +2023,9 @@ fn rgb_ident() -> Box<[f32; 65536]> {
     t
 }
 
-/// 自动色阶的算子：CPU 只数一遍 min/max（只读不写像素），
-/// 拉伸本身交给 GPU 三通道 LUT——与 `edit::auto_adjust` 同一口径：
-/// 每通道各自拉满，本来就铺满 0..255（或整通道一个值）的不动。
-fn auto_levels_ops(img: &RgbaImage) -> Option<Vec<crate::gpu_session::Op>> {
-    let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
-    for p in img.pixels() {
-        for c in 0..3 {
-            lo[c] = lo[c].min(p.0[c]);
-            hi[c] = hi[c].max(p.0[c]);
-        }
-    }
+/// 从存下的三通道 min/max 重建自动色阶 LUT（不重新统计像素）。
+/// 历史重放专用：拉伸量用当时存下的 lo/hi 原样重建，不依赖当前图/参数状态。
+fn auto_levels_lut(lo: [u8; 3], hi: [u8; 3]) -> Vec<crate::gpu_session::Op> {
     let mut tables: [Option<Box<[f32; 65536]>>; 3] = [None, None, None];
     for c in 0..3 {
         if hi[c] == lo[c] || (lo[c] == 0 && hi[c] == 255) {
@@ -1892,14 +2040,27 @@ fn auto_levels_ops(img: &RgbaImage) -> Option<Vec<crate::gpu_session::Op>> {
         }
         tables[c] = Some(t);
     }
-    if tables.iter().all(|t| t.is_none()) {
-        return None;
-    }
-    Some(vec![crate::gpu_session::Op::RgbLut {
+    vec![crate::gpu_session::Op::RgbLut {
         r: tables[0].take().unwrap_or_else(rgb_ident),
         g: tables[1].take().unwrap_or_else(rgb_ident),
         b: tables[2].take().unwrap_or_else(rgb_ident),
-    }])
+    }]
+}
+
+/// 自动色阶：CPU 只数一遍 min/max（只读不写像素），把拉满的 lo/hi 一起还回——
+/// lo/hi 要作为紧凑历史项存下来（6 字节），重放时不重算。拉伸本身交给 GPU 三通道 LUT。
+fn auto_levels_ops(img: &RgbaImage) -> Option<([u8; 3], [u8; 3], Vec<crate::gpu_session::Op>)> {
+    let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
+    for p in img.pixels() {
+        for c in 0..3 {
+            lo[c] = lo[c].min(p.0[c]);
+            hi[c] = hi[c].max(p.0[c]);
+        }
+    }
+    if (0..3).all(|c| hi[c] == lo[c] || (lo[c] == 0 && hi[c] == 255)) {
+        return None;
+    }
+    Some((lo, hi, auto_levels_lut(lo, hi)))
 }
 
 /// 把这一页的参数算到 base 那张上：还回新图。
@@ -1968,10 +2129,26 @@ fn render_param(base: &RgbaImage, d: &Dlg) -> Option<RgbaImage> {
     }
 }
 
-/// 确定：算到"打开框时那张"上，改之前那张进撤销栈，算出来那张换进显示。
+/// 这一页确定时会不会真的改动图。只看参数、不跑 GPU，用来挡掉
+/// 「尺寸没变的重设尺寸」「角度归零的旋转」这类空转步——它们不该占一格历史。
+fn dlg_changes(d: &Dlg, base: &RgbaImage) -> bool {
+    let v = d.vals;
+    match d.kind {
+        PK::Resize => {
+            let w = v[0].round().clamp(1.0, 20000.0) as u32;
+            let h = v[1].round().clamp(1.0, 20000.0) as u32;
+            (w != base.width() || h != base.height()) && (w as u64 * h as u64) <= 200_000_000
+        }
+        PK::Rotate => v[0].rem_euclid(360.0).abs() > 0.01,
+        PK::Hue | PK::Sharpen | PK::Balance => true,
+        PK::Exit | PK::Pick | PK::About => false,
+    }
+}
+
+/// 确定：把这一页的参数追加成一条底坞算子，再按状态整幅重算。
 /// 预览画到屏上的那一层在这里整个作废重算，所以拖的过程中怎么中断都不会留下半成品。
 unsafe fn commit_dlg(g: &mut Ed, d: &Dlg) {
-    g.prev_bgra.clear();
+    release_vec(&mut g.prev_bgra);
     g.prev_wh = (0, 0);
     g.dlg_prev = None;
     DLG_SMALL.lock().unwrap().clear();
@@ -1979,18 +2156,11 @@ unsafe fn commit_dlg(g: &mut Ed, d: &Dlg) {
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
     let base = g.dlg_base.take().unwrap_or_else(|| g.img.clone());
-    // 右栏基准先留一份：set_img 会清掉它。只有和 base 同尺寸才配双写——
-    // 尺寸不一致（刚换过图、刚裁过）就按老路只动显示图，别让两套尺寸打架。
-    let prev_src = g
-        .pane_prev
-        .clone()
-        .filter(|p| p.width() == base.width() && p.height() == base.height());
-    if let Some(img) = render_param(&base, d) {
-        // 记「改像素」操作：改前的 g.img（= base）进撤销栈，撤销时整张还原。
-        push_image_op(g);
-        // 同一算子也作用到基准：右栏参数继续相对基准叠加，不会越调越亮。
-        let prev_new = prev_src.and_then(|p| render_param(p.as_ref(), d));
-        set_img_keep_base(g, img, prev_new);
+    if dlg_changes(d, &base) {
+        if let Some(op) = EditOp::from_dlg(d) {
+            // 一条算子进链，基于当前基准增量应用；右栏参数继续相对新基准叠加。
+            push_op(g, op);
+        }
     }
     update_title(g);
     // 参数条退场：目标由 vanim 现读 dlg（此刻已 None）得出，bar_swap 从 1 退回 0。
@@ -2016,7 +2186,7 @@ unsafe fn close_dlg(g: &mut Ed) {
     g.row_drag = None;
     g.dlg_prev = None;
     DLG_SMALL.lock().unwrap().clear();
-    g.prev_bgra.clear();
+    release_vec(&mut g.prev_bgra);
     g.prev_wh = (0, 0);
     // 换代 + 清回执：取消这一刻起后台预览线正在算的活也作废。
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
@@ -2036,7 +2206,9 @@ unsafe fn open_pick(hwnd: HWND, p: crate::pick::Pick, hooks: crate::pick::Hooks)
     {
         let mut g = ed().lock().unwrap();
         // 一层只放一枚浮层：参数框或另一枚选择器正开着，就不叠第二层。
+        // 但静默返回的代价是「点了保存毫无反应」——留一条痕，能判断是不是被挡住了。
         if g.dlg.is_some() {
+            gpu_log("open_pick 被已开的浮层挡住，选择器没有弹出");
             return;
         }
         let rc = client(hwnd);
@@ -2197,6 +2369,12 @@ unsafe fn pick_do(
             .as_ref()
             .and_then(|p| p.edits.get(&id).copied());
         if let Some(h) = h {
+            // 正在打字的那一格不回写：SetWindowText 会把光标顶到末尾、抹掉选区，
+            // 而状态里的 f.name 一旦慢半拍，用户每打一个字就被旧名字盖回去——
+            // 这就是「输入文件名时不断冒出原文件名」。
+            if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == h {
+                continue;
+            }
             let mut buf = [0u16; 512];
             let n = GetWindowTextW(h, &mut buf).max(0) as usize;
             if String::from_utf16_lossy(&buf[..n.min(buf.len())]) != text {
@@ -2239,6 +2417,9 @@ unsafe fn pick_after(hwnd: HWND, act: crate::pick::Act) {
         }
     }
     place_pick_edits(hwnd);
+    // 选择器内部的每一次动作都要重画：切过滤（「图片 / 所有文件」）、进目录、
+    // 翻滚动条都只改状态不碰 EDIT，不刷这一帧就等于「点了没反应」。
+    let _ = InvalidateRect(Some(hwnd), None, false);
     // 新建文件夹那一档要直接进改名：框建好之后把焦点交过去。
     let focus = ed()
         .lock()
@@ -2272,6 +2453,15 @@ unsafe fn close_pick(hwnd: HWND, accept: bool) {
         if accept { p.outcome() } else { None }
     };
     if accept && out.is_none() {
+        // 静默返回等于「点了保存没反应」。这里必须留一句在面板上，
+        // 否则用户只会一次次点、永远不知道差在哪一步。
+        {
+            let mut g = ed().lock().unwrap();
+            if let Some(p) = g.pick.as_mut() {
+                p.set_msg("先填文件名，再选一个能写的目录");
+            }
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
         return;
     }
     {
@@ -2348,6 +2538,19 @@ struct PrevSnap {
     all_card_on: Vec<Vec<bool>>,
     /// 参数指纹（pane 预览用）；底坞那支填 0。
     sig: u64,
+    /// 显存里已经是**正确的基准**，别再上传 `base`。
+    ///
+    /// 超限图（>26.8MP）走视口块：显存里那份是"看得见的那一块原像素"，而 `base`
+    /// 是整幅压到 4MP 的缩略。若照旧 `ensure_gpu_base(base)`，块会被缩略图顶掉，
+    /// 画面立刻从"原像素可见段"变成"整图缩略铺满"——正是用户报的「一改就变成
+    /// 很小的图」。这条路径下块由 paint 维护，这里只负责在它上面跑参数链。
+    tile: bool,
+    /// 空间算子的半径缩放比：**渲染像素 ÷ 源像素**。
+    ///
+    /// 纹理/锐化的半径是固定像素数。预览跑在降采样图或缩略视口块上时，同一个半径的
+    /// 相对尺度会被放大十几倍（186MP→4MP 是 14 倍），噪点拉成满屏漩涡。
+    /// 1.0 = 原像素（1:1），不缩；0.07 = 缩到 1/14，纹理那段会整段跳过。
+    spatial_scale: f32,
 }
 
 struct PrevOut {
@@ -2452,8 +2655,19 @@ fn prev_worker(hwnd_raw: isize) {
         // 右栏预览快速路：GPU 会话直接产出 BGRA（四页叠加），省两次全尺寸 CPU 转换。
         if s.pane {
             if let Some((w, h, px)) = render_all_panes_bgra(
-                &s.base, &s.all_vals, &s.all_curves, &s.all_card_on,
+                &s.base, &s.all_vals, &s.all_curves, &s.all_card_on, s.tile, s.spatial_scale,
             ) {
+                if px.is_empty() {
+                    // GPU 权威：结果已在显存 current_image，没有任何 CPU 整图要落地。
+                    // 清掉上一轮可能残留的 CPU 预览副本，只发消息让画布重绘（从显存采）。
+                    *LAST_PANE_PREVIEW.lock().unwrap() = None;
+                    *PREV_OUT.lock().unwrap() = None;
+                    unsafe {
+                        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        let _ = PostMessageW(Some(hwnd), WM_EDPREVIEW, WPARAM(0), LPARAM(0));
+                    }
+                    continue;
+                }
                 // 留一份给 commit 复用（px 交给贴屏，这里 clone 一份常驻）
                 *LAST_PANE_PREVIEW.lock().unwrap() = Some(LastPanePreview {
                     sig: s.sig, w, h, px: px.clone(),
@@ -2535,7 +2749,10 @@ unsafe fn preview_async(hwnd: HWND, g: &Ed) {
     // 几何类（Resize/Rotate）松手才算，预览保持整张原图；实时类按当前 zoom 出图，
     // 同一基准+同一目标尺寸只降采样一次（24MP 盒滤 ~21ms），缩放变了才重出。
     let base = if d.kind.live() {
-        let big = Arc::new(g.dlg_base.clone().unwrap_or_else(|| g.img.clone()));
+        // 直接借 dlg_base 的 Arc：以前这里是 `Arc::new(g.dlg_base.clone())`，
+        // 每拖一下滑块就把整幅深拷一遍（50MP = 200MB/帧），而且新 Arc 每次都是
+        // 新身份，DLG_SMALL 的缓存永远命不中，等于每帧都白拷 + 重传显存。
+        let big = g.dlg_base.clone().unwrap_or_else(|| g.img.clone());
         let rc = client(hwnd);
         let l = lay(rc, g);
         let full_wh = preview_targets(g, l.canvas);
@@ -2547,6 +2764,7 @@ unsafe fn preview_async(hwnd: HWND, g: &Ed) {
         }
     };
     // 参数原值直接送去算；底图已按当前 zoom 备好。
+    let spatial_scale = base.width() as f32 / g.iw.max(1) as f32;
     *PREV_SNAP.lock().unwrap() = Some(PrevSnap {
         epoch: PREV_GEN.load(Ordering::SeqCst),
         base,
@@ -2557,6 +2775,8 @@ unsafe fn preview_async(hwnd: HWND, g: &Ed) {
         pane: false,
         all_card_on: Vec::new(),
         sig: 0,
+        tile: false,
+        spatial_scale,
     });
     if !PREV_RUNNING.swap(true, Ordering::SeqCst) {
         let h = hwnd.0 as isize;
@@ -2570,13 +2790,89 @@ unsafe fn update_title(g: &Ed) {
     } else {
         stem(&g.path)
     };
-    let s = format!("{TITLE} — {name}{}", if g.dirty { " *" } else { "" });
+    // 只在「本该走显卡、却退回了 CPU」时把状态挂到标题上：正常时不打扰界面，
+    // 一旦回退立刻肉眼可见（不用截图、不用探针）。判据是显存里有没有权威帧——
+    // 有就是 GPU 在算，没有就说明上传失败、调参又回到 CPU 老路径。
+    let mode = if gpu_disp_enabled() && crate::gpu_session::current_image().is_none() {
+        " [CPU 回退]"
+    } else {
+        ""
+    };
+    // 存盘结果也挂标题上：失败时用户必然看得到原因，
+    // 不会再出现「点了保存、界面毫无反应」这种无从判断的状态。
+    let msg = match g.save_msg.as_deref() {
+        Some(m) => format!("  ·  {m}"),
+        None => String::new(),
+    };
+    let s = format!("{TITLE} — {name}{}{mode}{msg}", if g.dirty { " *" } else { "" });
     let _ = SetWindowTextW(g.hwnd, &HSTRING::from(s));
 }
 
 /// 起一次后台加载：先在 UI 线程把旧状态清干净、置"加载中"并更新标题，
 /// 再起 worker 解码（RAW 全分辨率显影要 1 秒级），解完 PostMessage 回 UI 线程贴屏。
 /// 窗口不在这里等——调用方先建好窗再调它，所以窗口立刻出现、前台也先提好。
+/// 关闭编辑窗后放掉进程里留着的全幅像素。Ed 是 OnceLock 单例，关窗不会重建，
+/// 那几张全尺寸 img/orig/预览缓冲和撤销栈会一直挂在上面——这也是编辑大 PSD
+/// 退出后内存不下来的原因。下次打开走 start_load 重新解码，丢掉它们没有副作用。
+unsafe fn release_buffers(g: &mut Ed) {
+    g.img = Arc::new(RgbaImage::new(1, 1));
+    g.orig = Arc::new(RgbaImage::new(1, 1));
+    // **iw/ih 必须跟着归零**。它们是 paint 取像素的唯一尺寸依据：img 换成 1×1
+    // 而 iw/ih 还留着上一张图（如 4000×3000）时，`create_ed_window` 末尾那次
+    // **同步**的 `UpdateWindow` 会立刻进 paint，按旧尺寸去读这 4 字节 → panic
+    // （越过 WndProc 的 FFI 边界 → non-unwinding abort，退出码 0xC0000409）。
+    // 用户 2026-11-25 报的「关编辑窗后内存 20 多兆，再进编辑就闪退」就是这条；
+    // 首次开窗不炸，是因为那时 iw/ih 本来就是 0。
+    g.iw = 0;
+    g.ih = 0;
+    g.loading = true;
+    g.load_err = None;
+    g.zoom = 1.0;
+    g.fit = true;
+    g.pan = (0, 0);
+    g.crop_mode = false;
+    g.crop = None;
+    g.crop_seed = None;
+    g.drag_pan = None;
+    g.curve_hist_key = 0;
+    g.pane_prev = None;
+    g.dlg_base = None;
+    g.dlg_prev = None;
+    release_vec(&mut g.prev_bgra);
+    g.prev_wh = (0, 0);
+    release_vec(&mut g.pane_out_bgra);
+    g.pane_out_wh = (0, 0);
+    g.pane_small = SmallPair::default();
+    g.wheel_cache = None;
+    g.ops.clear();
+    g.undo.clear();
+    g.redo.clear();
+    g.active_op = None;
+    g.base_state = EditState::default();
+    g.pick = None;
+    g.pick_hooks = None;
+    g.pick_close = None;
+    g.dlg = None;
+    dlg_frost_drop(g);
+    // 作废在飞/已落地的后台结果，免得关窗后 worker 又把一张全幅图塞回全局槽。
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_SNAP.lock().unwrap() = None;
+    *PREV_OUT.lock().unwrap() = None;
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
+    *COMMIT_SNAP.lock().unwrap() = None;
+    *COMMIT_OUT.lock().unwrap() = None;
+    LOAD_OUT.lock().unwrap().clear();
+    DLG_SMALL.lock().unwrap().clear();
+    crate::gpu_session::release();
+    crate::gpu_pipe::release();
+    // 设备与已编译管线**故意留着**。实测（2026-11-25，memprobe 无界面量）：
+    // 连设备一起摘只多省约 20MB 私有提交，代价是下次进编辑窗第一个算子 1.8 秒
+    // （FXC 运行时重编 shader；之后 9ms）。大头是上面 release() 放掉的全幅显存
+    // 与整窗位图，那部分一放，私有提交约 3 秒后自己回到 150MB 上下。
+    // 真要彻底摘（进程退出或诊断），走 gpu_session::release_pipelines() →
+    // gpu_pipe::release_pipelines() → dx12::release_shared() 这个顺序。
+}
+
 unsafe fn start_load(hwnd: HWND, path: &Path) {
     let mut g = ed().lock().unwrap();
     // 换文件前把开着的参数框整个丢掉（不还原）：dlg_base 还指着上一张图，
@@ -2588,7 +2884,7 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
     g.row_drag = None;
     g.dlg_prev = None;
     DLG_SMALL.lock().unwrap().clear();
-    g.prev_bgra.clear();
+    release_vec(&mut g.prev_bgra);
     g.prev_wh = (0, 0);
     LOAD_OUT.lock().unwrap().clear(); // 丢掉上一张图还没取走的快速/完整帧
     // 右栏那一支的预览同样作废：换图后旧参数帧不能贴到新文件。
@@ -2598,7 +2894,7 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
     g.pane_small = SmallPair::default();
     g.pane_num = None;
     caret_stop(&mut g);
-    g.pane_out_bgra.clear();
+    release_vec(&mut g.pane_out_bgra);
     g.pane_out_wh = (0, 0);
     // 换图参数复位到各控件初值（ART 打开新图即新编辑状态）。
     g.pane_vals = (0..EP_TAB_NAMES.len())
@@ -2614,9 +2910,13 @@ unsafe fn start_load(hwnd: HWND, path: &Path) {
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
     g.path = path.to_path_buf();
+    g.ops.clear();
     g.undo.clear();
     g.redo.clear();
     g.active_op = None; // 未定案的调整随换图一起丢弃
+    // 复位后的状态就是这张图的"未编辑"基线，脏判定照它比。
+    let st = snapshot(&g);
+    g.base_state = st;
     g.fit = true;
     g.pan = (0, 0);
     g.dirty = false;
@@ -2691,7 +2991,7 @@ unsafe fn finish_load(hwnd: HWND) {
                     // 快速帧：只贴屏占位，不进 g.img/g.orig，loading 保持 true（不可编辑）。
                     let (fw, fh) = (img.width(), img.height());
                     g.prev_wh = (fw, fh);
-                    g.prev_bgra.clear();
+                    release_vec(&mut g.prev_bgra);
                     g.prev_bgra.reserve(fw as usize * fh as usize * 4);
                     for p in img.pixels() {
                         g.prev_bgra.extend_from_slice(&[p.0[2], p.0[1], p.0[0], p.0[3]]);
@@ -2700,11 +3000,22 @@ unsafe fn finish_load(hwnd: HWND) {
                     // 完整帧到达后 g.img 全幅同样 fit，两帧显示大小一致、无跳变。
                 } else {
                     // 完整帧：写正式图，清掉快速帧占位，恢复可编辑。
-                    g.orig = img.clone();
-                    g.img = img;
-                    g.prev_bgra.clear();
+                    // `orig` / `img` / `pane_prev` **共引用同一块像素**：新图的 state 是空的，
+                    // 基准就等于原图本身，三者内容必然相同——50MP 光这一下就省两张 200MB
+                    // 的拷贝。编辑期 `img` 只整体换、从不就地改，所以共引用不会串。
+                    let a = Arc::new(img);
+                    g.orig = a.clone();
+                    g.img = a.clone();
+                    g.pane_prev = Some(a);
+                    g.pane_small = SmallPair::default();
+                    release_vec(&mut g.prev_bgra);
                     g.prev_wh = (0, 0);
                     g.loading = false;
+                    // 诊断：解码落地、还没上传显存时的进程内存。
+                    mem_dump(&g, "decoded");
+                    // refresh_dib 内会在 GPU 权威模式下把这张原图即时上传显存作基准。
+                    // 之后调参/显示都在显存接力；上传失败则 current_image 仍为 None，
+                    // 显示链自动回退 GDI，画面不受影响。
                     refresh_dib(&mut g);
                     update_title(&g);
                 }
@@ -2718,13 +3029,18 @@ unsafe fn finish_load(hwnd: HWND) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+/// 能不能直接写回这个路径。口径必须和 `encode::save_rgba` 支持的格式**完全一致**：
+/// 这里放行而那边不认，症状就是「点保存毫无反应」——`save_to` 返回 false，
+/// 界面一个像素都不变，也没有任何提示。tif/tiff 原先在这里放行、
+/// 在 `save_rgba` 里被拒（编码器只做 jpg/png/bmp/gif），所以去掉了。
+/// 存不了的格式一律走「另存为」，默认 jpg，用户能选到真能写的格式。
 fn save_ext_ok(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
-        Some("jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "tif" | "tiff" | "gif")
+        Some("jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "gif")
     )
 }
 
@@ -2734,12 +3050,29 @@ fn save_ext_ok(path: &Path) -> bool {
 /// 拿到路径后在锁外落盘。`close_after` 表示这一趟是关闭询问里的「保存」，
 /// 存成功就接着关窗。
 unsafe fn save_entry(hwnd: HWND, pick: bool, close_after: bool) {
+    {
+        // 退出询问面板是我们自己弹的，不能反过来把「保存」这条意图挡回去：
+        // 它开着的时候 open_pick 会直接 return，另存为永远弹不出来。
+        let mut g = ed().lock().unwrap();
+        if g.dlg.as_ref().is_some_and(|d| d.kind == PK::Exit) {
+            close_dlg(&mut g);
+            gpu_log("save_entry 先收起退出询问面板");
+        }
+    }
     let cur = ed().lock().unwrap().path.clone();
+    // 存盘这条路以前全程静默：进来、走哪一支、成没成都不留痕。
+    // 一旦某支提前返回（比如被浮层挡掉），用户看到的就是「点保存没反应」。
+    gpu_log(&format!(
+        "save_entry pick={pick} close_after={close_after} path={} 可直接写={}",
+        cur.display(),
+        !cur.as_os_str().is_empty() && save_ext_ok(&cur)
+    ));
     if !pick && !cur.as_os_str().is_empty() && save_ext_ok(&cur) {
         let ok = {
             let mut g = ed().lock().unwrap();
             save_to(hwnd, &mut g, cur)
         };
+        gpu_log(&format!("save_entry 直接写回 -> {ok}"));
         let _ = InvalidateRect(Some(hwnd), None, false);
         if ok && close_after {
             begin_close(hwnd);
@@ -2777,37 +3110,227 @@ unsafe fn save_entry(hwnd: HWND, pick: bool, close_after: bool) {
     );
 }
 
-/// 保存前把右栏参数同步落地到 g.img：若右栏有活跃参数（pane_prev 存在），
-/// 直接用 base + 四页参数重算一帧写进 g.img，保证「按当时显示的效果保存」。
+/// 分块渲染的单块核心边长（像素）。核心 3072² ≈ 9.4MP，
+/// 加上四周 halo 后约 3584² ≈ 12.8MP，稳稳落在 GPU 单次提交上限
+/// （npix×5 ≤ 2²⁷ ≈ 26.8MP）以内，同时块数不至于太多。
+const TILE_CORE: u32 = 3072;
+/// 分块渲染的 halo（像素）。空间相关算子（引导滤波 / 降噪 / 锐化 / 去边）
+/// 会读邻域，块边界若不多算一圈，拼接处会出现网格状接缝。
+/// 256 是保守值：界面上这些算子的实际窗口半径都远小于它。
+const TILE_HALO: u32 = 256;
+
+/// 从全幅 RGBA 裁一块并转成 BGRA。分块渲染的输入格式，`gpu_session::run` 吃这个。
+fn crop_to_bgra(base: &image::RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let bw = base.width() as usize;
+    let raw = base.as_raw();
+    let rw = w as usize;
+    let mut out = vec![0u8; rw * h as usize * 4];
+    for row in 0..h as usize {
+        let s = ((y as usize + row) * bw + x as usize) * 4;
+        let d = row * rw * 4;
+        let src = &raw[s..s + rw * 4];
+        let dst = &mut out[d..d + rw * 4];
+        for i in (0..src.len()).step_by(4) {
+            dst[i] = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i];
+            dst[i + 3] = src[i + 3];
+        }
+    }
+    out
+}
+
+/// 全幅分块渲染：把图切成若干块，逐块跑 GPU 链，裁掉 halo 后拼回一张完整图。
+///
+/// 存在的理由：GPU 单次提交的 texel 总量上限是 2²⁷，而这套常驻布局要
+/// `npix×5`，所以一次最多 26.8MP。超过的图不能一次吃下，只能分块。
+/// 单块之间必须重叠 `TILE_HALO` 像素——模糊 / 降噪 / 锐化会读邻域，
+/// 不重叠就会在块的边界留下可见的网格。
+///
+/// 保存/导出走这条路；编辑时的视口渲染复用同一套 crop→run→拼 的思路。
+fn render_full_by_tiles(
+    base: &image::RgbaImage,
+    ops: &[crate::gpu_session::Op],
+) -> Result<image::RgbaImage, String> {
+    let (bw, bh) = (base.width(), base.height());
+    let mut out = image::RgbaImage::new(bw, bh);
+    let halo = TILE_HALO;
+    let total_tiles = (bw.div_ceil(TILE_CORE) as u64) * (bh.div_ceil(TILE_CORE) as u64);
+    let mut done = 0u64;
+    let mut y = 0u32;
+    while y < bh {
+        let ch = TILE_CORE.min(bh - y);
+        let mut x = 0u32;
+        while x < bw {
+            let cw = TILE_CORE.min(bw - x);
+            // 带 halo 的源区域，夹到图内（边缘块自然变小）
+            let sx = x.saturating_sub(halo);
+            let sy = y.saturating_sub(halo);
+            let ex = (x + cw + halo).min(bw);
+            let ey = (y + ch + halo).min(bh);
+            let (tw, th) = (ex - sx, ey - sy);
+            let src = crop_to_bgra(base, sx, sy, tw, th);
+            let mut res = crate::gpu_session::run(&src, tw, th, ops)
+                .map_err(|e| format!("分块 ({x},{y}) {tw}x{th} 失败：{e}"))?;
+            // 只取核心区（halo 是给算子看的邻居，不进成品）
+            let ox = x - sx;
+            let oy = y - sy;
+            let out_raw = out.as_mut();
+            for row in 0..ch as usize {
+                let s = ((oy as usize + row) * tw as usize + ox as usize) * 4;
+                let d = ((y as usize + row) * bw as usize + x as usize) * 4;
+                let sw = cw as usize * 4;
+                let src_row = &res[s..s + sw];
+                let dst_row = &mut out_raw[d..d + sw];
+                for i in (0..sw).step_by(4) {
+                    dst_row[i] = src_row[i + 2];
+                    dst_row[i + 1] = src_row[i + 1];
+                    dst_row[i + 2] = src_row[i];
+                    dst_row[i + 3] = src_row[i + 3];
+                }
+            }
+            done += 1;
+            if done == 1 || done % 8 == 0 || done == total_tiles {
+                gpu_log(&format!("分块渲染 {done}/{total_tiles}（{tw}x{th}）"));
+            }
+            x += TILE_CORE;
+        }
+        y += TILE_CORE;
+    }
+    Ok(out)
+}
+
+/// 保存前把右栏参数同步落地到 g.img：按「基准 + 四页参数」重算一帧写进 g.img，
+/// 保证「按当时显示的效果保存」。
 /// 否则异步 commit 还挂在后台线，Ctrl+S 会存到旧图、丢掉刚调的效果（问题 4）。
 /// 同步渲染在保存这一低频动作上可接受（正确性优先）。
 unsafe fn flush_edit_state(g: &mut Ed) {
     // 先把拖动中未定案的操作定案（若有）。
     commit_active(g);
-    if g.pane_prev.is_some() {
-        let base = g.pane_prev.clone().unwrap();
-        let img = render_all_panes(&base, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
-        g.img = img;
-        refresh_dib(g);
-        g.pane_out_bgra.clear();
-        g.pane_out_wh = (0, 0);
-        g.pane_small = SmallPair::default();
-        g.prev_bgra.clear();
-        g.prev_wh = (0, 0);
-        PREV_GEN.fetch_add(1, Ordering::SeqCst);
-        *PREV_OUT.lock().unwrap() = None;
-        *LAST_PANE_PREVIEW.lock().unwrap() = None;
-        *COMMIT_OUT.lock().unwrap() = None;
+    if !ensure_base(g) {
+        return;
     }
+    let base = g.pane_prev.clone().unwrap();
+    g.img = render_all_panes_arc(&base, &g.pane_vals, &g.pane_curves, &g.pane_card_on);
+    refresh_dib(g);
+    release_vec(&mut g.pane_out_bgra);
+    g.pane_out_wh = (0, 0);
+    g.pane_small = SmallPair::default();
+    release_vec(&mut g.prev_bgra);
+    g.prev_wh = (0, 0);
+    PREV_GEN.fetch_add(1, Ordering::SeqCst);
+    *PREV_OUT.lock().unwrap() = None;
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
+    *COMMIT_OUT.lock().unwrap() = None;
 }
 
 unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
+    // GPU 权威模式：整图只在显存，CPU 侧 g.img 是原图基准。保存是唯一一次
+    // 显存→CPU 回读：用最终参数重放到显存，再回读一帧交给编码器。
+    // 这样"编辑途中零整图回读、保存才回读一次"的设计才闭合。
+    if gpu_authoritative() {
+        let (txt, any) = render_all_arp_text(&g.pane_vals, &g.pane_curves, &g.pane_card_on);
+        let ops = if any {
+            let arp = crate::art_stages::Arp::parse(&txt);
+            crate::art_stages::try_gpu_ops(&arp)
+        } else {
+            Vec::new()
+        };
+        // 超出 GPU 单次提交上限的图：分块跑完拼回全幅，再交给编码器。
+        // 走 run_gpu 的话会直接失败，readback 拿到的是没有参数效果的旧帧——
+        // 保存出来的东西是错的，而且用户看不出来。
+        if ensure_base(g) {
+            if let Some(base) = g.pane_prev.clone() {
+                let npix = base.width() as u64 * base.height() as u64;
+                if npix * 5 > (1u64 << 27) - 1 {
+                    gpu_log(&format!(
+                        "save 分块：{}x{}（{} MP）超出单次提交上限，逐块渲染",
+                        base.width(),
+                        base.height(),
+                        npix / 1_000_000
+                    ));
+                    let full = if any {
+                        render_full_by_tiles(base.as_ref(), &ops)
+                    } else {
+                        Ok((*base).clone())
+                    };
+                    return match full {
+                        Ok(im) => {
+                            let ok = match encode::save_rgba(&im, &path.to_string_lossy()) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    gpu_log(&format!("save_rgba FAIL {e}"));
+                                    g.save_msg = Some(format!("保存失败：{e}"));
+                                    false
+                                }
+                            };
+                            if ok {
+                                g.path = path.clone();
+                                g.dirty = false;
+                                g.save_msg = None;
+                            }
+                            update_title(g);
+                            ok
+                        }
+                        Err(e) => {
+                            gpu_log(&format!("save 分块失败 {e}"));
+                            g.save_msg = Some(format!("保存失败：{e}"));
+                            update_title(g);
+                            false
+                        }
+                    };
+                }
+            }
+        }
+        if any {
+            if let Err(e) = crate::gpu_session::run_gpu(&ops) {
+                gpu_log(&format!("save run_gpu FAIL {e}"));
+            }
+        }
+        match crate::gpu_session::readback_current() {
+            Ok((w, h, mut bgra)) => {
+                for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+                let img = image::RgbaImage::from_raw(w, h, bgra);
+                let ok = match img {
+                    Some(ref im) => match encode::save_rgba(im, &path.to_string_lossy()) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            // 编码器写不出去（格式不认 / 目录只读 / 文件被占）：
+                            // 必须说出来，否则用户只看到「点了保存、没反应」。
+                            gpu_log(&format!("save_rgba FAIL {e}"));
+                            g.save_msg = Some(format!("保存失败：{e}"));
+                            false
+                        }
+                    },
+                    None => {
+                        gpu_log(&format!("save 回读尺寸不合法 {w}x{h}"));
+                        g.save_msg = Some("保存失败：回读尺寸不合法".into());
+                        false
+                    }
+                };
+                if ok {
+                    g.path = path.clone();
+                    g.dirty = false;
+                    g.save_msg = None;
+                }
+                update_title(g);
+                return ok;
+            }
+            Err(e) => {
+                gpu_log(&format!("save readback FAIL {e}"));
+                g.save_msg = Some(format!("保存失败：{e}"));
+                update_title(g);
+                return false;
+            }
+        }
+    }
     // 保存前把右栏在飞/未落地的调整同步进 g.img，按当前画面保存。
     flush_edit_state(g);
     match encode::save_rgba(&g.img, &path.to_string_lossy()) {
         Ok(()) => {
             g.path = path.clone();
             g.dirty = false;
+            g.save_msg = None;
             update_title(g);
             if let Some(h) = g.notify {
                 let s = path.to_string_lossy().to_string();
@@ -2825,7 +3348,14 @@ unsafe fn save_to(_hwnd: HWND, g: &mut Ed, path: PathBuf) -> bool {
             }
             true
         }
-        Err(_) => false,
+        Err(e) => {
+            // 这一支原来只写 `Err(_) => false`：编码器给的原因被整个丢掉，
+            // 界面上什么都不显示。保存失败必须留痕（日志 + 标题）。
+            gpu_log(&format!("save_rgba CPU FAIL {e}"));
+            g.save_msg = Some(format!("保存失败：{e}"));
+            update_title(g);
+            false
+        }
     }
 }
 
@@ -2834,24 +3364,31 @@ unsafe fn open_path(hwnd: HWND, p: &Path) {
 }
 
 unsafe fn request_exit(hwnd: HWND) {
-    let dirty = {
+    let (dirty, already_asking) = {
         let mut g = ed().lock().unwrap();
+        // 「要保存吗」面板已经开着、用户又按了一次退出：这是第二次明确表达
+        // 「我要关窗」。以前这里先 close_dlg、接着看到 dirty 又把同一面板弹回来，
+        // 于是点 X 永远停在原地——观感正是「按退出没反应」。第二次直接关（按不保存算）。
+        let already_asking = g.dlg.as_ref().is_some_and(|d| d.kind == PK::Exit);
         // 参数框还开着就先收掉（预览作废、回到打开框前那张），再问要不要保存。
         // 不然关闭询问这一页会把没提交的预览定格成工作图，取消后撤销链直接跳档。
         if g.dlg.is_some() {
             close_dlg(&mut g);
         }
-        g.dirty
+        (g.dirty, already_asking)
     };
     // 选择器若刚被收掉：拆框和回执都在锁外跑。
     finalize_pick(hwnd);
     let _ = InvalidateRect(Some(hwnd), None, false);
-    if dirty {
+    gpu_log(&format!("request_exit dirty={dirty} already_asking={already_asking}"));
+    if dirty && !already_asking {
         let mut g = ed().lock().unwrap();
         open_param(hwnd, &mut g, PK::Exit);
+        gpu_log("request_exit -> 弹「图像已修改，要保存吗」面板");
         return;
     }
     // 有没保存的改动那一路已经弹了参数框；走到这里当场收。
+    gpu_log("request_exit -> 直接关窗");
     begin_close(hwnd);
 }
 
@@ -2894,30 +3431,25 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             // 先把未定案的调整（若在拖动中）定案，再撤销。
             commit_active(&mut g);
             if let Some(prev) = g.undo.pop() {
-                let rev = apply_history_op(&mut g, prev);
-                // 几何类（旋转/翻转）在 apply_history_op 里已双写 img 与基准并刷新，
-                // 再走 re_render 会拿「撤销后的基准」重算，语义一致但多余一趟 GPU；
-                // 参数类才需要重渲（把 base+四页参数重新叠加）。
-                let is_geom = matches!(rev, HistoryOp::Rotate { .. } | HistoryOp::Flip { .. });
-                g.redo.push(rev);
-                if !is_geom {
-                    re_render_after_history(&mut g);
-                }
-                // 撤回到和原图一模一样就不算脏了，关闭时不再问"保存更改"。
-                g.dirty = g.orig != g.img;
+                // ART 式：当前状态进 redo，换回上一步的快照，整幅重算。
+                // 不搬图、不重放差量——历史里本来就只有参数。
+                let now = snapshot(&g);
+                g.redo.push(now);
+                restore(&mut g, prev);
+                re_render_after_history(&mut g);
+                // 回到初始基线就不算脏了，关闭时不再问"保存更改"。
+                g.dirty = !same_state(&snapshot(&g), &g.base_state);
                 update_title(&g);
             }
         }
         M_REDO => {
             commit_active(&mut g);
             if let Some(next) = g.redo.pop() {
-                let rev = apply_history_op(&mut g, next);
-                let is_geom = matches!(rev, HistoryOp::Rotate { .. } | HistoryOp::Flip { .. });
-                g.undo.push(rev);
-                if !is_geom {
-                    re_render_after_history(&mut g);
-                }
-                g.dirty = g.orig != g.img;
+                let now = snapshot(&g);
+                g.undo.push(now);
+                restore(&mut g, next);
+                re_render_after_history(&mut g);
+                g.dirty = !same_state(&snapshot(&g), &g.base_state);
                 update_title(&g);
             }
         }
@@ -2937,22 +3469,22 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             let nz = if id == M_ZOOMIN { z * ZOOM_PER_NOTCH } else { z / ZOOM_PER_NOTCH };
             g.fit = false;
             g.zoom = nz.clamp(0.02, 32.0);
+            // 这里只有 zoom 变、图片尺寸没变，不走 refresh_dib，得自己夹一次：
+            // 从 8× 连点几次缩小，旧 pan 会远超新边界，图直接飞出画布。
+            reclamp_view(&mut g);
         }
         M_AUTOLEVEL => {
             // 自动色阶：CPU 只数一遍 min/max，拉伸本身走 GPU 三通道 LUT。
-            if let Some(ops) = auto_levels_ops(&g.img) {
-                if let Some((img, prev_new)) = run_ops_dual(&g, &ops) {
-                    push_image_op(&mut g);
-                    set_img_keep_base(&mut g, img, prev_new);
-                }
+            // 只把 6 字节统计量记进状态，显示图由状态重算——重放时原样重建 LUT，
+            // 不重新统计（当时那组量是从带参数的显示图数出来的，重算对不上）。
+            if let Some((lo, hi, _)) = auto_levels_ops(&g.img) {
+                push_op(&mut g, EditOp::AutoLevel { lo, hi });
             }
         }
         M_FLIPH | M_FLIPV => {
             let horizontal = id == M_FLIPH;
-            // 翻转自逆：记一步，撤销 = 再翻一次。
-            g.undo.push(HistoryOp::Flip { horizontal });
-            g.redo.clear();
-            flip_img_state(&mut g, horizontal);
+            // 翻转只是算子链上的一条，撤销 = 换回上一步快照。
+            push_op(&mut g, EditOp::Flip { horizontal });
         }
         M_ROT90 | M_ROT180 | M_ROT270 => {
             let t = if id == M_ROT90 {
@@ -2962,11 +3494,8 @@ unsafe fn do_command(hwnd: HWND, id: usize) {
             } else {
                 3
             };
-            // 旋转可逆：记一步「转了 t 次」，撤销 = 反向转。双写 img 与基准，
-            // 右栏参数保留（选 A）。
-            g.undo.push(HistoryOp::Rotate { times: t });
-            g.redo.clear();
-            rotate_img_state(&mut g, t);
+            // 旋转同样只是一条算子：右栏参数继续相对基准叠加，不会跟着转两次。
+            push_op(&mut g, EditOp::Rotate90 { times: t });
         }
         M_MORE => {
             // 「更多设置」：开/合右栏，与主页右栏同一档摊开时长（0.22s）。
@@ -3017,18 +3546,17 @@ unsafe fn apply_crop(g: &mut Ed) {
     if cx1.saturating_sub(cx0) < 2 || cy1.saturating_sub(cy0) < 2 {
         return;
     }
-    let img = edit::crop(&g.img, cx0, cy0, cx1 - cx0, cy1 - cy0);
-    // 基准裁同一个框：右栏参数继续相对裁剪后的基准叠加，不会把参数再烘一遍。
-    // 尺寸不一致（理论上不该发生）就不双写，按老路只动显示图。
-    let prev_new = g
-        .pane_prev
-        .as_ref()
-        .filter(|p| p.width() == g.img.width() && p.height() == g.img.height())
-        .map(|p| edit::crop(p.as_ref(), cx0, cy0, cx1 - cx0, cy1 - cy0));
-    push_image_op(g);
-    set_img_keep_base(g, img, prev_new);
-    g.crop = None;
-    g.crop_mode = false;
+    // 记一步：裁剪只是算子链上的一条，基于当前基准增量应用，不从头重放。
+    // 坐标相对当前图——右栏参数不改尺寸，所以显示图坐标与基准坐标通用。
+    push_op(
+        g,
+        EditOp::Crop {
+            x: cx0,
+            y: cy0,
+            w: cx1 - cx0,
+            h: cy1 - cy0,
+        },
+    );
 }
 
 unsafe fn client(hwnd: HWND) -> RECT {
@@ -3101,12 +3629,522 @@ fn rect_cross(a: &RECT, b: &RECT) -> bool {
 /// 与主窗 browse.rs 的 Back 同款；编辑器窗口只有一个，用 thread_local 即可。
 struct EdBack {
     bmp: HBITMAP,
+    bits: *mut u8, // 仅 GPU 上屏验证路径（DIB Section）非空；默认 DDB 路径恒 null
     w: i32,
     h: i32,
 }
 thread_local! {
     static ED_BACK: std::cell::RefCell<Option<EdBack>> = const { std::cell::RefCell::new(None) };
 }
+/// 读整窗后备位图的像素指针（仅 GPU 上屏路径用；DDB 路径返回 null）。
+fn ed_back_bits() -> (*mut u8, u32, u32) {
+    ED_BACK.with(|c| {
+        c.borrow().as_ref().map(|x| (x.bits, x.w.max(0) as u32, x.h.max(0) as u32))
+            .unwrap_or((std::ptr::null_mut(), 0, 0))
+    })
+}
+
+// ── GPU 上屏验证路径（默认关，XSEE_GPU_DISP=1 才启用；失败永久回退 GDI）──────────
+// Display 持有 COM 接口、非 Send/Sync；编辑窗是单线程消息循环，用 thread_local。
+thread_local! {
+    static ED_DISP: std::cell::RefCell<Option<crate::gpu_display::Display>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// 初判失败后拉黑，不再每帧重来（否则每帧枚举显卡+编译着色器=卡死）。WM_DESTROY 清掉。
+static ED_GPU_DEAD: AtomicBool = AtomicBool::new(false);
+static ED_GPU_OK: AtomicBool = AtomicBool::new(false);
+
+/// paint() 每帧算好的主图几何，交给 ed_gpu_present 传给 shader。
+/// imgr = 主图显示矩形(l,t,r,b) 窗口像素；crop = 覆盖裁剪源 uv(l,t,w,h)。
+#[derive(Clone, Copy)]
+struct EdGpuFrame {
+    imgr: [f32; 4],
+    crop: [f32; 4],
+    valid: bool,
+}
+impl EdGpuFrame {
+    const fn empty() -> Self {
+        Self { imgr: [0.0; 4], crop: [0.0, 0.0, 1.0, 1.0], valid: false }
+    }
+}
+thread_local! {
+    static ED_GPU_FRAME: std::cell::RefCell<EdGpuFrame> = const { std::cell::RefCell::new(EdGpuFrame::empty()) };
+}
+
+/// GPU 单次提交能吃的 texel 总量（D3D12 结构化缓冲的 UAV 上限 2²⁷−1）。
+/// 这套常驻布局每像素占 5 份（工作 3 + 基准 1 + 结果 1），所以整幅上限约 26.8MP。
+const VIEW_TEXEL_LIMIT: u64 = (1u64 << 27) - 1;
+
+/// 视口块：显存里那份基准只覆盖原图的一块。
+///
+/// 为什么要有它：超过 26.8MP 的图整幅上传会被 `resident()` 拒绝，画面再也不会动
+/// （32MP、200MP 都属于这一类）。而屏幕只有两三百万像素——真正需要的永远只是
+/// "看得见的那一块"。只传这一块，显存占用就和图片总尺寸脱钩：
+/// 200MP 的图和 26MP 的图占的是同一块 4MP 的量。
+///
+/// 传进显存之后，`paint` 把 `src_w/src_h` 换成块的尺寸，`cover_crop` 自然按块算，
+/// 于是 `crop` 归一化到块内——**shader 一行都不用改**。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewBlock {
+    /// 源区域（当前基准图的像素坐标）。
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    /// 上传到显存的尺寸。块本身不超过 4MP 时等于 w×h（原像素，1:1 不糊）；
+    /// 只在"整幅都看得见"（fit / 缩小）时才等比压到这里。
+    dw: u32,
+    dh: u32,
+}
+
+/// 这一帧有没有模态浮层（退出询问 / 文件选择器 / 关于）。
+///
+/// 浮层是 GDI 画在**整窗位图**上的，坐标正好落在画布中央；而 `ed_gpu_present`
+/// 会把 GPU 主图整块贴进 `imgr`，imgr 又是画布上的主图矩形——两者重叠，
+/// 浮层就被主图整块盖住。后果不是"没弹"，而是「面板弹了、控件在吃点击、
+/// 屏幕上却只有图」：用户点哪儿都没反应，只觉得程序死了（2026-11-26 实锤：
+/// 选择器命中表=15、框 (880,393)-(1680,993)，屏幕上什么都没有）。
+///
+/// 有浮层时这一帧让位给 GDI：画布改由 `paint` 画进位图，present 把 imgr 置负
+/// （shader 里 `px < imgr.z` 永不成立，整窗采样位图，浮层自然露出来）。
+thread_local! {
+    static ED_MODAL_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// XSEE_GPU_DISP 严格判定 1/true/on；=0 不算开。
+/// 主图已交给显存、GDI 画布不再画整图。只在 GPU 上屏成功且已有 GPU 帧时成立。
+fn gpu_main_active() -> bool {
+    gpu_disp_enabled()
+        && ED_GPU_OK.load(Ordering::Relaxed)
+        && !ED_GPU_DEAD.load(Ordering::Relaxed)
+        // 设备被系统回收（TDR）之后，任何一次调用都要等 DXGI 超时；
+        // 立刻当它不存在，整条编辑链回退 CPU，至少还能改图。
+        && !crate::gpu_session::device_lost()
+        // 模态浮层打开时画布必须由 GDI 画进位图（见 ED_MODAL_ON）：
+        // 否则 present 贴的主图会把浮层整个盖掉。
+        && !ED_MODAL_ON.get()
+        && crate::gpu_session::current_image().is_some()
+}
+
+/// GPU 权威模式：显卡既在算、也在上屏。**必须同时要求显示层已就绪**。
+///
+/// 以前这里只判「base 在显存」，理由是「显示失败仍可单独回退 GDI」。那是错的：
+/// GPU 权威模式下预览链不再产出 CPU 像素（返回空），显示一旦回退 GDI，主图只能
+/// 取上一次的 CPU 缓冲，表现就是「拖滑杆没反应、画面停住」。所以两颗开关必须同生同死。
+fn gpu_authoritative() -> bool {
+    gpu_main_active()
+}
+
+/// 把当前 `g.img` 作为基准上传显存一次。解码完成、以及任何"基准图本身被改"
+/// （裁剪/旋转/翻转/撤销重放）之后都要调，保证显示链采到的 base 与 g.img 一致。
+fn gpu_upload_base(g: &Ed) {
+    // 设备已废就不再传：一次失败的上传要等 DXGI 超时，比不走 GPU 还慢得多。
+    if !gpu_disp_enabled()
+        || ED_GPU_DEAD.load(Ordering::Relaxed)
+        || crate::gpu_session::device_lost()
+    {
+        return;
+    }
+    // 超限图整幅传不进去（resident 会拒绝），改由 `paint` 里的
+    // `ensure_view_tile` 按"看得见的那一块"上传。这里直接跳过。
+    if g.iw as u64 * g.ih as u64 * 5 > VIEW_TEXEL_LIMIT {
+        return;
+    }
+    match crate::gpu_session::set_base_from_rgba(g.img.as_raw(), g.iw, g.ih) {
+        Ok(_) => gpu_log(&format!("base up {}x{}", g.iw, g.ih)),
+        Err(e) => gpu_log(&format!("base up FAIL {e}")),
+    }
+}
+
+/// 给超限图备一块"看得见的部分"（**四周带余量**），上传显存当基准。
+/// 返回**这一帧是否换了块**——换了就说明 `current_image` 被重置成"未跑参数的原像素"，
+/// 调用方得补跑一次链。
+///
+/// **余量是关键**：块只等于可见区时，平移一个像素就出界、必须重裁重传（实测 400~500ms
+/// 一次，186MP 拖图 2fps，用户 2026-11-26 报"缩放移动都卡"）。这里让块覆盖可见区的
+/// 1.6 倍，平移和几格滚轮都还在块内，一帧只做一次包含判断。
+fn ensure_view_tile(g: &mut Ed, ir: &RECT, canvas: &RECT) -> bool {
+    if ir.right <= ir.left || ir.bottom <= ir.top {
+        return false;
+    }
+    let (iw, ih) = (ir.right - ir.left, ir.bottom - ir.top);
+    if iw <= 0 || ih <= 0 {
+        return false;
+    }
+    // 只按**露在画布里**的那一段算可见区。
+    //
+    // `ir` 是整幅图在屏幕上的矩形：放大到 1:1 时它比画布大十几倍，直接拿它当目标
+    // 去 `cover_crop`，算出来永远是"整幅图 → 4MP"，等于每帧重缩一遍 186MP（几百毫秒），
+    // 画面还是糊的——用户报的「放大后移动比较卡」就是这个。
+    let vis = RECT {
+        left: ir.left.max(canvas.left),
+        top: ir.top.max(canvas.top),
+        right: ir.right.min(canvas.right),
+        bottom: ir.bottom.min(canvas.bottom),
+    };
+    if vis.right <= vis.left || vis.bottom <= vis.top {
+        return false;
+    }
+    // **不能直接 `cover_crop(g.iw, g.ih, &vis)`**：那个函数的 dw/dh 被当成"源像素数"，
+    // 而 vis 是屏幕像素——放大 2 倍时会算出两倍大的源区域。必须先按 `ir` 求出整幅的
+    // cover 映射，再把可见段按比例折进源坐标（与 paint 里贴图那一段完全同口径）。
+    let (sx_all, sy_all, sw_all, sh_all) = cover_crop(g.iw, g.ih, ir);
+    if sw_all <= 0 || sh_all <= 0 {
+        return false;
+    }
+    let fxs = sw_all as f64 / iw as f64;
+    let fys = sh_all as f64 / ih as f64;
+    // 可见段在**原图坐标**里的矩形（未钳）。
+    let vx = sx_all as f64 + (vis.left - ir.left) as f64 * fxs;
+    let vy = sy_all as f64 + (vis.top - ir.top) as f64 * fys;
+    let vw = (vis.right - vis.left) as f64 * fxs;
+    let vh = (vis.bottom - vis.top) as f64 * fys;
+    // 现有块若已经把可见段整个包住，就什么都不做——这是平移/缩放能跟手的前提。
+    //
+    // **但降采样过的块不能直接算命中**：fit 视图的块是「整幅 → 8MP 缩略」，
+    // 从 fit 一路滚轮放大到 1:1 时，可见段越来越小、反而被这块缩略图完全包住，
+    // 只判包含会让块永远停在缩略级——屏幕上一直糊，参数链也按缩略半径算
+    // （纹理/锐化被 scale_spatial_ops 削掉）。所以：可见段按原像素装得进预算时，
+    // 缩略块必须重裁成原像素块（2026-11-26 审计）。
+    const VIEW_MAX_PIX: u64 = 8_000_000;
+    let want_full = vw * vh <= VIEW_MAX_PIX as f64;
+    if let Some(b) = g.view {
+        let (bx, by, bw, bh) = (b.x as f64, b.y as f64, b.w as f64, b.h as f64);
+        const MARGIN: f64 = 2.0; // 舍入容差
+        let covered = vx >= bx - MARGIN
+            && vy >= by - MARGIN
+            && vx + vw <= bx + bw + MARGIN
+            && vy + vh <= by + bh + MARGIN;
+        if covered && !(want_full && b.dw < b.w) {
+            return false;
+        }
+    }
+    // 目标块：可见段的 1.6 倍，以可见段中心为中心，再钳回图内。
+    //
+    // 余量只在**不超预算**时才给：1:1 时可见段 1.9MP，1.6 倍 = 4.8MP，装得下，
+    // 平移几十像素都不用重裁；缩小视图下可见段本身就有 20MP+，再乘 2.56 会把
+    // 裁切源撑到 60MP（248MB 拷贝），反而更慢 —— 那种情况老老实实 1.0。
+    const GROW: f64 = 1.6;
+    let grow = if (vw * vh).max(1.0) * GROW * GROW <= VIEW_MAX_PIX as f64 {
+        GROW
+    } else {
+        1.0
+    };
+    let cx = vx + vw / 2.0;
+    let cy = vy + vh / 2.0;
+    let bw = (vw * grow).min(g.iw as f64);
+    let bh = (vh * grow).min(g.ih as f64);
+    let bx = (cx - bw / 2.0).round().max(0.0).min(g.iw as f64 - bw);
+    let by = (cy - bh / 2.0).round().max(0.0).min(g.ih as f64 - bh);
+    let (sw, sh) = (bw.round().max(1.0) as u32, bh.round().max(1.0) as u32);
+    let (bx, by) = (bx.round() as u32, by.round() as u32);
+    // 预算 8MP：够 1:1 带着余量仍不缩（此时块像素=原图像素，半径语义正确）；
+    // 缩小视图才被迫缩，缩了比例交给 `spatial_scale` 处理。
+    let cap = VIEW_MAX_PIX;
+    let (dw, dh) = {
+        let n = sw as u64 * sh as u64;
+        if n <= cap {
+            (sw, sh)
+        } else {
+            let s = (cap as f64 / n as f64).sqrt();
+            (
+                ((sw as f64 * s).round() as u32).max(1),
+                ((sh as f64 * s).round() as u32).max(1),
+            )
+        }
+    };
+    let vb = ViewBlock { x: bx, y: by, w: sw, h: sh, dw, dh };
+    if g.view == Some(vb) {
+        return false;
+    }
+    upload_view_tile(g, vb)
+}
+
+/// 视口块换过之后补跑一次参数链。
+///
+/// `set_base_from_rgba` 把 current_image 重置成"新块的原像素"，四页参数的烘焙全丢。
+/// 不补跑，平移时画面会掉回原图（用户会看到"参数突然没了"），松手才回来。
+/// 块本身 ≤4MP，一次链十几毫秒，只在平移/缩放真正换块的那几帧付。
+fn rerun_tile_chain(g: &Ed) {
+    let (txt, any) = render_all_arp_text(&g.pane_vals, &g.pane_curves, &g.pane_card_on);
+    if !any {
+        // 没有参数：基准就是结果，`set_base_from_rgba` 已经把 current_image 设成它。
+        return;
+    }
+    let arp = crate::art_stages::Arp::parse(&txt);
+    let mut ops = crate::art_stages::try_gpu_ops(&arp);
+    // 块可能是降采样缩略（fit 视图），按「上传尺寸/源块尺寸」缩空间算子半径。
+    let s = g
+        .view
+        .map(|vb| vb.dw as f32 / vb.w.max(1) as f32)
+        .unwrap_or(1.0);
+    scale_spatial_ops(&mut ops, s);
+    let t = std::time::Instant::now();
+    match crate::gpu_session::run_gpu(&ops) {
+        Ok(_) => {
+            let ms = t.elapsed().as_millis();
+            if ms >= 60 {
+                gpu_log(&format!("tile rerun ops={} {ms}ms", ops.len()));
+            }
+        }
+        Err(e) => gpu_log(&format!("tile rerun FAIL {e}")),
+    }
+}
+
+/// 把 `vb` 那一块从当前基准裁出来、按目标尺寸上传显存，成功才记进 `g.view`。
+///
+/// 松手提交也会调它：超限图的基准在提交那一刻可能刚变（改过参数/撤销），
+/// 沿用旧块就会把旧内容当成新结果。
+fn upload_view_tile(g: &mut Ed, vb: ViewBlock) -> bool {
+    let src = g.img.as_ref();
+    if vb.x + vb.w > src.width() || vb.y + vb.h > src.height() {
+        return false; // 几何还没稳定，这一帧先不换块
+    }
+    let whole = vb.x == 0 && vb.y == 0 && vb.w == src.width() && vb.h == src.height();
+    let same = (vb.dw, vb.dh) == (vb.w, vb.h);
+    // 块不超过 4MP 时只裁不缩：1:1 及放大时逐像素就是原像素，画质不打折。
+    // 整幅都要（fit / 缩小到全览）时**直接对整幅采样**，绝不先 `crop_imm().to_image()`
+    // ——那是先拷一份 186MP（745MB、几百毫秒）再缩到 4MP，纯浪费。
+    let r = if same && whole {
+        crate::gpu_session::set_base_from_rgba(src.as_raw(), vb.dw, vb.dh).map(|_| ())
+    } else if whole {
+        let t = image::imageops::resize(src, vb.dw, vb.dh, image::imageops::FilterType::Triangle);
+        crate::gpu_session::set_base_from_rgba(t.as_raw(), vb.dw, vb.dh).map(|_| ())
+    } else {
+        let sub = image::imageops::crop_imm(src, vb.x, vb.y, vb.w, vb.h).to_image();
+        let t = if same {
+            sub
+        } else {
+            image::imageops::resize(&sub, vb.dw, vb.dh, image::imageops::FilterType::Triangle)
+        };
+        crate::gpu_session::set_base_from_rgba(t.as_raw(), vb.dw, vb.dh).map(|_| ())
+    };
+    match r {
+        Ok(_) => {
+            gpu_log(&format!(
+                "view tile {}x{}@({},{}) -> {}x{}",
+                vb.w, vb.h, vb.x, vb.y, vb.dw, vb.dh
+            ));
+            g.view = Some(vb);
+            true
+        }
+        Err(e) => {
+            gpu_log(&format!("view tile FAIL {e}"));
+            false
+        }
+    }
+}
+
+/// 保证显存里的基准就是 `base` 这一张（尺寸不符就先上传）。
+///
+/// GPU 权威模式下 `run_gpu` 吃的是显存里那份 `current_image`，不是调用方传入的
+/// 图。拖动预览走降采样底图、松手提交走全幅，两条路会在两个尺寸之间来回切：
+/// 不切换基准的话，预览会拿全幅基准跑（降采样等于没做，一次 867ms），提交又会
+/// 拿预览的 4MP 基准出图（成片画质塌掉）。同尺寸同指针时 `set_base_from_rgba`
+/// 自身会去重，这里多判一次只是省掉一次加锁。
+fn ensure_gpu_base(base: &RgbaImage) -> bool {
+    let (w, h) = (base.width(), base.height());
+    if crate::gpu_session::current_image()
+        .map(|i| i.w == w && i.h == h)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    match crate::gpu_session::set_base_from_rgba(base.as_raw(), w, h) {
+        Ok(_) => {
+            gpu_log(&format!("base up {w}x{h}"));
+            true
+        }
+        Err(e) => {
+            gpu_log(&format!("base up {w}x{h} FAIL {e}"));
+            false
+        }
+    }
+}
+
+/// GPU 权威编辑+显示：**默认开启**。设 `XSEE_GPU_DISP=0/false/off` 才退回旧的
+/// CPU 路径（诊断/排障用）。
+///
+/// 以前这里是「必须设 =1 才开」，结果是：不设环境变量就整条链走 CPU 老路径，
+/// 拖动调参时 CPU 满载转整幅 BGRA + readback，而 GPU 完全空闲——正是
+/// 「编辑时 CPU 涨、GPU 不动」的直接原因。产品路径不该靠环境变量才生效。
+fn gpu_disp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("XSEE_GPU_DISP")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                !(v == "0" || v == "false" || v == "off" || v == "no")
+            })
+            .unwrap_or(true)
+    })
+}
+
+/// GUI 无控制台：唯一能确认"GPU 是否真上屏"的手段（不截图）。
+fn gpu_log(msg: &str) {
+    use std::io::Write;
+    use std::sync::OnceLock;
+    // 时间戳：日志原本没有时刻，几十条 `base up` 连在一起，根本分不清是
+    // 「一次拖动刷了十行」还是「十分钟里调了十次」。TDR 排查全靠这个间隔。
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let ms = T0.get_or_init(std::time::Instant::now).elapsed().as_millis();
+    let line = format!("[{ms:>8}ms] {msg}\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true)
+        .open("dbg_gpu_disp.log")
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 懒建/尺寸变化就 resize。返回当前 Display 是否已就绪。
+unsafe fn ed_gpu_ensure(hwnd: HWND, w: u32, h: u32) -> bool {
+    if !gpu_disp_enabled() || ED_GPU_DEAD.load(Ordering::Relaxed) || w == 0 || h == 0 {
+        return false;
+    }
+    // 基准还没上传显存（加载中/加载失败）时不建 DComp 层，否则空白 swap chain
+    // 会盖住 GDI 那张加载提示，看着像黑屏。等 base 到位下一帧再切 GPU 显示。
+    //
+    // 这里**必须直接判 current_image**，不能走 `gpu_authoritative()`：后者要求
+    // `ED_GPU_OK`，而 `ED_GPU_OK` 恰恰是本函数成功后才置位的——用它会形成
+    // 自我循环，显示层永远建不起来（日志里只有 base up、没有 init ok）。
+    if crate::gpu_session::current_image().is_none() {
+        return false;
+    }
+    let ok = ED_DISP.with(|c| {
+        let mut d = c.borrow_mut();
+        if d.is_none() {
+            match crate::gpu_display::Display::new(hwnd, w, h) {
+                Ok(x) => {
+                    gpu_log(&format!("init ok {w}x{h}"));
+                    *d = Some(x);
+                }
+                Err(e) => {
+                    gpu_log(&format!("init FAIL {e}"));
+                    ED_GPU_DEAD.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+        if let Some(x) = d.as_mut() {
+            if x.size() != (w, h) {
+                if let Err(e) = x.resize(w, h) {
+                    gpu_log(&format!("resize FAIL {e}"));
+                    ED_GPU_DEAD.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    if ok {
+        ED_GPU_OK.store(true, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// 把整窗离屏位图的像素上传显存并 Present。失败拉黑、撤层、回退 GDI。
+unsafe fn ed_gpu_present() -> bool {
+    if !ED_GPU_OK.load(Ordering::Relaxed)
+        || ED_GPU_DEAD.load(Ordering::Relaxed)
+        || crate::gpu_session::device_lost()
+    {
+        return false;
+    }
+    // 模态浮层要用原生 EDIT 打字（另存为面板的路径栏 / 文件名框），
+    // 而 DComp 合成层正好压在子窗口上面：面板本体看得见（它画在整窗位图里），
+    // 输入框却看不见、也打不进字。这一帧把合成层收起、退回纯 GDI BitBlt，
+    // 输入框才露得出来（症状原文：「无法输入文件名，上面也没显示完整路径」）。
+    if ED_MODAL_ON.get() {
+        ED_DISP.with(|c| {
+            if let Some(x) = c.borrow_mut().as_mut() {
+                x.set_visible(false);
+            }
+        });
+        return false;
+    }
+    // 浮层收掉之后把合成层放回去（内部比对状态，幂等）。
+    ED_DISP.with(|c| {
+        if let Some(x) = c.borrow_mut().as_mut() {
+            x.set_visible(true);
+        }
+    });
+    let (bits, w, h) = ed_back_bits();
+    if bits.is_null() || w == 0 || h == 0 {
+        return false;
+    }
+    let bytes = w as usize * h as usize * 4;
+    let px = std::slice::from_raw_parts(bits, bytes);
+    // 主图几何：paint 没算出有效矩形（无图/加载中/错误）就不走 GPU 合成，回退 GDI。
+    // 模态浮层：imgr 置负，shader 里 `px < imgr.z` 永不成立，整窗采样 GDI 位图。
+    // 这一帧 paint 已经因为 ED_MODAL_ON 把画布画进了位图，所以图还在，
+    // 只是浮层终于能露在它上面——而不是被主图整块盖掉。
+    let modal = ED_MODAL_ON.get();
+    let (imgr, crop) = if modal {
+        ([-1.0, -1.0, -1.0, -1.0], [0.0, 0.0, 1.0, 1.0])
+    } else {
+        ED_GPU_FRAME.with(|f| {
+            let f = f.borrow();
+            if f.valid { (f.imgr, f.crop) } else { ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]) }
+        })
+    };
+    let frame_valid = modal || ED_GPU_FRAME.with(|f| f.borrow().valid);
+    if !frame_valid {
+        return false;
+    }
+    // 主图直接取编辑链常驻的显存结果；编辑/保存途中只在 GPU 上接力，CPU 不碰整图。
+    let Some(main) = crate::gpu_session::current_image() else {
+        return false;
+    };
+    // 一次性自检：第一次 present 把几何与主图尺寸打进日志。黑屏时靠这几个数就能
+    // 分清是没进 present、还是 imgr 无效、还是主图尺寸对不上。
+    {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            gpu_log(&format!(
+                "present imgr={:?} crop={:?} main={}x{} ready={} win={}x{}",
+                imgr, crop, main.w, main.h, main.ready, w, h
+            ));
+        }
+    }
+    let r = ED_DISP.with(|c| {
+        let mut d = c.borrow_mut();
+        match d.as_mut() {
+            Some(x) => x
+                .set_image(px, w, h)
+                .and_then(|_| x.set_main_gpu(main))
+                .and_then(|_| x.present(imgr, crop)),
+            None => Err("no display".into()),
+        }
+    });
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            gpu_log(&format!("present FAIL {e}"));
+            ED_GPU_DEAD.store(true, Ordering::Relaxed);
+            ED_GPU_OK.store(false, Ordering::Relaxed);
+            ed_gpu_release();
+            false
+        }
+    }
+}
+
+/// 撤掉 DComp visual + 放掉 Display。必须在 present 失败与 WM_DESTROY 都调用，
+/// 否则最后一帧合成层会盖住 GDI。
+unsafe fn ed_gpu_release() {
+    ED_DISP.with(|c| *c.borrow_mut() = None);
+    ED_GPU_OK.store(false, Ordering::Relaxed);
+}
+
+/// 放掉整窗离屏位图（DDB 或 DIB Section）。关窗时必须调：它挂在主线程的
+/// thread_local 上，主线程随主窗口一直活着，不清就一直占着一张整窗位图。
+unsafe fn ed_back_release() {
+    ED_BACK.with(|c| {
+        if let Some(old) = c.borrow_mut().take() {
+            let _ = DeleteObject(HGDIOBJ(old.bmp.0));
+        }
+    });
+}
+
 /// 返回 (位图, 是否新面)。新面内容为空，调用方必须整窗重画。
 unsafe fn ed_back_bmp(hdc: HDC, w: i32, h: i32) -> (HBITMAP, bool) {
     let w = w.max(1);
@@ -3114,7 +4152,7 @@ unsafe fn ed_back_bmp(hdc: HDC, w: i32, h: i32) -> (HBITMAP, bool) {
     let same = ED_BACK.with(|c| {
         c.borrow()
             .as_ref()
-            .filter(|x| x.w == w && x.h == h)
+            .filter(|x| x.w == w && x.h == h && x.bits.is_null() == !gpu_disp_enabled())
             .map(|x| x.bmp)
     });
     if let Some(b) = same {
@@ -3125,8 +4163,31 @@ unsafe fn ed_back_bmp(hdc: HDC, w: i32, h: i32) -> (HBITMAP, bool) {
             let _ = DeleteObject(HGDIOBJ(old.bmp.0));
         }
     });
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
-    ED_BACK.with(|c| *c.borrow_mut() = Some(EdBack { bmp, w, h }));
+    // 默认仍用 DDB（与改造前逐像素一致）；只有开了 GPU 上屏验证才用 DIB Section，
+    // 让像素落在 bits 上可直接上传显存。GDI 往视频内存 DDB 与系统内存 DIB 做
+    // HALFTONE 缩放结果有细微差别，所以两条路严格分开。
+    let (bmp, bits) = if gpu_disp_enabled() {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down，行 0 在上
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let b = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut ptr, None, 0)
+            .unwrap_or_else(|_| CreateCompatibleBitmap(hdc, w, h));
+        let bits = if ptr.is_null() { std::ptr::null_mut() } else { ptr as *mut u8 };
+        (b, bits)
+    } else {
+        (CreateCompatibleBitmap(hdc, w, h), std::ptr::null_mut())
+    };
+    ED_BACK.with(|c| *c.borrow_mut() = Some(EdBack { bmp, bits, w, h }));
     (bmp, true)
 }
 
@@ -3621,13 +4682,45 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
     // 预览底图是打开框时定下的那张（open_param 里定的），滚轮缩放/拖图平移只改显示映射，
     // 不需要重裁重算——所以这里不再按视口触发预览。预览只在拖滑块（slide_to）时重算。
     // 实时预览时贴的是预览缓冲（同宽高比，显示矩形照原尺寸算正好），否则贴原图。
-    let (src_w, src_h, src_ptr, src_is_bgra) = if g.pane_out_wh.0 > 0 && !g.pane_out_bgra.is_empty() {
+    // 模态浮层这一帧让位给 GDI（原因见 ED_MODAL_ON 的注释）：
+    // 先记下状态，下面 gpu_main_active 与 present 都按它让路。
+    ED_MODAL_ON.set(g.dlg.as_ref().is_some_and(|d| !d.kind.docked()));
+    // 超限图（>26.8MP）：显存里只放"看得见的那一块"。
+    //
+    // **必须在 gpu_main_active() 之前备块**。那个判定要求 `current_image()` 有值，
+    // 而超限图的全幅上传必然被 `resident()` 拒绝——先判 gpu_main 就永远进不来：
+    // 显存里没有帧 → gpu_main 假 → 不备块 → 显存里还是没帧。186MP 的 HDR 打开后
+    // 一条 `view tile` 都不打、只有反复的 `base up FAIL`，就是这个死循环（2026-11-26）。
+    // 块一上传，`current_image()` 就有了，下面的 gpu_main 自然成立。
+    let oversized = g.iw as u64 * g.ih as u64 * 5 > VIEW_TEXEL_LIMIT;
+    let retiled = oversized
+        && !ED_MODAL_ON.get()
+        && gpu_disp_enabled()
+        && !ED_GPU_DEAD.load(Ordering::Relaxed)
+        && !crate::gpu_session::device_lost()
+        && ensure_view_tile(&mut g, &ir, &l.canvas);
+    let gpu_main = gpu_main_active();
+    // 刚换了视口块：`set_base_from_rgba` 会把 current_image 重置成"新块的原像素"，
+    // 参数效果全部丢掉。不补跑的话，平移时画面会"掉色"（只剩原图），松手才回来。
+    if retiled && gpu_main {
+        rerun_tile_chain(&g);
+    }
+    let (src_w, src_h, src_ptr, src_is_bgra, src_is_tile) = if gpu_main {
+        // 主图已由显存直接上屏；GDI 层不再取 g.img，只保留几何供 shader 用。
+        // 超限图显存里是视口块：块只覆盖 ir 的一段（不是可见区的四角对齐），
+        // 所以下面贴图时要先算出"这一块在 ir 里的屏幕矩形"再按它 cover。
+        match g.view {
+            Some(vb) => (vb.dw, vb.dh, std::ptr::null(), true, true),
+            None => (g.iw, g.ih, std::ptr::null(), true, false),
+        }
+    } else if g.pane_out_wh.0 > 0 && !g.pane_out_bgra.is_empty() {
         // 右栏滑杆那一支的预览：和底坞那张分开存，互不覆盖。
         (
             g.pane_out_wh.0,
             g.pane_out_wh.1,
             g.pane_out_bgra.as_ptr() as *const core::ffi::c_void,
             true,
+            false,
         )
     } else if g.prev_wh.0 > 0 && !g.prev_bgra.is_empty() {
         (
@@ -3635,12 +4728,52 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
             g.prev_wh.1,
             g.prev_bgra.as_ptr() as *const core::ffi::c_void,
             true,
+            false,
         )
     } else {
         // 主图：直接指 g.img 的 RGBA 像素，贴屏前对脏区那一小块做增量 BGRA 转换。
-        (g.iw, g.ih, g.img.as_raw().as_ptr() as *const core::ffi::c_void, false)
+        // 尺寸必须与这张图同源（`refresh_dib` 是唯一同步点）；对不上就这一帧不画，
+        // 绝不按 iw/ih 去读一张尺寸不符的图（那条路会 panic 在 WndProc 里 → 直接闪退）。
+        if g.img.dimensions() == (g.iw, g.ih) {
+            (
+                g.iw,
+                g.ih,
+                g.img.as_raw().as_ptr() as *const core::ffi::c_void,
+                false,
+                false,
+            )
+        } else {
+            (0, 0, std::ptr::null(), false, false)
+        }
     };
-    if g.iw > 1 || g.ih > 1 || g.img.as_raw().len() > 4 {
+    // 贴图的**目标矩形**：普通情况就是 ir（整幅图在屏幕上的矩形）。
+    //
+    // 视口块例外——块只覆盖原图的一段（还带余量），要先把它折算回 ir 里的屏幕矩形，
+    // 否则整块会被拉到整幅尺寸，画面立刻错位。折算用的是与 `ensure_view_tile`
+    // 完全同一套 cover 映射，两边口径必须一致。
+    let ir_draw = if src_is_tile {
+        match g.view {
+            Some(vb) => {
+                let (sx_all, sy_all, sw_all, sh_all) = cover_crop(g.iw, g.ih, &ir);
+                let iw = (ir.right - ir.left).max(1) as f64;
+                let ih = (ir.bottom - ir.top).max(1) as f64;
+                let fx = sw_all as f64 / iw;
+                let fy = sh_all as f64 / ih;
+                let l = ir.left + ((vb.x as f64 - sx_all as f64) / fx).round() as i32;
+                let t = ir.top + ((vb.y as f64 - sy_all as f64) / fy).round() as i32;
+                RECT {
+                    left: l,
+                    top: t,
+                    right: l + (vb.w as f64 / fx).round().max(1.0) as i32,
+                    bottom: t + (vb.h as f64 / fy).round().max(1.0) as i32,
+                }
+            }
+            None => ir,
+        }
+    } else {
+        ir
+    };
+    if src_w > 1 || src_h > 1 {
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -3653,22 +4786,85 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
             },
             ..Default::default()
         };
-        // 整张图源原样铺到 ir 那一块，超出画布的部分交给上面设好的裁剪区切。
+        // 源原样铺到 `ir_draw` 那一块，超出画布的部分交给上面设好的裁剪区切。
         // 别先裁源行号再按裁过的源高铺进画布：那样纵向等于"贴下边对齐"，
         // 图往下挪、画出来的内容反而往上走。目标与源必须**同比例各裁一块**。
-        if ir.right > l.canvas.left
-            && ir.left < l.canvas.right
-            && ir.bottom > l.canvas.top
-            && ir.top < l.canvas.bottom
+        if ir_draw.right > l.canvas.left
+            && ir_draw.left < l.canvas.right
+            && ir_draw.bottom > l.canvas.top
+            && ir_draw.top < l.canvas.bottom
         {
-            let (sx, sy, sw, sh) = cover_crop(src_w, src_h, &ir);
+            let (sx, sy, sw, sh) = cover_crop(src_w, src_h, &ir_draw);
+            // GPU 显示：把主图矩形与源裁剪换算成 uv 交给 shader。GDI 这条照旧画（回退兜底）。
+            //
+            // **必须自己把主图裁进画布净区**：`img_rect` 的水平居中是按整窗客户区算的
+            // （为了让图片中线和查看窗一致），右栏又浮在画布上，所以 `ir` 天生会越过
+            // `canvas.right` 压到右栏底下。GDI 靠 `IntersectClipRect(l.canvas)` 挡住了，
+            // 而 shader 只在 `imgr` 矩形内采样、没有裁剪区概念——直接拿未裁的 `ir` 会把
+            // 照片画到右栏上面，面板被整块盖掉（用户 2026-11-25 报的「右栏显示有问题」）。
+            // 这里取 `ir_draw ∩ canvas` 当目标矩形，再把这段位移按 cover 比例折进源 uv，
+            // 于是 shader 采到的仍是同一张图的同一块，只是不再溢出画布。
+            let vis = RECT {
+                left: ir_draw.left.max(l.canvas.left),
+                top: ir_draw.top.max(l.canvas.top),
+                right: ir_draw.right.min(l.canvas.right),
+                bottom: ir_draw.bottom.min(l.canvas.bottom),
+            };
+            let (dw_all, dh_all) = (
+                (ir_draw.right - ir_draw.left).max(1) as f64,
+                (ir_draw.bottom - ir_draw.top).max(1) as f64,
+            );
+            let (fxs, fys) = (sw as f64 / dw_all, sh as f64 / dh_all);
+            // 源整块都在画布内（竖图按高贴合、或缩放后完全可见）是最常见的情形：
+            // 直接用 cover_crop 原值，一点舍入都不引入，和修复前的采样逐像素一致。
+            let inside = vis.left == ir_draw.left
+                && vis.top == ir_draw.top
+                && vis.right == ir_draw.right
+                && vis.bottom == ir_draw.bottom;
+            let (gx, gy, gw, gh) = if inside {
+                (sx, sy, sw, sh)
+            } else if vis.right > vis.left && vis.bottom > vis.top {
+                let x0 = (sx as f64 + (vis.left - ir_draw.left) as f64 * fxs).round() as i32;
+                let y0 = (sy as f64 + (vis.top - ir_draw.top) as f64 * fys).round() as i32;
+                let w0 = ((vis.right - vis.left) as f64 * fxs).round().max(1.0) as i32;
+                let h0 = ((vis.bottom - vis.top) as f64 * fys).round().max(1.0) as i32;
+                // 舍入可能贴边越界：钳回源图内（与 GDI 那条同口径）。
+                let x0c = x0.max(0).min(src_w as i32 - 1);
+                let y0c = y0.max(0).min(src_h as i32 - 1);
+                let w0c = w0.min(src_w as i32 - x0c);
+                let h0c = h0.min(src_h as i32 - y0c);
+                (x0c, y0c, w0c, h0c)
+            } else {
+                (0, 0, 0, 0)
+            };
+            ED_GPU_FRAME.with(|f| {
+                *f.borrow_mut() = EdGpuFrame {
+                    imgr: [
+                        vis.left as f32, vis.top as f32, vis.right as f32, vis.bottom as f32,
+                    ],
+                    // 归一化到 [0,1]：位置除以源尺寸，宽高同理；y 用 DIB 顶行为 0 的方向，与采样一致。
+                    crop: [
+                        gx as f32 / src_w.max(1) as f32,
+                        gy as f32 / src_h.max(1) as f32,
+                        gw as f32 / src_w.max(1) as f32,
+                        gh as f32 / src_h.max(1) as f32,
+                    ],
+                    valid: gw > 0 && gh > 0,
+                };
+            });
             // 只贴和脏区相交的那一块：拖动浮层时每帧只脏标题条附近几十像素，
             // 整张图重缩一遍就是"按住标题栏拖动发涩"的来源；裁过之后一帧只缩一个角。
-            let clip = RECT {
-                left: ir.left.max(l.canvas.left).max(dirty.left),
-                top: ir.top.max(l.canvas.top).max(dirty.top),
-                right: ir.right.min(l.canvas.right).min(dirty.right),
-                bottom: ir.bottom.min(l.canvas.bottom).min(dirty.bottom),
+            let clip = if gpu_main {
+                // 显存主图由 shader 在 imgr 矩形内采样；GDI 画布这一块留空，
+                // 否则既白转一次 BGRA，又会让 CPU 继续攥着整图。
+                RECT { left: 0, top: 0, right: 0, bottom: 0 }
+            } else {
+                RECT {
+                    left: ir_draw.left.max(l.canvas.left).max(dirty.left),
+                    top: ir_draw.top.max(l.canvas.top).max(dirty.top),
+                    right: ir_draw.right.min(l.canvas.right).min(dirty.right),
+                    bottom: ir_draw.bottom.min(l.canvas.bottom).min(dirty.bottom),
+                }
             };
             if clip.right > clip.left && clip.bottom > clip.top {
                 let (dw, dh) = (
@@ -3828,6 +5024,12 @@ unsafe fn paint(hdc: HDC, hwnd: HWND, dirty: RECT) {
     // 重画，离屏缓冲上正是还没盖对话框的完整背景，趁这一刻烘一张；之后的脏区
     // 帧只按浮层当前位置取块，不再从只画了一条的缓冲里现抓底——那正是"色块
     // 跟着窗口走"的根因（主窗口早先踩过同一坑，方法搬过来）。
+    // 模态框底下把画布压暗一层。玻璃壳本体不铺色纱，浮在亮图上很容易被忽略，
+    // 而它偏偏会吞掉所有点击——看不见又点不动，就成了「程序死了」。
+    // 只压画布不压栏子：参数框（docked）是底坞的一部分，不铺。
+    if g.dlg.as_ref().is_some_and(|d| !d.kind.docked()) {
+        crate::glass::blend(hdc, &l.canvas, 0x00_00_00, 96);
+    }
     if g.dlg_drag.is_some() && g.dlg.is_some() && g.dlg_frost.is_none() {
         let blur = crate::ui::dialog::shell_pane(&s, k).blur;
         g.dlg_frost = crate::glass::frost_bake(hdc, &rc, blur);
@@ -5526,9 +6728,25 @@ fn format_arp_val(t: &PaneCtl, v: f64) -> String {
 /// 1:1 / 放大时封顶到原图分辨率（真全尺寸，不再拉伸 1100px 发虚）。
 /// 下限 640px 长边（ART improccoordinator.cc:782 同款思路：过小放大回去也糊）。
 fn preview_target_wh(g: &Ed, _cv: RECT) -> (u32, u32) {
-    // 用户要求：编辑调整一律用全分辨率，绝不再拿降采样图糊弄。
-    // 重算子（曝光/白平衡/曲线/饱和度…）已搬 GPU，全尺寸也够快。
-    (g.iw.max(1), g.ih.max(1))
+    // **不要改回恒等全分辨率。** 拖动滑杆时每一帧预览都要跑整条 GPU 链；
+    // 全幅在 32MP（8000×4000）下单帧实测 867ms，鼠标一动就是几十次提交，
+    // 几帧就填满 TdrDelay（本机 8 秒）→ device removed（0x887A0006）→
+    // 画面变黑、此后再也编辑不了。这就是「任何滑杆一拖就崩」的直接原因。
+    //
+    // 预览只需要"屏幕显示得下的像素"：封顶 4MP（约 2828×1414，比 2560 宽
+    // 的画布还多一点），单帧降到 ~100ms，队列不再积压。
+    // 松手 commit 仍走 `render_all_panes_bgra` 的全分辨率，最终画质不受影响；
+    // 只是拖动过程中的临时画面按显示尺寸算，本来也看不出差别。
+    const PREVIEW_MAX_PIX: u64 = 4_000_000;
+    let (w, h) = (g.iw.max(1) as u64, g.ih.max(1) as u64);
+    if w * h <= PREVIEW_MAX_PIX {
+        return (w as u32, h as u32);
+    }
+    let s = (PREVIEW_MAX_PIX as f64 / (w as f64 * h as f64)).sqrt();
+    (
+        ((w as f64 * s).round() as u32).max(1),
+        ((h as f64 * s).round() as u32).max(1),
+    )
 }
 
 /// 这一次预览要的尺寸档。恒等于全尺寸——编辑调整一律用全分辨率，
@@ -5546,11 +6764,23 @@ struct SmallPair {
 }
 
 impl SmallPair {
-    /// 取当前要用的底图。`full` 是目标尺寸（恒等于基准自身尺寸）。
+    /// 取当前要用的底图。`full` 是目标尺寸（可能小于基准，见 `preview_target_wh`）。
     fn get(&mut self, base: &Arc<RgbaImage>, full: (u32, u32)) -> Arc<RgbaImage> {
         let hit = self.full.as_ref().is_some_and(|(c, wh, _)| Arc::ptr_eq(c, base) && *wh == full);
         if !hit {
-            let s = Arc::new((**base).clone());
+            let s = if (full.0, full.1) == (base.width(), base.height()) {
+                // 尺寸相同（小图，或 1:1 时刚好够）：零拷贝共引用，不深拷一张。
+                base.clone()
+            } else {
+                // 拖动预览用的降采样底图。基准不变时按 Arc 身份命中，
+                // 整段拖动只付一次缩放钱（32MP→4MP 约几十毫秒）。
+                Arc::new(image::imageops::resize(
+                    base.as_ref(),
+                    full.0,
+                    full.1,
+                    image::imageops::FilterType::Triangle,
+                ))
+            };
             self.full = Some((base.clone(), full, s));
         }
         self.full.as_ref().unwrap().2.clone()
@@ -5563,6 +6793,27 @@ impl SmallPair {
 }
 
 
+/// 按「实际渲染尺寸 / 原图尺寸」缩空间算子的半径。
+///
+/// 纹理强化的 `detailthreshold`、锐化的 `sigma` 都是**固定像素数**，与图像尺寸无关。
+/// 预览跑在降采样图上时，同一个半径的相对尺度会放大十几倍——186MP 的图降到 4MP
+/// 是 14 倍——噪点被拉成满屏漩涡（2026-11-26 用户实测截图）。这里按比例缩回去；
+/// 缩到半径不足 1 像素时纹理那段整段跳过（见 `record_texture_boost`），
+/// 于是 fit 视图下看不到纹理预览，放大到 100% 时块是原像素、语义正确。
+fn scale_spatial_ops(ops: &mut [crate::gpu_session::Op], scale: f32) {
+    if scale >= 0.999 {
+        return;
+    }
+    let s = scale.max(0.01);
+    for op in ops.iter_mut() {
+        match op {
+            crate::gpu_session::Op::TextureBoost { detail, .. } => *detail *= s,
+            crate::gpu_session::Op::Sharpen { sigma, .. } => *sigma *= s,
+            _ => {}
+        }
+    }
+}
+
 /// 四页参数的 BGRA 快速路：把 base + 全部四页参数**合并成一份 arp、一次 GPU 链**跑完。
 /// 供预览线用——拖动当前页时仍带上其它已调页的效果，保证「拖动所见 = 松手所得」。
 /// 底层 `try_gpu_ops` 本身就是跨页的 ART 物理顺序，四页不再逐页叠加（那会多趟
@@ -5572,16 +6823,55 @@ fn render_all_panes_bgra(
     vals: &[Vec<f64>],
     curves: &[Vec<Option<Vec<f64>>>],
     card_on: &[Vec<bool>],
+    tile: bool,
+    spatial_scale: f32,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let (txt, any) = render_all_arp_text(vals, curves, card_on);
     if !any {
         return None;
     }
     let (w, h) = (base.width(), base.height());
-    // 起始 BGRA = 基准图本身。
-    let cur = crate::gpu_session::base_bgra(base.as_raw(), w, h).as_ref().clone();
     let arp = crate::art_stages::Arp::parse(&txt);
-    let ops = crate::art_stages::try_gpu_ops(&arp);
+    let mut ops = crate::art_stages::try_gpu_ops(&arp);
+    let (rw, rh) = if tile {
+        crate::gpu_session::current_image()
+            .map(|i| (i.w, i.h))
+            .unwrap_or((w, h))
+    } else {
+        (w, h)
+    };
+    scale_spatial_ops(&mut ops, spatial_scale);
+    // GPU 权威模式：结果直接留在显存（run_gpu 内部 set_current），显示链下一帧
+    // 从 current_image 采样。返回空像素表示"没有 CPU 整图要贴"——这样拖动预览
+    // 不再每帧 readback 一整幅、也不再攒 pane_out/LAST_PANE_PREVIEW/PREV_OUT 副本。
+    if gpu_authoritative() {
+        // 预览可能跑在降采样底图上（见 preview_target_wh）：显存基准必须跟着
+        // 这一份走，否则 run_gpu 仍按显存里的全幅基准算，降采样等于没做。
+        //
+        // 视口块例外（超限图）：显存里那份"可见段原像素"才是基准，`base` 是整幅
+        // 缩略，传上去会把块顶掉、画面塌成缩略图。块由 paint 维护，这里只跑链。
+        if !tile && !ensure_gpu_base(base) {
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let r = crate::gpu_session::run_gpu(&ops);
+        let ms = t.elapsed().as_millis();
+        return match r {
+            Ok(_) => {
+                // 只在慢到可疑时记一行：拖动预览每帧都写盘会把磁盘打成瓶颈。
+                if ms >= 150 {
+                    gpu_log(&format!("pane run_gpu {rw}x{rh} ops={} {ms}ms", ops.len()));
+                }
+                Some((rw, rh, Vec::new()))
+            }
+            Err(e) => {
+                gpu_log(&format!("pane run_gpu {rw}x{rh} ops={} {ms}ms FAIL {e}", ops.len()));
+                None
+            }
+        };
+    }
+    // 基准的 BGRA 由 gpu_session 按数据指针缓存：拖动时基准不变，只转一次。
+    let cur = crate::gpu_session::base_bgra(base.as_raw(), w, h);
     match crate::gpu_session::run(cur.as_slice(), w, h, &ops) {
         Ok(v) => Some((w, h, v)),
         Err(e) => { eprintln!("编辑链 GPU 预览失败（无 CPU 兜底）: {e}"); None }
@@ -5592,6 +6882,21 @@ fn render_all_panes_bgra(
 /// 产出最终 img。这是「参数权威」模型的核心——任意时刻的图都等于这个函数的结果，
 /// 撤销/重做/正常 commit 最终都落到它。纯函数，可在后台线程调用。
 /// 四页只是 UI 分组，底层 `try_gpu_ops` 本就按 ART 物理顺序一次跑完，无需逐页叠加。
+/// 四页全默认时 `render_all_panes` 只是把基准原样拷贝一份；这条出口直接把基准的
+/// Arc 还回去（零拷贝）。撤销回默认参数、进右栏后点「重置」都会走到。
+fn render_all_panes_arc(
+    base: &Arc<RgbaImage>,
+    vals: &[Vec<f64>],
+    curves: &[Vec<Option<Vec<f64>>>],
+    card_on: &[Vec<bool>],
+) -> Arc<RgbaImage> {
+    let (txt, any) = render_all_arp_text(vals, curves, card_on);
+    if !any {
+        return base.clone();
+    }
+    Arc::new(render_all_txt(base, &txt))
+}
+
 fn render_all_panes(
     base: &RgbaImage,
     vals: &[Vec<f64>],
@@ -5602,23 +6907,26 @@ fn render_all_panes(
     if !any {
         return base.clone();
     }
+    render_all_txt(base, &txt)
+}
+
+/// 一份已经拼好的 arp 文本 → 出图。`render_all_panes` / `_arc` 的共用下半段。
+fn render_all_txt(base: &RgbaImage, txt: &str) -> RgbaImage {
     let (w, h) = (base.width(), base.height());
     let npix = (w as usize) * (h as usize);
     let bgra = crate::gpu_session::base_bgra(base.as_raw(), w, h);
-    let arp = crate::art_stages::Arp::parse(&txt);
+    let arp = crate::art_stages::Arp::parse(txt);
     let ops = crate::art_stages::try_gpu_ops(&arp);
     let out = match crate::gpu_session::run(bgra.as_slice(), w, h, &ops) {
         Ok(v) => v,
         Err(e) => { eprintln!("编辑链 GPU 执行失败（无 CPU 兜底）: {e}"); return base.clone(); }
     };
-    let mut rgba = vec![0u8; npix * 4];
-    for i in 0..npix {
-        rgba[i * 4] = out[i * 4 + 2];
-        rgba[i * 4 + 1] = out[i * 4 + 1];
-        rgba[i * 4 + 2] = out[i * 4];
-        rgba[i * 4 + 3] = out[i * 4 + 3];
+    // 读回的 BGRA 就地换序成 RGBA，不再另开一整幅（省一趟 200MB 分配 + 拷贝）。
+    let mut out = out;
+    for q in out.chunks_exact_mut(4) {
+        q.swap(0, 2);
     }
-    image::RgbaImage::from_raw(w, h, rgba).unwrap_or_else(|| base.clone())
+    image::RgbaImage::from_raw(w, h, out).unwrap_or_else(|| base.clone())
 }
 
 /// 右栏滑杆取值：和底坞 `slider_at` 同一算法（命中矩形按 pane_ui 查）。
@@ -5881,7 +7189,16 @@ fn pane_curve_drop(g: &mut Ed, pane: usize) -> bool {
 /// 用 Arc 身份判"还是不是同一张"——commit 把同一个 Arc 还回来，所以缓存继续有效；
 /// 换图/撤销等走 set_img 会清缓存，下一次拖动重新降采样一次。
 fn pane_preview_base(g: &mut Ed, full: (u32, u32)) -> Option<Arc<RgbaImage>> {
+    // 基准是 state 的派生物：没有就现算一次（空 state 直接就是原图，零拷贝）。
+    if !ensure_base(g) {
+        return None;
+    }
     let base = g.pane_prev.clone()?;
+    // 超限图走视口块：显存里那份才是基准，这份 `base` 只在 CPU 回退路径用到。
+    // 别为它做一次 186MP→4MP 的重采样——几百毫秒，而且每次基准变化都要重付。
+    if g.iw as u64 * g.ih as u64 * 5 > VIEW_TEXEL_LIMIT {
+        return Some(base);
+    }
     Some(g.pane_small.get(&base, full))
 }
 
@@ -5890,7 +7207,18 @@ unsafe fn pane_preview_async(hwnd: HWND, g: &mut Ed) {
     let rc = client(hwnd);
     let l = lay(rc, g);
     let full_wh = preview_targets(g, l.canvas);
+    // 超限图走视口块：显存里那份才是基准，`base` 只在 CPU 回退时用到。
+    let tile = g.view.is_some() && g.iw as u64 * g.ih as u64 * 5 > VIEW_TEXEL_LIMIT;
     let Some(base) = pane_preview_base(g, full_wh) else { return };
+    // 半径缩放比：视口块按「上传尺寸/源块尺寸」，普通降采样预览按「预览宽/原图宽」。
+    // 1:1 时块是原像素裁剪，两者相等 → 1.0，纹理不被削弱。
+    let spatial_scale = if tile {
+        g.view
+            .map(|vb| vb.dw as f32 / vb.w.max(1) as f32)
+            .unwrap_or(1.0)
+    } else {
+        base.width() as f32 / g.iw.max(1) as f32
+    };
     let p = g.pane.min(EP_TAB_NAMES.len() - 1);
     if pane_ctls(p).is_empty() {
         return;
@@ -5907,6 +7235,8 @@ unsafe fn pane_preview_async(hwnd: HWND, g: &mut Ed) {
         pane: true,
         all_card_on: g.pane_card_on.clone(),
         sig: pane_sig(p, &g.pane_vals[p], &g.pane_curves[p], &g.pane_card_on[p]),
+        tile,
+        spatial_scale,
     });
     if !PREV_RUNNING.swap(true, Ordering::SeqCst) {
         let h = hwnd.0 as isize;
@@ -5923,12 +7253,76 @@ unsafe fn pane_commit(hwnd: HWND, g: &mut Ed) {
     if pane_ctls(p).is_empty() {
         return;
     }
-    // 基准必须稳定——它是"进入当前编辑会话/上次外部改图"那张原图，所有右栏参数都是
-    // 相对它的绝对值（曝光 v×2^comp）。若每次 commit 都拿结果图当新基准，同一
-    // 参数会被反复施加，comp=+1 点两次就变 ×4，即"越调越乱"。
+    // 基准必须稳定——它是「当前 state 的几何+底坞结果」，所有右栏参数都是相对它的
+    // 绝对值（曝光 v×2^comp）。若每次 commit 都拿结果图当新基准，同一参数会被反复
+    // 施加，comp=+1 点两次就变 ×4，即"越调越乱"。
+    if !ensure_base(g) {
+        return;
+    }
     let Some(base_arc) = g.pane_prev.clone() else {
         return;
     };
+    // 松手提交必须落回全分辨率基准：拖动期间显存里可能还停在 4MP 预览基准上
+    // （见 preview_target_wh）。不切回来就会拿预览图当成品，画质直接塌掉。
+    //
+    // 超限图（>26.8MP）是例外：整幅根本进不了显存，切全幅必然失败、提交整场跳过。
+    // 它显存里本来就是视口块，提交只需拿**新基准**把同一块重裁一次，再照常跑链。
+    let oversized = g.iw as u64 * g.ih as u64 * 5 > VIEW_TEXEL_LIMIT;
+    if gpu_authoritative() {
+        if oversized {
+            if g.view.is_none() {
+                // 还没块：作废并重画，下一帧 paint 按当前几何裁一块出来。
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return;
+            }
+            // 块已在显存里就是最新基准：paint 每帧保证它对应当前 `g.img`，
+            // 而基准一变 `refresh_dib` 就把 `view` 清掉。这里**不重传**——
+            // 松手只补跑一次带最终参数的链，省掉 8MB 上传和一次全幅裁切。
+        } else if !ensure_gpu_base(base_arc.as_ref()) {
+            gpu_log("pane commit：全幅基准上传失败，本次提交跳过");
+            return;
+        }
+    }
+
+    // GPU 权威模式：最终结果已在显存 current_image（预览线每帧 run_gpu 产出，
+    // 松手时再用最终参数补跑一次确保一致）。这里不写回 g.img——它必须始终是
+    // 原图基准，供撤销/旋转/裁剪重放；结果图只在显存，保存时回读一次即可。
+    // 更不启 commit_worker（那会回读整图写 g.img，重新攒一份 CPU 副本）。
+    if gpu_authoritative() {
+        let (txt, any) = render_all_arp_text(&g.pane_vals, &g.pane_curves, &g.pane_card_on);
+        if any {
+            let arp = crate::art_stages::Arp::parse(&txt);
+            let mut ops = crate::art_stages::try_gpu_ops(&arp);
+            // 提交也在"块"上跑（fit 时是缩略、1:1 时是原像素），
+            // 空间算子半径按「上传尺寸/源块尺寸」缩，和预览同一套口径。
+            let ss = g
+                .view
+                .map(|vb| vb.dw as f32 / vb.w.max(1) as f32)
+                .unwrap_or(1.0);
+            scale_spatial_ops(&mut ops, ss);
+            // 松手提交是全幅一条链，TDR 的现场几乎都在这里。无条件记一行，
+            // 让日志能回答「哪一次提交、多大、多少算子、跑了多久」。
+            let t = std::time::Instant::now();
+            let r = crate::gpu_session::run_gpu(&ops);
+            let ms = t.elapsed().as_millis();
+            match r {
+                Ok(_) => gpu_log(&format!("pane commit {}x{} ops={} {ms}ms", g.iw, g.ih, ops.len())),
+                Err(e) => gpu_log(&format!(
+                    "pane commit {}x{} ops={} {ms}ms FAIL {e}",
+                    g.iw, g.ih, ops.len()
+                )),
+            }
+        }
+        PREV_GEN.fetch_add(1, Ordering::SeqCst);
+        *PREV_OUT.lock().unwrap() = None;
+        *LAST_PANE_PREVIEW.lock().unwrap() = None;
+        *COMMIT_OUT.lock().unwrap() = None;
+        release_vec(&mut g.pane_out_bgra);
+        g.pane_out_wh = (0, 0);
+        drop(g);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
 
     // 快速路：若其它页签全默认，则当前页预览就等于四页叠加的最终结果，
     // 从 LAST_PANE_PREVIEW 直接落地，不起 commit_worker 全尺寸重算（"松手等几秒"的真凶）。
@@ -5962,6 +7356,9 @@ unsafe fn pane_commit(hwnd: HWND, g: &mut Ed) {
     }
 
     // 其余情况（多页有参数 / 预览未命中）：回退到后台全尺寸四页叠加渲染。
+    // 上一帧预览在这里已经没人要了（sig 对不上），立刻释放那一整幅 BGRA；
+    // 以前它会一直挂到下一次预览，50MP 就是 200MB 白占。
+    *LAST_PANE_PREVIEW.lock().unwrap() = None;
     PREV_GEN.fetch_add(1, Ordering::SeqCst);
     *PREV_OUT.lock().unwrap() = None;
     *COMMIT_SNAP.lock().unwrap() = Some(CommitSnap {
@@ -5988,14 +7385,38 @@ unsafe fn pane_ctl_reset(hwnd: HWND, g: &mut Ed, i: usize) {
         return; // 已经是初值，无需重算
     }
     if g.pane_prev.is_none() {
-        g.pane_prev = Some(Arc::new(g.img.clone()));
+        ensure_base(g);
     }
-    record_pane_change(g, p, i, ActiveKind::Val);
+    begin_edit(g, (p, i as i32));
     g.pane_vals[p][i] = t.init;
     pane_commit(hwnd, g);
     *PREV_OUT.lock().unwrap() = None;
-    g.pane_out_bgra.clear();
+    release_vec(&mut g.pane_out_bgra);
     g.pane_out_wh = (0, 0);
+}
+
+/// 切到右栏某一页：作废上一页未定的预览与拖动，把未定案的调整定案进历史。
+/// 返回 true 表示真的换了页（调用方负责重画）。
+///
+/// 抽成函数是因为入口有两处：页签命中表，以及「指针落在页签条里、但命中被
+/// 滚出页顶的控件矩形抢走」的那一下（见 on_mouse_down 里的 tab_hit）。
+unsafe fn pane_switch_to(g: &mut Ed, page: usize) -> bool {
+    if page >= EP_TAB_NAMES.len() || page == g.pane {
+        return false;
+    }
+    g.pick_open = false;
+    release_vec(&mut g.pane_out_bgra);
+    g.pane_out_wh = (0, 0);
+    g.pane_scroll = 0;
+    // 拖动中的控件属于旧页：页内序号在新页指向另一个参数，必须连捕获一起收掉。
+    drop_pane_drag(g);
+    g.pane_curve_grab = None;
+    g.pane_num = None; // 输入态的 ci 是页内序号，切页即失效
+    // 切页 = 离开当前功能：把未定案的调整（若拖着滑杆）定案进历史。
+    commit_active(g);
+    caret_stop(g);
+    g.pane = page;
+    true
 }
 
 /// 生成边长为 side 的 HSL 色轮 BGRA 像素（圆内饱和 HSL、圆外透明）。
@@ -6650,7 +8071,7 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                                 right: plus_r.right, bottom: up.bottom - tk.px(3.0),
                             };
                             // 点进数值格 = 键盘输入态：亮焦点边、画输入缓冲。
-                            let editing = g.pane_num.as_ref().is_some_and(|(e, _)| *e == ci);
+                            let editing = g.pane_num.as_ref().is_some_and(|(e, _, _)| *e == ci);
                             let nst = crate::ui::control::State {
                                 focus: editing, ..crate::ui::control::State::default()
                             };
@@ -6673,7 +8094,7 @@ unsafe fn paint_right_pane(hdc: HDC, g: &mut Ed, l: &Lay, th: &Theme) {
                             } else {
                                 s.text(crate::ui::palette::TextRole::Secondary)
                             };
-                            let (shown, align) = if let Some((_, buf)) = g.pane_num.as_ref().filter(|(e, _)| *e == ci) {
+                            let (shown, align) = if let Some((_, buf, _)) = g.pane_num.as_ref().filter(|(e, _, _)| *e == ci) {
                                 // 输入态：字符串末尾一把竖光标，靠右排（数字右对齐手感）。
                                 let caret = if g.caret_on { "│" } else { "" };
                                 (format!("{buf}{caret}"), DT_RIGHT)
@@ -7168,12 +8589,18 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     let mut g = ed().lock().unwrap();
     // 数值框输入中点到别处：先把已敲的数提交（和 Enter 同口径），再走这次点击。
     // 用 try_lock 已经拿到锁了，这里直接提交；提交会清 pane_num。
-    if g.pane_num.is_some() {
-        let on_num = g
+    //
+    // 例外只有**同一个框**：点回自己身上既不该提交（下面会重新初始化缓冲，
+    // 已敲的字就没了），也不该丢弃。以前是按 id 区间判的——点另一个数值框
+    // 也算"在数值框上"，旧输入被静默丢弃，用户以为是自己打错了。
+    if let Some((cur, _, _)) = g.pane_num.as_ref() {
+        let cur = *cur;
+        let hit_num = g
             .pane_ui
             .id_at(x, y)
-            .is_some_and(|id| (EP_NUM..EP_NUM + 200).contains(&id));
-        if !on_num {
+            .filter(|id| (EP_NUM..EP_NUM + 200).contains(id))
+            .map(|id| id - EP_NUM);
+        if hit_num != Some(cur) {
             pane_num_apply(hwnd, &mut g);
         }
     }
@@ -7191,6 +8618,9 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     // 右栏压在画布右侧，先于画布逻辑接，别让切页变成画布点击。
     // 下拉弹层开着时这一下只归弹层（见下面 pick 分支），不许穿透到控件上。
     if g.dlg.is_none() && !g.ctx_open && !g.pick_open {
+        // 上一下是右栏的拖动且没松手（窗口还攥着 capture）：这一下点击先把它收掉。
+        // 不清的话 `pane_drag` 的页内序号会被后续 move 用到别的页/别的控件上。
+        drop_pane_drag(&mut g);
         // 合框曲线的通道切换圆片（HSL 的 H/S/L、RGB 曲线的 R/G/B）：圆片行
         // 不进 pane_ui 命中表（那里只登记绘布），必须在派发前先查——点圆片
         // 只切当前编辑通道，不进抓点手势。
@@ -7205,6 +8635,23 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             let _ = InvalidateRect(Some(hwnd), None, false);
             return;
         }
+        // 页签条压在页内容之上：内容滚过页顶之后，那些控件的矩形（登记得晚，
+        // add_front 后登记者优先命中）会盖到页签条上，把「切页」这一下抢走——
+        // 表现成点页签没反应、却偷偷改了一个看不见的参数。先按几何认页签。
+        let tab_hit = (0..EP_TAB_NAMES.len()).find(|&i| {
+            g.pane_ui
+                .find(EP_TAB + i)
+                .map(|k| over(&g.pane_ui.controls[k].rect, x, y))
+                .unwrap_or(false)
+        });
+        if let Some(page) = tab_hit {
+            let changed = pane_switch_to(&mut g, page);
+            drop(g);
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return;
+        }
         if let Some(id) = g.pane_ui.id_at(x, y) {
             if (EP_POWER..EP_POWER + 64).contains(&id) {
                 // 工具卡电源：开关整卡（arp 出口按卡过滤）。卡上确有内容时才
@@ -7213,12 +8660,12 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 let pane = g.pane.min(EP_TAB_NAMES.len() - 1);
                 // 先记录旧开关态（借用结束后再记录，避免与 get_mut 冲突）。
                 let old_on = g.pane_card_on[pane].get(card_ix).copied().unwrap_or(true);
-                record_pane_change(&mut g, pane, card_ix, ActiveKind::Card);
+                begin_edit(&mut g, (pane, -(card_ix as i32) - 1));
                 if let Some(on) = g.pane_card_on[pane].get_mut(card_ix) {
                     *on = !old_on;
                     if card_diverges(&g, pane, card_ix) {
                         if g.pane_prev.is_none() {
-                            g.pane_prev = Some(Arc::new(g.img.clone()));
+                            ensure_base(&mut g);
                         }
                         // 和滑杆/± 同一条后台线：卡头电源开关以前同步 pane_render
                         // 跑全尺寸算子链，点一下就把消息循环钉死。
@@ -7237,12 +8684,19 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 if let Some(f) = g.pane_fold[pane].get_mut(card_ix) {
                     *f = !*f;
                 }
+                // 折叠让内容变矮：滚动量必须跟着收，否则页底空出一大块、
+                // 控件全被滚到页顶之上，看起来像右栏坏了（展开同理，只是不会再超）。
+                let l = lay(client(hwnd), &g);
+                let max = pane_content_h(&g, pane)
+                    .saturating_sub(l.page.bottom - l.page.top)
+                    .max(0);
+                g.pane_scroll = g.pane_scroll.min(max);
                 g.pick_open = false; // 卡布局要变，弹层锚点作废
-                g.pane_drag = None;
+                drop_pane_drag(&mut g);
                 g.pane_curve_grab = None;
                 // 折叠只改布局，不动图：基准必须留住，否则展开后再点控件会从
                 // 已调过的结果图重取基准，参数被重复烘焙。只清在飞的预览。
-                g.pane_out_bgra.clear();
+                release_vec(&mut g.pane_out_bgra);
                 g.pane_out_wh = (0, 0);
                 drop(g);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -7251,6 +8705,12 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
             if (EP_NUM..EP_NUM + 200).contains(&id) {
                 // 点进滑杆数值框：起软件输入态，缓冲填当前值，亮光标等键盘。
                 let ci = id - EP_NUM;
+                // 已经在这个框里打字：保持原样（重新填一遍会把用户敲的字清掉）。
+                if g.pane_num.as_ref().is_some_and(|(e, _, _)| *e == ci) {
+                    caret_start(&mut g);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return;
+                }
                 let p = g.pane.min(EP_TAB_NAMES.len() - 1);
                 let init = pane_ctls(p).get(ci).map(|t| t.init).unwrap_or(0.0);
                 let cur = g.pane_vals[p].get(ci).copied().unwrap_or(init);
@@ -7258,7 +8718,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                     Some(PaneKind::Slide { digits, .. }) => digits,
                     _ => 2,
                 };
-                g.pane_num = Some((ci, format!("{:.*}", digits, cur)));
+                g.pane_num = Some((ci, format!("{:.*}", digits, cur), false));
                 caret_start(&mut g);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return;
@@ -7286,9 +8746,9 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                         let nv = nv.clamp(lo, hi);
                         if (nv - cur).abs() > 1e-9 {
                             if g.pane_prev.is_none() {
-                                g.pane_prev = Some(Arc::new(g.img.clone()));
+                                ensure_base(&mut g);
                             }
-                            record_pane_change(&mut g, p, i, ActiveKind::Val);
+                            begin_edit(&mut g, (p, i as i32));
                             g.pane_vals[p][i] = nv;
                             // 和滑杆拖动/松手同一条路：先出一帧小图预览，再走后台
                             // 全尺寸 commit。以前这里在 UI 线程同步 pane_render 跑
@@ -7313,7 +8773,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                             // 绝不能每次点击都重取 g.img——那张已含上一次 commit 的结果，
                             // 绝对参数(如 comp=+1 的 ×2)会被反复叠加，越调越乱。
                             if g.pane_prev.is_none() {
-                                g.pane_prev = Some(Arc::new(g.img.clone()));
+                                ensure_base(&mut g);
                             }
                             // 按下只登记拖动、不按落点改值：落点与圆头中心有偏差，
                             // 点一下就把值重算成另一档（双极量偏左即跳成负值）。
@@ -7325,11 +8785,11 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                         PaneKind::Check => {
                             // 勾选翻转，落稳定基准算一帧并直接提交。基准在同页多次操作间固定。
                             if g.pane_prev.is_none() {
-                                g.pane_prev = Some(Arc::new(g.img.clone()));
+                                ensure_base(&mut g);
                             }
                             let v = g.pane_vals[pane].get(i).copied().unwrap_or(t.init);
                             if i < g.pane_vals[pane].len() {
-                                record_pane_change(&mut g, pane, i, ActiveKind::Val);
+                                begin_edit(&mut g, (pane, i as i32));
                                 g.pane_vals[pane][i] = if v >= 0.5 { 0.0 } else { 1.0 };
                             }
                             // 勾选切换走后台线，不在 UI 线程同步跑全尺寸算子。
@@ -7410,7 +8870,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                                 // 曲线旧值必须在 curve_pick_or_insert 之前记：后者可能
                                 // 就地插点 / 把恒等 [0.0] 升级成默认序列，之后记录拿到的
                                 // 就是改过的点列，撤销会少退这一步。这里借用前先记。
-                                record_pane_change(&mut g, pane, act, ActiveKind::Curve);
+                                begin_edit(&mut g, (pane, act as i32));
                                 if let Some(pts) =
                                     g.pane_curves[pane].get_mut(act).and_then(|c| c.as_mut())
                                 {
@@ -7420,7 +8880,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                                 }
                             }
                             // 记下基准图与拖动控件，移动时按抓着的点改点序列。
-                            g.pane_prev = Some(Arc::new(g.img.clone()));
+                            ensure_base(&mut g);
                             g.pane_drag = Some(act);
                             let _ = SetCapture(hwnd);
                             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -7428,7 +8888,7 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                         PaneKind::Wheel => {
                             // 色轮：基准图固定 + 记下拖动控件；移动时按命中点直接改 a/b。
                             if g.pane_prev.is_none() {
-                                g.pane_prev = Some(Arc::new(g.img.clone()));
+                                ensure_base(&mut g);
                             }
                             g.pane_drag = Some(i);
                             let _ = SetCapture(hwnd);
@@ -7446,22 +8906,13 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 return;
             }
             if (EP_TAB..EP_TAB + EP_TAB_NAMES.len()).contains(&id) {
-                let page = id - EP_TAB;
-                if page < EP_TAB_NAMES.len() && page != g.pane {
-                    // 切页只作废上一页没确定的预览缓冲，不动基准 pane_prev。
-                    // 基准是所有页签共享的同一张稳定原图（Ed.pane_prev 是单个 Option，非按页签），
-                    // 若连基准一起清，切回来时 7361 等处的 `pane_prev.is_none()` 会拿「已经烘焙过
-                    // 本页参数的 g.img」当新基准，绝对参数被反复施加 → 越调越乱（见 2.3 双重施加）。
-                    g.pick_open = false;
-                    g.pane_out_bgra.clear();
-                    g.pane_out_wh = (0, 0);
-                    g.pane_scroll = 0;
-                    g.pane_curve_grab = None;
-                    g.pane_num = None; // 输入态的 ci 是页内序号，切页即失效
-                    // 切页 = 离开当前功能：把未定案的调整（若拖着滑杆）定案进历史。
-                    commit_active(&mut g);
-                    caret_stop(&mut g);
-                    g.pane = page;
+                // 正常情况下上面已按几何判过页签（滚出页顶的控件矩形会抢命中），
+                // 这里留一条命中表兜底，两条入口共用同一个切换函数。
+                // 切页只作废上一页没确定的预览缓冲，不动基准 pane_prev：
+                // 基准是所有页签共享的同一张稳定原图（Ed.pane_prev 是单个 Option），
+                // 若连基准一起清，切回来时会拿「已经烘焙过本页参数的 g.img」当新基准，
+                // 绝对参数被反复施加 → 越调越乱。
+                if pane_switch_to(&mut g, id - EP_TAB) {
                     drop(g);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -7485,10 +8936,10 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
                 });
                 if let Some(opts) = opts {
                     if idx < opts.len() && i < g.pane_vals[pane].len() {
-                        record_pane_change(&mut g, pane, i, ActiveKind::Val);
+                        begin_edit(&mut g, (pane, i as i32));
                         g.pane_vals[pane][i] = idx as f64;
                         if g.pane_prev.is_none() {
-                            g.pane_prev = Some(Arc::new(g.img.clone()));
+                            ensure_base(&mut g);
                         }
                         // 下拉选中同样走后台线，避免 UI 线程同步全尺寸渲染卡死。
                         pane_preview_async(hwnd, &mut g);
@@ -7530,6 +8981,13 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
     // 对话框优先。参数框（docked）的控件只在底坞那一条，点在画布上不该被它吞掉：
     // 这里命中控件照旧处理，没命中就放到下面的画布分支，调参数时也能按住图拖着看。
     if g.dlg.is_some() {
+        // 选择器的输入框是真子窗口（EDIT）。主窗如果还攥着鼠标捕获
+        // （上一次拖滚动条 / 拖面板留下的），点击就永远进不到 EDIT 里：
+        // 点不进去、打不了字，而 pick_do 又会拿状态里的旧名字把框写回去——
+        // 这就是「输入文件名时不断冒出原文件名」。这里先把捕获放掉。
+        if g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick) {
+            let _ = ReleaseCapture();
+        }
         let hit = g.dlg_ui.id_at(x, y);
         if let Some(id) = hit {
             // 选择器自己的按钮/行：命中 id 原样交回 pick；双击在它里面有含义
@@ -7580,7 +9038,31 @@ unsafe fn on_mouse_down(hwnd: HWND, x: i32, y: i32) {
         }
         // 只有真·模态框（退出询问/选择器/关于）才吞掉框外的按下；
         // 参数框是 docked 的，落空就让画布接着收，拖图平移照常走。
-        if g.dlg.as_ref().is_some_and(|d| !d.kind.docked()) {
+        // 吞掉这一下必须留痕：命中表为空说明这一帧没把面板画出来、控件没登记，
+        // 面板看着在屏上却点不动——症状正是「保存/退出/双击全都没反应」。
+        let swallow = g
+            .dlg
+            .as_ref()
+            .filter(|d| !d.kind.docked())
+            .map(|d| (d.kind, d.rect));
+        if let Some((kind, r)) = swallow {
+            let n = g.dlg_ui.controls.len();
+            gpu_log(&format!(
+                "模态框吞掉点击 kind={} 命中表={n} 框=({},{},{},{}) 点=({x},{y})",
+                kind.title(),
+                r.left,
+                r.top,
+                r.right,
+                r.bottom
+            ));
+            // 点框外 = 取消，这是 Windows 对话框的标准行为。
+            // 以前这里只是静默吞掉：面板又只占窗口中央一小块，用户在框外怎么点都没反应，
+            // 观感就是「整个程序死了」。询问类生效；文件选择器点外面不关
+            // （避免把已经选到一半的路径丢掉）。
+            if matches!(kind, PK::Exit | PK::About) {
+                close_dlg(&mut g);
+                gpu_log("框外点击 -> 按取消处理，收起面板");
+            }
             drop(g);
             finalize_pick(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -7680,6 +9162,68 @@ fn clamp_pan(g: &mut Ed, canvas: RECT) {
         .pan
         .1
         .clamp(-((ih - ch) / 2).max(0), ((ih - ch) / 2).max(0));
+}
+
+/// 图片尺寸或缩放变了以后，把平移量重新夹回**新**边界。
+///
+/// 以前只有拖动、滚轮、方向键三条路夹边界。裁剪 / 旋转 / 改尺寸 / 撤销重做
+/// 都是直接换掉 `g.img` 再 `refresh_dib`，`pan` 还停在旧尺寸允许的范围里：
+/// 放大到 8× 再把图裁掉一半，新图只有原来的 1/4 宽，旧 `pan` 远超新边界，
+/// 图整个飞出画布，用户看到的是空白，必须再拖一下才弹回来（2026-11-26 审计）。
+///
+/// 放在 `refresh_dib` 末尾是唯一的收口点：所有改基准尺寸的路径都经过那里。
+unsafe fn reclamp_view(g: &mut Ed) {
+    if g.hwnd.is_invalid() || g.iw == 0 || g.ih == 0 {
+        return;
+    }
+    let l = lay(client(g.hwnd), g);
+    clamp_pan(g, l.canvas);
+}
+
+/// 拖拽被别的点击打断（切页 / 折叠卡 / 卡电源 / 换控件）时统一收口：
+/// 清掉拖动记号并放掉鼠标捕获。
+///
+/// 拖动时窗口攥着 capture，这一下点击照样会进来。只清 `pane_drag` 而不释放捕获，
+/// 松手时 `on_mouse_up` 找不到记号、不收尾，捕获就留在窗口上，之后鼠标在别处
+/// 点击仍被送进来。更糟的是 `pane_drag` 存的是**页内序号**：切页后它指向新页
+/// 另一个控件，继续拖会悄悄改掉那个参数（2026-11-26 审计）。
+unsafe fn drop_pane_drag(g: &mut Ed) {
+    if g.pane_drag.take().is_some() {
+        let _ = ReleaseCapture();
+    }
+}
+
+/// 显示映射变了（平移 / 滚轮缩放）：屏幕上那圈裁切框跟着图一起走。
+///
+/// 框是**屏幕坐标**存的，`apply_crop` 拿「当前 `ir` + 当前 zoom」反算回图像坐标。
+/// 拖图或滚轮缩放之后不重映射，框还钉在原地，用户看着框住的那块按确定，
+/// 实际裁的是另一块——静默裁错，比不裁更糟。
+///
+/// 换算走图像坐标中转：旧屏幕 → 旧图坐标 → 新屏幕，两端口径与 `apply_crop` 一致。
+fn remap_crop(g: &mut Ed, old_ir: &RECT, old_z: f64, new_ir: &RECT, new_z: f64) {
+    if g.crop.is_none() && g.crop_seed.is_none() {
+        return;
+    }
+    if old_z <= 1e-9 || new_z <= 1e-9 {
+        return;
+    }
+    let f = |x: i32, y: i32| -> (i32, i32) {
+        let ix = (x - old_ir.left) as f64 / old_z;
+        let iy = (y - old_ir.top) as f64 / old_z;
+        (
+            new_ir.left + (ix * new_z).round() as i32,
+            new_ir.top + (iy * new_z).round() as i32,
+        )
+    };
+    if let Some((x0, y0, x1, y1)) = g.crop {
+        let (a, b) = f(x0, y0);
+        let (c, d) = f(x1, y1);
+        g.crop = Some((a, b, c, d));
+    }
+    if let Some((sx, sy)) = g.crop_seed {
+        let (a, b) = f(sx, sy);
+        g.crop_seed = Some((a, b));
+    }
 }
 
 fn sync_resize(d: &mut Dlg, edited: usize) {
@@ -7926,11 +9470,18 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     // 拖动发涩就是每一下都回整窗重画（大图要重缩、壳要重算磨砂）。
     let mut panel: Option<RECT> = None;
     if let Some((sx, sy, px, py)) = g.drag_pan {
-        // 上下按用户实际手感反向：鼠标往上（y 减小）图跟着往上（pan.1 增大）。
-        // 左右保持原样。
-        g.pan = (px + x - sx, py - (y - sy));
+        // 鼠标怎么动，图就怎么动：`pan` 是图片矩形的屏幕位移，两轴同向累加。
+        // 这里原来是 `py - (y - sy)`（注释还写"按实际手感反向"），结果上下颠倒：
+        // 鼠标往下拖、图往上跑。fit 时图小于画布、`clamp_pan` 把位移钳成 0，
+        // 所以只有放大之后才看得出来（用户 2026-11-26 实测）。
         let l = lay(client(hwnd), &g);
+        // 改 pan 之前先把旧映射记下来：裁切框要按图像坐标跟着走（见 remap_crop）。
+        let old_ir = img_rect(&g, l.canvas, l.client);
+        let z = zoom_at(&g, l.canvas);
+        g.pan = (px + x - sx, py + (y - sy));
         clamp_pan(&mut g, l.canvas);
+        let new_ir = img_rect(&g, l.canvas, l.client);
+        remap_crop(&mut g, &old_ir, z, &new_ir, z);
         // 拖图只失效画布那一块：三块栏和顶条这一帧不动，位图复用 + 只重缩图区，
         // 不再整窗重画（那是"放大后移动不流畅"的主因）。
         panel = Some(l.canvas);
@@ -7997,7 +9548,7 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
                     if da > 1e-6 || db > 1e-6 {
                         // 色轮 a/b 是一对：一次拖动合并成一步历史（否则撤销要按两次、
                         // 且中间态只还原其中一个值，画面跳一半）。
-                        record_pane_change(&mut g, p, i, ActiveKind::Pair);
+                        begin_edit(&mut g, (p, i as i32));
                         g.pane_vals[p][i] = a;
                         g.pane_vals[p][i + 1] = b;
                         pane_preview_async(hwnd, &mut g);
@@ -8010,7 +9561,7 @@ unsafe fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
             }
         } else if let Some(v) = pane_slider_at(&g, i) {
             if i < g.pane_vals[p].len() && (g.pane_vals[p][i] - v).abs() > 1e-9 {
-                record_pane_change(&mut g, p, i, ActiveKind::Val);
+                begin_edit(&mut g, (p, i as i32));
                 g.pane_vals[p][i] = v;
                 pane_preview_async(hwnd, &mut g);
             }
@@ -8262,7 +9813,7 @@ unsafe fn on_mouse_right(hwnd: HWND, x: i32, y: i32) {
                                     pts[b + 3] = nv;
                                     // 形状变了：照 Check 分支口径走后台线重算提交。
                                     if g.pane_prev.is_none() {
-                                        g.pane_prev = Some(Arc::new(g.img.clone()));
+                                        ensure_base(&mut g);
                                     }
                                     pane_preview_async(hwnd, &mut g);
                                     pane_commit(hwnd, &mut g);
@@ -8294,7 +9845,7 @@ unsafe fn on_mouse_right(hwnd: HWND, x: i32, y: i32) {
 /// 右栏数值框提交：把输入缓冲解析成数值、夹在值域内，走和滑杆松手同一条
 /// 后台线（预览 + commit），不阻塞 UI。解析不出来就当取消。
 unsafe fn pane_num_apply(hwnd: HWND, g: &mut Ed) {
-    let Some((ci, buf)) = g.pane_num.take() else { return };
+    let Some((ci, buf, _)) = g.pane_num.take() else { return };
     caret_stop(g);
     let Ok(mut val) = buf.trim().parse::<f64>() else {
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -8324,9 +9875,9 @@ unsafe fn pane_num_apply(hwnd: HWND, g: &mut Ed) {
         return;
     }
     if g.pane_prev.is_none() {
-        g.pane_prev = Some(Arc::new(g.img.clone()));
+        ensure_base(g);
     }
-    record_pane_change(g, p, ci, ActiveKind::Val);
+    begin_edit(g, (p, ci as i32));
     g.pane_vals[p][ci] = val;
     pane_preview_async(hwnd, g);
     pane_commit(hwnd, g);
@@ -8340,13 +9891,31 @@ unsafe fn on_char(hwnd: HWND, ch: u32) {
         match ch {
             0x0D => pane_num_apply(hwnd, &mut g), // Enter 提交
             0x08 => {
-                if let Some((_, buf)) = g.pane_num.as_mut() {
-                    buf.pop();
+                if let Some((_, buf, typed)) = g.pane_num.as_mut() {
+                    // 第一次退格 = 整串清掉：点进来时框里是当前值的完整字符串，
+                    // 逐字删十几下才清空不是人干的事。
+                    if *typed {
+                        buf.pop();
+                    } else {
+                        buf.clear();
+                        *typed = true;
+                    }
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
-            c if (c as u8 as char).is_ascii_digit() || c == b'-' as u32 || c == b'.' as u32 => {
-                if let Some((_, buf)) = g.pane_num.as_mut() {
+            // **先判 c < 0x80**：`c as u8` 会把宽字符截断成 ASCII——U+0130(İ) 截成
+            // '0'、U+012D 截成 '-'，中文/土耳其输入法的 WM_CHAR 会往数值框里塞垃圾。
+            c if (c < 0x80 && (c as u8).is_ascii_digit())
+                || c == b'-' as u32
+                || c == b'.' as u32 =>
+            {
+                if let Some((_, buf, typed)) = g.pane_num.as_mut() {
+                    // **第一次敲键替换整串**：以前是直接 push，点进「12.50」再打 5
+                    // 会变成「12.505」，用户以为框坏了（2026-11-26）。
+                    if !*typed {
+                        buf.clear();
+                        *typed = true;
+                    }
                     if buf.len() < 16 {
                         buf.push(c as u8 as char);
                     }
@@ -8379,7 +9948,8 @@ unsafe fn on_char(hwnd: HWND, ch: u32) {
                 d.buf.pop();
                 changed = true;
             }
-            c if (c as u8 as char).is_ascii_digit() => {
+            // 同右栏数值框：宽字符先按 0x80 挡掉，别让 `as u8` 截出假数字。
+            c if c < 0x80 && (c as u8).is_ascii_digit() => {
                 if d.buf.len() < 5 {
                     d.buf.push(c as u8 as char);
                     changed = true;
@@ -8405,11 +9975,12 @@ unsafe fn on_char(hwnd: HWND, ch: u32) {
 unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
     // 参数框开着时只认 Esc/Enter：这时 Ctrl+O 会换文件而 dlg_base 还指着旧图，
     // Esc 一还原就把旧图挂在新路径上；Ctrl+S 会把没提交的预览态写盘。
-    let (dlg_open, picking) = {
+    let (dlg_open, picking, exit_ask) = {
         let g = ed().lock().unwrap();
         (
             g.dlg.is_some(),
             g.dlg.as_ref().is_some_and(|d| d.kind == PK::Pick),
+            g.dlg.as_ref().is_some_and(|d| d.kind == PK::Exit),
         )
     };
     // 选择器：Esc/Enter/方向键/退格/F2 都归它自己判（在框里打字走原生 EDIT，不经过这里）。
@@ -8419,7 +9990,10 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
         });
         return;
     }
-    if dlg_open && !matches!(vk, 0x1B | 0x0D) {
+    // 「要保存吗」这一页上 Ctrl+S 必须照旧可用：用户想保存的意图再明确不过，
+    // 而这里以前一律 return，面板一弹出来就再也存不了——正是「都无法保存」。
+    // 其他参数框仍不放行：那会把没提交的预览态写盘。
+    if dlg_open && !matches!(vk, 0x1B | 0x0D) && !(exit_ask && vk == 0x53 && ctrl) {
         return;
     }
     match (vk, ctrl, shift) {
@@ -8461,6 +10035,14 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
             let mut g = ed().lock().unwrap();
             // 参数框开着时 Enter 不往下落：裁切状态是另一套，别隔着对话框应用裁切。
             if g.dlg.is_some() {
+                // 但「要保存吗」是一句真询问，回车就该按默认按钮「保存」走。
+                // 这里原先直接 return，等于把唯一的默认按钮吃掉：用户按回车毫无反应。
+                if g.dlg.as_ref().is_some_and(|d| d.kind == PK::Exit) {
+                    close_dlg(&mut g);
+                    drop(g);
+                    finalize_pick(hwnd);
+                    save_entry(hwnd, false, true);
+                }
                 return;
             }
             let has = g.crop.is_some();
@@ -8476,6 +10058,10 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
                 return;
             }
             let step = 48;
+            let l = lay(client(hwnd), &g);
+            // 先记旧映射：裁切框按图像坐标跟着平移（同拖动那条）。
+            let old_ir = img_rect(&g, l.canvas, l.client);
+            let z = zoom_at(&g, l.canvas);
             // 符号跟拖动手势一致：按左 = 把图往左推。以前这几条反着写，
             // 于是"按住左键往左拖"和"按左键"两个方向打架。
             match vk {
@@ -8484,8 +10070,9 @@ unsafe fn on_key(hwnd: HWND, vk: u32, ctrl: bool, shift: bool) {
                 0x26 => g.pan.1 -= step,
                 _ => g.pan.1 += step,
             }
-            let l = lay(client(hwnd), &g);
             clamp_pan(&mut g, l.canvas);
+            let new_ir = img_rect(&g, l.canvas, l.client);
+            remap_crop(&mut g, &old_ir, z, &new_ir, z);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         _ => {}
@@ -8515,6 +10102,19 @@ fn pane_content_h(g: &Ed, pane: usize) -> i32 {
 
 fn tk_ctrl_h(g: &Ed) -> i32 {
     Tokens::new(g.scale).ctrl_h()
+}
+
+/// 视口高度变了（拉窗口 / 换 DPI）之后，把右栏滚动量按新视口重夹。
+///
+/// 折叠卡片、切页、滚轮翻页都夹过，唯独窗口 resize 没夹：窗口一拉高，可视区变大，
+/// 旧的 `pane_scroll` 就超出新上限——页底空出一大块、控件全被滚到页顶之上，
+/// 看起来像右栏坏了（与折叠那条同一个病，只是触发源不同）。
+unsafe fn reclamp_pane_scroll(g: &mut Ed, hwnd: HWND) {
+    let l = lay(client(hwnd), g);
+    let p = g.pane.min(EP_TAB_NAMES.len() - 1);
+    let view = (l.page.bottom - l.page.top).max(0);
+    let max = pane_content_h(g, p).saturating_sub(view).max(0);
+    g.pane_scroll = g.pane_scroll.clamp(0, max);
 }
 
 unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
@@ -8583,9 +10183,9 @@ unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
     // 预览是按 zoom 出图的（见 preview_target_wh）：缩放一变，旧尺寸预览就与
     // 新映射不匹配，清掉让画布暂时显示全尺寸主图；下一次拖控件按新 zoom 重出。
     if !g.pane_out_bgra.is_empty() || !g.prev_bgra.is_empty() {
-        g.pane_out_bgra.clear();
+        release_vec(&mut g.pane_out_bgra);
         g.pane_out_wh = (0, 0);
-        g.prev_bgra.clear();
+        release_vec(&mut g.prev_bgra);
         g.prev_wh = (0, 0);
         PREV_GEN.fetch_add(1, Ordering::SeqCst);
         *PREV_OUT.lock().unwrap() = None;
@@ -8598,6 +10198,9 @@ unsafe fn on_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) {
     g.pan.0 = x - (ix * nz).round() as i32 - centered_x;
     g.pan.1 = y - (iy * nz).round() as i32 - centered_y;
     clamp_pan(&mut g, l.canvas);
+    // 裁切框按图像坐标跟着缩放（`ir` 是缩放前的旧矩形，z 是旧倍率）。
+    let new_ir = img_rect(&g, l.canvas, l.client);
+    remap_crop(&mut g, &ir, z, &new_ir, nz);
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -8625,7 +10228,13 @@ unsafe fn hit_test(g: &Ed, hwnd: HWND, sx: i32, sy: i32) -> LRESULT {
         // 这一条带子上浮着的几样都归客户区：窗钮、参数框、还开着的那圈浮层——不然
         // HTCAPTION 先被系统拿去拖窗口，它们连鼠标消息都收不到（主窗口同一处理）。
         let on_pop = (g.tb_open.is_some() || g.ctx_open) && g.ui.hit(x, y).is_some();
-        let on_dlg = g.dlg.as_ref().is_some_and(|d| over(&d.rect, x, y));
+        // docked 参数框的 `d.rect` 是「浮层壳预留的居中幻影矩形」，真控件在底坞那一条；
+        // 拿它挡标题条，窗口顶部正中一段就永远拖不动（用户会觉得标题栏"有一段是死的"）。
+        // 判据与 on_mouse_down / on_wheel 里那两处一致：只有非 docked 才算真浮层。
+        let on_dlg = g
+            .dlg
+            .as_ref()
+            .is_some_and(|d| !d.kind.docked() && over(&d.rect, x, y));
         // 字标也得放行：HTCAPTION 那一片的移动会变成 WM_NCMOUSEMOVE，悬停波浪和
         // 点击弹关于都走不到（主窗 `WM_NCHITTEST` 里同一条）。对话框开着时照旧归标题栏。
         let on_brand = g.dlg.is_none() && over(&g.brand_rect, x, y);
@@ -8649,6 +10258,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::frame::set_scale(k);
             g.th = Theme::new_with(&g.skin, &g.density, k, &g.look);
             let face = g.th.face.clone();
+            // 重开窗时这五支字体是上一扇窗留下的：先还回去再建，否则每开关一次
+            // 编辑窗就漏 5 个 GDI 句柄（GDI 上限一万）。
+            for h in [g.font, g.font_sm, g.font_b, g.font_num, g.bar_font] {
+                if !h.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(h.0));
+                }
+            }
             // 标准档的字重只有一个开关：`zf` 里的那一格就是它，所有标准字一起跟。
             let sb = g.th.zf[theme::Z_BAR].1;
             g.font = mk_font(g.th.font, sb, &face);
@@ -8701,6 +10317,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             );
             // 换档后字号变了：选择器那几格照新档重摆一遍。
             place_pick_edits(hwnd);
+            // 行高/页高跟着档位全变：右栏滚动量也要按新视口重夹（同 WM_SIZE）。
+            {
+                let mut g = ed().lock().unwrap();
+                reclamp_pane_scroll(&mut g, hwnd);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -8758,7 +10379,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     dirty.bottom - dirty.top,
                 )
             };
-            let _ = BitBlt(hdc, bx, by, bw, bh, Some(mem), bx, by, SRCCOPY);
+            // GPU 上屏验证路径：整窗离屏位图交给 DComp 合成，GPU 成功就不再 BitBlt
+            // （两者都画会叠一层）。失败自动回退到下面这条 GDI BitBlt。
+            let gpu_up = ed_gpu_ensure(hwnd, (rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32)
+                && ed_gpu_present();
+            if !gpu_up {
+                let _ = BitBlt(hdc, bx, by, bw, bh, Some(mem), bx, by, SRCCOPY);
+            }
             SelectObject(mem, old);
             let _ = DeleteDC(mem); // 位图留在 ED_BACK 里复用，不删
             let _ = EndPaint(hwnd, &ps);
@@ -8769,6 +10396,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            // 视口高度变了：右栏滚动量按新可视区重夹（否则页底空白、控件滚出页顶）。
+            {
+                let mut g = ed().lock().unwrap();
+                reclamp_pane_scroll(&mut g, hwnd);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         // 与主窗口一致：WS_THICKFRAME 默认会被系统描一圈非客户区边框，客户区已铺满，别画
         WM_NCPAINT => LRESULT(0),
         WM_NCACTIVATE => LRESULT(1),
@@ -8846,6 +10482,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_EDPREVIEW => {
             // 后台预览线算完一帧：收走结果贴屏。换代/关框的旧结果直接丢。
             let out = PREV_OUT.lock().unwrap().take();
+            let mut canvas = None;
             if let Some(o) = out {
                 let fresh = o.epoch == PREV_GEN.load(Ordering::SeqCst);
                 if fresh {
@@ -8853,7 +10490,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 预览只改画布上的图，面板那一帧已由 mouse_move 自己脏过。
                     // 整窗 InvalidateRect(None) 会连玻璃糊影、全部面板一起重画，
                     // 拖滑杆时一帧多花的这几毫秒直接叠成"一顿一顿"。
-                    let mut canvas = None;
                     if o.pane {
                         // 右栏滑杆那一支：贴右栏专用缓冲，和底坞参数框互不覆盖。
                         g.pane_out_bgra = o.px;
@@ -8864,11 +10500,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         g.prev_wh = (o.w, o.h);
                         canvas = Some(lay(client(hwnd), &g).canvas);
                     }
-                    drop(g);
-                    if let Some(r) = canvas {
-                        let _ = InvalidateRect(Some(hwnd), Some(&r as *const RECT), false);
-                    }
                 }
+            } else {
+                // **GPU 权威**：结果只在显存，没有 CPU 像素可贴，这一条消息就是
+                // 「画布从显存重采一帧」的信号（见 prev_worker 的空像素分支）。
+                // 以前这里因为 out 为 None 直接落空，只能靠悬停补间顺手重画——
+                // 指针一离开右栏、补间停摆，最后一帧预览就贴不上来（画面比滑杆慢一拍）。
+                let g = ed().lock().unwrap();
+                if gpu_main_active() {
+                    canvas = Some(lay(client(hwnd), &g).canvas);
+                }
+            }
+            if let Some(r) = canvas {
+                let _ = InvalidateRect(Some(hwnd), Some(&r as *const RECT), false);
             }
             LRESULT(0)
         }
@@ -8883,6 +10527,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // 清掉 pane_prev，过期回执自然作废丢弃；commit 应用自己会把同一个 Arc
             // 原样还回去（下面那行）。期间又松手的新 commit 在队列里按序应用。
             let out = COMMIT_OUT.lock().unwrap().take();
+            // commit 一旦落地，留给 commit 复用的那帧预览就彻底过期了：立刻放掉，
+            // 否则一整幅 BGRA 会挂到下一次预览（50MP = 200MB 白占）。
+            *LAST_PANE_PREVIEW.lock().unwrap() = None;
             if let Some(o) = out {
                 let mut g = ed().lock().unwrap();
                 if g.pane_prev.as_ref().map(|b| Arc::ptr_eq(b, &o.base)).unwrap_or(false) {
@@ -8896,7 +10543,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     // 预览缓冲清掉：画布从此显示全尺寸新图。在飞预览已在
                     // pane_commit 起手时换代作废（旧 epoch 回执会被丢）。
                     *PREV_OUT.lock().unwrap() = None;
-                    g.pane_out_bgra.clear();
+                    release_vec(&mut g.pane_out_bgra);
                     g.pane_out_wh = (0, 0);
                     drop(g);
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -9018,20 +10665,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
+            // 撤掉 DComp 合成层，否则关窗后最后一帧残留；清拉黑，重开可重试。
+            ed_gpu_release();
+            ED_GPU_DEAD.store(false, Ordering::Relaxed);
             // 复位句柄：关窗后若再次打开能重新建窗（ed() 是 OnceLock 单例，不会再初始化）。
             let mut g = ed().lock().unwrap();
             // 撤掉输入框光标定时器，免得关窗后它还在 tick（关窗后下次重建 Ed 是同一单例，状态会留下来）
             caret_stop(&mut g);
-            // 选择器还开着就一并放掉：子输入框随父窗销毁，回执不再跑。
-            g.pick = None;
-            g.pick_hooks = None;
-            g.pick_close = None;
-            g.dlg = None;
+            // 全幅像素和 GPU 常驻缓冲一并放掉，否则关窗后内存一直停在峰值。
+            release_buffers(&mut g);
             g.hwnd = HWND::default();
+            // 整窗离屏位图也放掉：ED_BACK 是主线程的 thread_local，主线程不退就一直挂着
+            // （2560×1386 一张 14MB，关窗后没人再用，下次开窗重新建）。
+            ed_back_release();
             // 只有独立 exe 模式关窗才退出进程；整合进主程序时主循环属于主窗口，不能带走。
             if STANDALONE.load(Ordering::SeqCst) {
                 PostQuitMessage(0);
             }
+            drop(g);
+            // 设备被系统回收过（TDR）时，光清标志没用——下一次 dev_res() 还会拿到那块
+            // 死设备，于是「重开编辑窗照样不动」。关窗是安全点（显示层已撤、缓冲已放），
+            // 把管线与设备整条拆掉，重开时重新建一套。正常关窗不走这里，设备照旧常驻。
+            if crate::gpu_session::device_lost() {
+                crate::gpu_session::release_pipelines();
+                crate::gpu_pipe::release_pipelines();
+                crate::dx12::release_shared();
+            }
+            crate::gpu_session::clear_device_lost();
+            // 把工作集还给系统。上面放掉的整窗位图/解码缓冲/GPU 显存都是大块，Windows
+            // 不会因为 free 就立刻回收物理页，任务管理器「内存」会停在编辑时的峰值。
+            // 用户 2026-11-25 明确要求保留这一笔（关窗后数字要小），并同步要求启动时也裁一次。
+            // 注意口径：裁掉的是**工作集**，私有提交不变，脏页会写进 pagefile。
+            let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+                windows::Win32::System::Threading::GetCurrentProcess(),
+            );
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

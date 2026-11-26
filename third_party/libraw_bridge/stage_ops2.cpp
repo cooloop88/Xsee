@@ -4692,5 +4692,17 @@ bool artalgo_film_negative(float **in_r, float **in_g, float **in_b,
     return refsUpdated;
 }
 
+// ---------------------------------------------------------------------------
+// 色轮 GUI (a,b) → CDL 色度偏移 (abca,abcb)。GPU 路径要用：ART 原生在
+// cc_cdl_all 里对每个 region 调 cc_abcoord2 把 a/b 转成 abca/abcb，GPU 那条链
+// 没有这道预处理，之前直接把 abca/abcb 填成 1/abscale(=1) → 色轮一偏就满量程
+// 色偏。这里复用同一个 cc_abcoord2，保证 CPU/GPU 两条路径口径一致。
+// ---------------------------------------------------------------------------
+void artalgo_cc_abcoord(float a, float b, const float *ws9, float *out_abca, float *out_abcb)
+{
+    Mat3 ws = mat3_from(ws9, kDefaultWS);
+    cc_abcoord2(a, b, *out_abca, *out_abcb, ws);
+}
+
 
 } // extern "C"

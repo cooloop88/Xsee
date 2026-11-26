@@ -9,10 +9,15 @@ edition = "2024"
 # 不用 panic="abort"：线程 panic 时让它死线程不杀进程，别的线程还能收尾。
 [profile.release]
 strip = true
-lto = "thin"
-codegen-units = 1
-# 增量编译：改一个模块后重建（lib + 1 个 bin）实测 75s → 10s，cgu=1 时几乎不损优化质量。
-# 代价是 target/release/incremental 多占几百 MB，首次冷编略慢。
+# 编译速度优先。以前是 codegen-units = 1 + lto = "thin"：LLVM 只能单线程优化
+# 整个巨型 bin（browse.rs 三万多行），改一行 editor.rs 全量重编实测 5 分 51 秒；
+# 而且 LTO 会把 incremental 增量编译直接废掉，cgu=1 也没法局部重编——那份
+# `incremental = true` 等于白写。改成默认 16 个 cgu、不跑 LTO，增量才真正生效。
+# 代价：运行时通常差 1~3%，exe 略大。出正式版时把这两行临时改回
+# `lto = "thin"` / `codegen-units = 1` 再编一次即可。
+lto = false
+codegen-units = 16
+# 增量编译：改一个模块后只重建变了的 CGU。前提是上面两条别改回极限档。
 incremental = true
 
 # 以前还有一个 [profile.fast]（opt-level 1、无 LTO、16 个 cgu）用来快速看界面，
@@ -81,6 +86,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Imaging",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D12",
@@ -144,6 +150,22 @@ path = "bin/sc.rs"
 [[bin]]
 name = "xsee_glass"
 path = "bin/browse.rs"
+
+[[bin]]
+name = "memprobe"
+path = "bin/memprobe.rs"
+
+[[bin]]
+name = "tbcheck"
+path = "bin/tbcheck.rs"
+
+[[bin]]
+name = "uiact"
+path = "bin/uiact.rs"
+
+[[bin]]
+name = "edtest"
+path = "bin/edtest.rs"
 
 [[bin]]
 name = "tm"

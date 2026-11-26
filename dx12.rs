@@ -12,6 +12,7 @@
 
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, zeroed};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -37,16 +38,114 @@ unsafe impl Sync for Event {}
 pub struct Shared {
     pub dev: Arc<Device>,
     pub submit_lock: Mutex<()>,
+    /// 跨队列围栏：编辑链（compute queue）与显示链（direct queue）共用。
+    /// 两边不共用队列，必须靠这把 fence 互相等，才能把同一份显存结果直接接力。
+    pub cross_fence: ID3D12Fence,
+    cross_val: AtomicU64,
+    /// 显示链读完主图缓冲后写这里；编辑链下次写同一缓冲前 GPU 侧等它。
+    display_done: AtomicU64,
 }
-static SHARED: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+/// 全局共享设备格子。**可变**（`Mutex<Option<..>>`）而不是 `OnceLock<Option<..>>`：
+/// 编辑窗关闭时要把设备连同管线一起放掉，否则关窗后驱动侧几十上百兆一直挂着
+/// （实测与图片像素量无关，属固定开销）。下次进编辑窗 `shared()` 会重新建。
+static SHARED: OnceLock<Mutex<Option<Arc<Shared>>>> = OnceLock::new();
+
+fn shared_cell() -> &'static Mutex<Option<Arc<Shared>>> {
+    SHARED.get_or_init(|| Mutex::new(None))
+}
+
+/// 长任务忙计数（整幅上传、整条编辑链、几何重排）。
+/// 贴屏那条路（paint）**不许**排在一条几百毫秒的链后面：它是同步提交 + 等 fence，
+/// 排进去就是整个窗口卡住。paint 先看这个计数，忙就贴上一帧缓存，把 GPU 让出去。
+static BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 诊断开关：`XSEE_DBG_DISPATCH=1` 时把每次 dispatch 的组数打到 stderr。
+fn dbg_disp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XSEE_DBG_DISPATCH").map(|v| v == "1").unwrap_or(false))
+}
+
+pub struct BusyGuard;
+impl BusyGuard {
+    pub fn enter() -> Self {
+        BUSY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+/// 有长任务在跑（贴屏要让路）。
+pub fn busy() -> bool {
+    BUSY.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// 取全局共享 device（懒建）。失败（无硬件卡）返回 None。
+/// 每次调用一把互斥锁（无争用，纳秒级），换来「关编辑窗能把设备放掉」。
 pub fn shared() -> Option<Arc<Shared>> {
-    SHARED.get_or_init(|| {
-        match Device::new() {
-            Ok(dev) => Some(Arc::new(Shared { dev: Arc::new(dev), submit_lock: Mutex::new(()) })),
-            Err(e) => { eprintln!("dx12 shared device init: {e}"); None }
+    let mut cell = shared_cell().lock().unwrap();
+    if let Some(s) = cell.as_ref() {
+        return Some(s.clone());
+    }
+    let built = match Device::new() {
+        Ok(dev) => {
+            let cross_fence = unsafe {
+                match dev.device.CreateFence(0, D3D12_FENCE_FLAGS(0)) {
+                    Ok(f) => f,
+                    Err(e) => { eprintln!("dx12 shared cross fence: {e}"); return None; }
+                }
+            };
+            Some(Arc::new(Shared {
+                dev: Arc::new(dev),
+                submit_lock: Mutex::new(()),
+                cross_fence,
+                cross_val: AtomicU64::new(0),
+                display_done: AtomicU64::new(0),
+            }))
         }
-    }).clone()
+        Err(e) => { eprintln!("dx12 shared device init: {e}"); None }
+    };
+    *cell = built.clone();
+    built
+}
+
+/// 放掉全局共享设备（编辑窗关闭时调）。仍被别处 `Arc` 引用时会延后到最后一个
+/// 引用消失才真正销毁；下一次 `shared()` 重新建设备。
+pub fn release_shared() {
+    if let Some(cell) = SHARED.get() {
+        *cell.lock().unwrap() = None;
+    }
+}
+
+impl Shared {
+    /// 在当前队列排一个 signal，返回本次 fence 值。GPU 侧等这个值的队列必须
+    /// 是另一条队列；同队列用 Device 自带 fence 即可。
+    pub fn signal_cross(&self, queue: &ID3D12CommandQueue) -> Result<u64, String> {
+        unsafe {
+            let v = self.cross_val.fetch_add(1, Ordering::SeqCst) + 1;
+            queue.Signal(&self.cross_fence, v).map_err(hr_ok("cross Signal"))?;
+            Ok(v)
+        }
+    }
+
+    /// 在当前队列排一个 wait（GPU 侧，非 CPU 阻塞）。value=0 视作已完成。
+    pub fn wait_cross(&self, queue: &ID3D12CommandQueue, value: u64) -> Result<(), String> {
+        if value == 0 { return Ok(()); }
+        unsafe {
+            queue.Wait(&self.cross_fence, value).map_err(hr_ok("cross Wait"))?;
+        }
+        Ok(())
+    }
+
+    pub fn display_done(&self) -> u64 {
+        self.display_done.load(Ordering::SeqCst)
+    }
+
+    pub fn set_display_done(&self, v: u64) {
+        self.display_done.store(v, Ordering::SeqCst);
+    }
 }
 
 pub struct Device {
@@ -305,12 +404,18 @@ impl Device {
 
     /// CPU 读 readback buffer 的开头一段（fence 等完之后调）。
     pub fn read_map<F: FnOnce(&[u8])>(b: &Buf, len: usize, f: F) -> Result<(), String> {
+        Self::read_map_at(b, 0, len, f)
+    }
+
+    /// CPU 读 readback buffer 的任意一段（分块读回：一块一块取，不整幅进内存）。
+    pub fn read_map_at<F: FnOnce(&[u8])>(b: &Buf, off: usize, len: usize, f: F) -> Result<(), String> {
         unsafe {
             let mut ptr: *mut c_void = std::ptr::null_mut();
             b.res
                 .Map(0, None, Some(&mut ptr))
                 .map_err(hr_ok("Map(readback)"))?;
-            let slice = std::slice::from_raw_parts(ptr as *const u8, len);
+            let base = ptr as *const u8;
+            let slice = std::slice::from_raw_parts(base.add(off), len);
             f(slice);
             b.res.Unmap(0, None);
         }
@@ -379,7 +484,22 @@ impl<'a> Cmd<'a> {
             for (i, va) in d.uavs.iter().enumerate() {
                 self.list.SetComputeRootUnorderedAccessView((i + 1) as u32, *va);
             }
-            self.list.Dispatch(d.groups.0, d.groups.1, d.groups.2);
+            // Dispatch 每个维度最多 65535 个线程组。逐像素 kernel 的 groups 是
+            // (ceil(n/256), 1, 1)，大图会溢出（22MP → 87310 组），D3D12 判非法参数、
+            // Close 报 E_INVALIDARG，整条 GPU 编辑链静默失败并回退 CPU。
+            // 这里把一维折成二维发，shader 侧用 PX_ID 把 y 折回线性下标。
+            let (mut gx, mut gy, gz) = d.groups;
+            if gz == 1 && gy == 1 && gx > 65535 {
+                gy = gx.div_ceil(65535);
+                gx = 65535;
+            }
+            if dbg_disp() {
+                eprintln!(
+                    "dispatch pso={} n={} groups={}x{}x{} uavs={}",
+                    d.pso, d.uni[0], gx, gy, gz, d.uavs.len()
+                );
+            }
+            self.list.Dispatch(gx, gy, gz);
             // 全局 UAV barrier：pResource = null 表示所有 UAV 都等这次 dispatch 写完。
             let mut bar: D3D12_RESOURCE_BARRIER = zeroed();
             bar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -391,7 +511,8 @@ impl<'a> Cmd<'a> {
         Ok(())
     }
 
-    fn transition(&self, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    /// 资源状态转换显式接口：跨模块把结果缓冲交给显示链采样时要用。
+    pub fn transition(&self, res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
         unsafe {
             let mut b: D3D12_RESOURCE_BARRIER = zeroed();
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -408,24 +529,78 @@ impl<'a> Cmd<'a> {
     /// upload → default 的拷贝（写输入数据），录进同一条 list。
     /// default buffer 建时为 UAV 态，拷入前后做 UAV↔COPY_DEST 转换。
     pub fn copy_upload(&self, dst: &Buf, src: &Buf, bytes: u64) {
+        self.copy_upload_at(dst, 0, src, 0, bytes);
+    }
+
+    /// 任意偏移的 upload → default 拷贝（分块上传走这一支）。
+    pub fn copy_upload_at(&self, dst: &Buf, dst_off: u64, src: &Buf, src_off: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         unsafe {
             self.transition(&dst.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            self.list.CopyBufferRegion(&dst.res, 0, &src.res, 0, bytes);
+            self.list.CopyBufferRegion(&dst.res, dst_off, &src.res, src_off, bytes);
             self.transition(&dst.res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+
+    /// 任意偏移的 default → default 拷贝（显存内搬运：裁剪、整幅复制）。
+    /// 两端都在 UAV 态，拷入前后各自转一次 COPY_DEST / COPY_SOURCE。
+    pub fn copy_region(&self, dst: &Buf, dst_off: u64, src: &Buf, src_off: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        unsafe {
+            self.transition(&src.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            self.transition(&dst.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            self.list.CopyBufferRegion(&dst.res, dst_off, &src.res, src_off, bytes);
+            self.transition(&dst.res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            self.transition(&src.res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+
+    /// 结果缓冲已从 UAV 交给显示链采样（ALL_SHADER_RESOURCE）后的读回：
+    /// 保存时只走这一趟，读回前 SRV→COPY_SOURCE，读完立刻回到 SRV。
+    pub fn copy_srv_to_readback(&self, dst: &Buf, src: &Buf, bytes: u64) {
+        if bytes == 0 { return; }
+        unsafe {
+            self.transition(&src.res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            self.list.CopyBufferRegion(&dst.res, 0, &src.res, 0, bytes);
+            self.transition(&src.res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
     }
 
     /// default → readback 拷贝（UAV→COPY_SOURCE→UAV）。
     pub fn copy_to_readback(&self, dst: &Buf, src: &Buf, bytes: u64) {
+        self.copy_to_readback_at(dst, 0, src, 0, bytes);
+    }
+
+    /// 任意偏移的 default → readback 拷贝。分块读回（只读视口那一块）走这一支。
+    pub fn copy_to_readback_at(&self, dst: &Buf, dst_off: u64, src: &Buf, src_off: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         unsafe {
             self.transition(&src.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            self.list.CopyBufferRegion(&dst.res, 0, &src.res, 0, bytes);
+            self.list.CopyBufferRegion(&dst.res, dst_off, &src.res, src_off, bytes);
             self.transition(&src.res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
     }
 
-    /// 提交、等待完成、返回 fence 值。
+    /// 提交、等待完成。**全局串行**：device 只有一条 queue + 一个 fence，
+    /// 两个线程各自 Signal/Wait 同一 auto-reset event 会互相抢唤醒（一个等到、
+    /// 另一个超时）。所有提交都过这把锁。
     pub fn submit(&mut self) -> Result<(), String> {
+        let shared = crate::dx12::shared();
+        let _g = shared
+            .as_ref()
+            .map(|s| s.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        self.submit_locked()
+    }
+
+    /// 提交时不取 `submit_lock`（调用方已持有）。分块上传/读回一次拿锁干完一批，
+    /// 免得每块都抢一次锁被别的线程穿插成几十段。
+    pub fn submit_locked(&mut self) -> Result<(), String> {
         unsafe {
             self.list.Close().map_err(hr_ok("Close"))?;
             let cmd: ID3D12CommandList = self.list.cast().map_err(hr_ok("cast cmdlist"))?;
@@ -442,6 +617,13 @@ impl<'a> Cmd<'a> {
             let r = WaitForSingleObject(self.dev.event.0, 60_000);
             if r != WAIT_OBJECT_0 {
                 return Err(format!("fence wait timeout ({r:?})"));
+            }
+            // fence 正常 signal 也可能发生在设备被移除之后：GPU 挂了之后
+            // 队列里剩下的命令照样"完成"，fence 照样推进，于是错误被吞掉，
+            // 下一次 CreateCommandAllocator 才冒出 0x887A0005，定位全乱。
+            // 这里每次提交后查一次，把失败锁在真正出问题的那一条命令上。
+            if let Err(e) = self.dev.device.GetDeviceRemovedReason() {
+                return Err(format!("device removed: {e}"));
             }
         }
         Ok(())

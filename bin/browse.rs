@@ -512,6 +512,11 @@ static PAINTED: AtomicBool = AtomicBool::new(false);
 static CONV_RUN: AtomicBool = AtomicBool::new(false);
 /// 转换中途按 Esc 置位。worker 每取一个文件先看它，队列里剩下的原样留着。
 static CONV_STOP: AtomicBool = AtomicBool::new(false);
+/// 启动后裁一次工作集的记账（用户 2026-11-25 要求「打开软件时内存数字也要小」）。
+/// 借 60ms 心跳计拍，等首屏缩略图就绪（`App::ready_sec`）再裁：裁早了后台正接着
+/// 解码，页立刻又被读回来，白刷一遍 pagefile。空目录没有 ready_sec，8 秒兜底。
+static BOOT_TRIM_TICK: AtomicU32 = AtomicU32::new(0);
+static BOOT_TRIM_DONE: AtomicBool = AtomicBool::new(false);
 /// 数据库检查/备份/导入的结果：(给用户看的话, 要不要重载数据库)。
 static DB_RESULT: Mutex<(u8, String, bool)> = Mutex::new((0, String::new(), false));
 /// 分类库检查（kind=0）的进度。全用原子：后台线程要逐条问硬盘几万次，
@@ -38371,6 +38376,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if app_lock().assoc_probe {
                 assoc_recheck(hwnd);
             }
+            // 启动后裁一次工作集（用户 2026-11-25 要求：打开软件时数字也要小）。
+            // 只在首屏缩略图就绪之后裁一次，见 BOOT_TRIM_* 的注释；空目录 8 秒兜底。
+            if !BOOT_TRIM_DONE.load(Ordering::Relaxed) {
+                let n = BOOT_TRIM_TICK.fetch_add(1, Ordering::Relaxed);
+                if app_lock().ready_sec.is_some() || n > 133 {
+                    let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
+                        windows::Win32::System::Threading::GetCurrentProcess(),
+                    );
+                    BOOT_TRIM_DONE.store(true, Ordering::Relaxed);
+                }
+            }
             let (z, _) = layout(hwnd);
             // 这一轮后台落了哪几张。心跳拿它只脏那几格——以前一有图就整片网格
             // 重画，冷启动是一张一次、一次几十毫秒，看起来就是"图一格一格慢慢冒"。
@@ -39476,7 +39492,13 @@ fn main() {
             // 只认得的后缀才这么办：不认得的留在格子里，走 shell 那条分支会
             // 又把 Xsee 叫起来（它就是这些格式自己），双击一下起一串进程。
             if scan::is_image(&start) {
-                spawn_viewer(Path::new(&start), hwnd, None);
+                // 无人值守自测入口：XSEE_AUTO_EDIT=1 时直接进编辑窗（等同点「编辑」），
+                // 省掉「先开查看窗、再点一下」那一步。平时不设这个变量，行为不变。
+                if std::env::var("XSEE_AUTO_EDIT").map(|v| v == "1").unwrap_or(false) {
+                    launch_editor(hwnd, &start);
+                } else {
+                    spawn_viewer(Path::new(&start), hwnd, None);
+                }
             }
         }
         request_pv(hwnd);

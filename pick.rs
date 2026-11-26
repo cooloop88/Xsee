@@ -562,10 +562,15 @@ impl FilePick {
                 self.msg = "先填文件名".to_string();
                 return Act::None;
             };
-            if !self.confirm_over && Path::new(&p).exists() {
-                self.confirm_over = true;
-                return Act::None;
-            }
+        if !self.confirm_over && Path::new(&p).exists() {
+            // 同名文件已存在：第一次点「保存」不写盘，只把按钮换成「覆盖」，
+            // 第二次才真写。这是防误覆盖的设计，但原先**一声不吭**——
+            // 用户点一下毫无反应，只会认为保存功能坏了，然后去改格式；
+            // 一改格式 confirm_over 又被重置，再点又是一次空点击（2026-11-26）。
+            self.confirm_over = true;
+            self.msg = "同名文件已存在，再点一次「覆盖」".to_string();
+            return Act::None;
+        }
         }
         Act::Accept
     }
@@ -1573,6 +1578,14 @@ impl Pick {
             PickKind::File(f) => f.outcome(),
             PickKind::Color(c) => Some(Outcome::Color(c.color())),
             PickKind::Font(f) => f.current().map(|s| Outcome::Font(s.to_string())),
+        }
+    }
+
+    /// 从宿主塞一句提示到面板底部（算不出路径、被覆盖确认拦下这类）。
+    /// 面板不能有"点了但什么都不说"的出口——那和死机在用户眼里没区别。
+    pub fn set_msg(&mut self, s: &str) {
+        if let PickKind::File(f) = &mut self.kind {
+            f.msg = s.to_string();
         }
     }
 

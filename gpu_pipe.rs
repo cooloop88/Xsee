@@ -70,7 +70,10 @@ pub const K_PLANE_LERP: usize = 57;
 pub const K_PLANE_SCALE: usize = 58;
 pub const K_RGB_TO_YUV_I: usize = 59;
 pub const K_YUV_I_TO_RGB: usize = 60;
-const ENTRIES: [&str; 61] = [
+/// TextureBoost 的 mid 分支（ART isguided=false 时的可分离高斯）。
+pub const K_TB_GAUSS_H: usize = 61;
+pub const K_TB_GAUSS_V: usize = 62;
+const ENTRIES: [&str; 63] = [
     "copy_main", "luma_main", "apply_luma_lut_main", "box_h_main", "box_v_main", "elem_main",
     "xlin2log_main", "xlog2lin_main", "posterize_main", "downsample2_main", "upsample_main",
     "log_enc_reg0_main", "tone_curve_3dlut_main",
@@ -88,25 +91,100 @@ const ENTRIES: [&str; 61] = [
     "hsl_prep_main", "hsl_apply_main", "dehaze_dark_main", "dehaze_apply_main",
     "rgb_split_main", "rgb_merge_main", "rgb_lerp_main", "plane_lerp_main", "plane_scale_main",
     "rgb_to_yuv_i_main", "yuv_i_to_rgb_main",
+    "tb_gauss_h_main", "tb_gauss_v_main",
 ];
 
 /// 全局缓存具名缓冲，避免每次 CreateCommittedResource（很贵）。
-static BUF_CACHE: OnceLock<Mutex<HashMap<(&'static str, usize), Buf>>> = OnceLock::new();
-fn cached_buf(dev: &Device, name: &'static str, elems: usize) -> Result<Buf, String> {
-    let cache = BUF_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (name, elems);
-    if let Some(b) = cache.lock().map_err(|_| "gpu_pipe: cache lock")?.get(&key) {
-        return Ok(b.clone());
+/// 键是 (算子内的平面名, 元素数)：一个算子的中间平面动辄十几张全幅，
+/// 不同算子、不同尺寸各占一套。无上限缓存会随「用了多少种算子」线性涨到几个 G，
+/// 因此给总字节数封顶、按最近使用淘汰。淘汰只丢缓存引用——在飞的 Chain 持有
+/// COM 强引用，资源仍活着；submit() 又是同步等 fence 的，放掉安全。
+struct BufEntry {
+    buf: Buf,
+    bytes: u64,
+    last: u64,
+}
+struct BufCache {
+    map: HashMap<(&'static str, usize), BufEntry>,
+    bytes: u64,
+    tick: u64,
+}
+impl Default for BufCache {
+    fn default() -> Self {
+        Self { map: HashMap::new(), bytes: 0, tick: 0 }
     }
-    let b = dev.buffer((elems * 4) as u64)?;
-    cache.lock().map_err(|_| "gpu_pipe: cache lock")?.insert(key, b.clone());
+}
+/// 缓存只服务「同一个算子内部多步之间复用」，**不跨算子攒**。
+/// 28MP 一张全幅 f32 平面 336MB，上限放到 2GB 等于允许它常驻六张——每调一次不同
+/// 算子就多攒一套，这正是「继续编辑内存暴涨」的直接来源。96MB 只够小参数块与
+/// 半幅以下缓冲复用；整幅大平面用完即还，峰值只跟当前这一个算子有关。
+/// 单次分配超过上限时照常放行（否则该算子根本跑不了）。
+const BUF_CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024;
+static BUF_CACHE: OnceLock<Mutex<BufCache>> = OnceLock::new();
+
+/// 关编辑窗时放掉所有具名临时缓冲。
+/// 放掉全幅临时缓冲缓存——这些是真正的显存大头（一帧 21 条具名平面）。
+/// 管线与设备留着：与图无关，重编一次要 1.8 秒（见 gpu_session::release 的注释）。
+pub fn release() {
+    if let Some(c) = BUF_CACHE.get() {
+        *c.lock().unwrap() = BufCache::default();
+    }
+}
+
+/// 连已编译管线一起放。设备销毁前必须调。
+pub fn release_pipelines() {
+    if let Some(c) = DEV.get() {
+        *c.lock().unwrap() = None;
+    }
+    // BUF_CACHE 里的 Buf 同样属于刚刚放掉那台设备。不清的话，新设备第一次
+    // 盒滤就会命中旧条目、拿旧设备的 ID3D12Resource 提交，立刻再吃一次
+    // device removed（与 gpu_session::release_pipelines 同一类错误）。
+    if let Some(c) = BUF_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            *g = BufCache::default();
+        }
+    }
+}
+
+/// 诊断用：具名缓冲缓存的条目数与总字节数。
+pub fn mem_stats() -> (usize, u64) {
+    let Some(c) = BUF_CACHE.get() else { return (0, 0) };
+    let c = c.lock().unwrap();
+    (c.map.len(), c.bytes)
+}
+fn cached_buf(dev: &Device, name: &'static str, elems: usize) -> Result<Buf, String> {
+    let cache = BUF_CACHE.get_or_init(|| Mutex::new(BufCache::default()));
+    let key = (name, elems);
+    let mut c = cache.lock().map_err(|_| "gpu_pipe: cache lock")?;
+    c.tick += 1;
+    let tick = c.tick;
+    if let Some(e) = c.map.get_mut(&key) {
+        e.last = tick;
+        return Ok(e.buf.clone());
+    }
+    let bytes = (elems as u64) * 4;
+    let b = dev.buffer(bytes.max(4))?;
+    while c.bytes + bytes > BUF_CACHE_MAX && !c.map.is_empty() {
+        let victim = c.map.iter().min_by_key(|(_, e)| e.last).map(|(k, _)| *k).unwrap();
+        let e = c.map.remove(&victim).unwrap();
+        c.bytes = c.bytes.saturating_sub(e.bytes);
+    }
+    c.bytes += bytes;
+    c.map.insert(key, BufEntry { buf: b.clone(), bytes, last: tick });
     Ok(b)
 }
 
 struct DevRes { dev: Arc<Device>, pl: Pipelines }
-static DEV: OnceLock<Option<Arc<DevRes>>> = OnceLock::new();
+static DEV: OnceLock<Mutex<Option<Arc<DevRes>>>> = OnceLock::new();
+fn dev_cell() -> &'static Mutex<Option<Arc<DevRes>>> {
+    DEV.get_or_init(|| Mutex::new(None))
+}
 fn dev_res() -> Option<Arc<DevRes>> {
-    DEV.get_or_init(|| match (|| -> Result<DevRes, String> {
+    let mut cell = dev_cell().lock().unwrap();
+    if let Some(r) = cell.as_ref() {
+        return Some(r.clone());
+    }
+    let built = match (|| -> Result<DevRes, String> {
         // 复用全局共享 device（与 gpu_session 同底），使 gpu_pipe 的 Chain 能直接
         // 在 gpu_session 常驻的 ws 缓冲 VA 上接力（跨模块零拷贝）。
         let shared = crate::dx12::shared().ok_or("no shared device")?;
@@ -116,7 +194,9 @@ fn dev_res() -> Option<Arc<DevRes>> {
     })() {
         Ok(r) => Some(Arc::new(r)),
         Err(e) => { eprintln!("gpu_pipe init: {e}"); None }
-    }).clone()
+    };
+    *cell = built.clone();
+    built
 }
 
 /// 一条 GPU 计算动作的描述：kernel + 输入/输出具名缓冲 + 常量。
@@ -219,12 +299,17 @@ impl Chain {
     pub fn record_many(&mut self, steps: Vec<Step>) {
         self.steps.extend(steps);
     }
-    /// 提交累积 steps：在一条 command list 上顺序 dispatch，零读回。
-    pub fn submit(&mut self) -> Result<(), String> {
+    /// 把累积的 steps 录进**外部**命令列表，不提交。
+    ///
+    /// 用途：整条编辑链只在最外层建一个 `Cmd`，复杂算子（本模块的多 pass）与
+    /// 逐像素算子（gpu_point）交替录进同一条 list，末尾只 submit 一次。
+    /// 以前每个复杂算子各自 submit + 重建 Chain + 重建 Cmd，拖动一帧要等十几次
+    /// fence，CPU 全花在创建分配器和同步等待上，GPU 每次只跑一小段就空转
+    /// （表现就是「编辑时 CPU 涨、GPU 不动」）。
+    /// 两套 PSO 混在一条 list 上是安全的：`Cmd::dispatch` 每次都会重设
+    /// root signature 与 pipeline state。
+    pub fn flush_into(&mut self, cmd: &mut Cmd<'_>) -> Result<(), String> {
         let steps = std::mem::take(&mut self.steps);
-        if steps.is_empty() { return Ok(()); }
-        let dev = &self.res.dev;
-        let mut cmd = Cmd::new(dev, &self.res.pl)?;
         for s in &steps {
             let mut uavs = Vec::with_capacity(s.uavs.len());
             for nm in &s.uavs {
@@ -234,6 +319,17 @@ impl Chain {
                 pso: s.pso, uavs: &uavs, uni: &s.uni, groups: s.groups,
             }).map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+
+    /// 提交累积 steps：在一条 command list 上顺序 dispatch，零读回。
+    pub fn submit(&mut self) -> Result<(), String> {
+        if self.steps.is_empty() { return Ok(()); }
+        // 先克隆 device/pipelines 的 Arc：flush_into 要 &mut self，
+        // 不能同时借着 self.res 的不可变引用。
+        let res = self.res.clone();
+        let mut cmd = Cmd::new(&res.dev, &res.pl)?;
+        self.flush_into(&mut cmd)?;
         cmd.submit()
     }
     /// 提交累积 steps，并把某个具名小缓冲读回 `elems` 个 f32（供归约/统计标量用，
@@ -470,9 +566,12 @@ fn upsample_from(sw: u32, sh: u32, w: u32, h: u32, src: &'static str, out: &'sta
 }
 
 fn box_blur_steps(w: u32, h: u32, rad: u32, a: &'static str, t: &'static str, steps: &mut Vec<Step>) {
-    // box_h: 一线程一行（h 个）；box_v: 一线程一列（w 个）
-    steps.push(Step { pso: K_BOX_H, uavs: vec![a, t], uni: mk_uni(w * h, w, h, rad), groups: ((h + 63) / 64, 1, 1) });
-    steps.push(Step { pso: K_BOX_V, uavs: vec![a, t], uni: mk_uni(w * h, w, h, rad), groups: ((w + 63) / 64, 1, 1) });
+    // 逐像素 kernel（256 线程）：warp 内沿 x 连续、访存合并。
+    // **不要再改回「一线程一整行/列」**——那样 warp 跨 32 行，非合并访存，
+    // 50MP 下引导滤波 12 轮就顶过 TDR，设备被回收（详见 gpu_pipe.hlsl 注释）。
+    let grp = ((w * h + 255) / 256, 1, 1);
+    steps.push(Step { pso: K_BOX_H, uavs: vec![a, t], uni: mk_uni(w * h, w, h, rad), groups: grp });
+    steps.push(Step { pso: K_BOX_V, uavs: vec![a, t], uni: mk_uni(w * h, w, h, rad), groups: grp });
 }
 
 /// ToneEqualizer 的完整 GPU 实现（含 toneEqGuide 引导滤波）。
@@ -1334,6 +1433,28 @@ pub fn record_hsl_equalizer(chain: &mut Chain, w: usize, h: usize,
 /// TextureBoost 显存接力版：LAB L → 多轮引导滤波迭代合成（全 GPU），minval 读回标量。
 pub fn record_texture_boost(chain: &mut Chain, w: usize, h: usize, strength: f32, detail: f32, iterations: i32) -> Result<(), String> {
     let npix = w * h;
+    // **分支必须跟 ART 一致**（iptextureboost.cc:41-53）：
+    //     float full_radius = pp.detailThreshold * 3.5f;
+    //     float fradius     = full_radius / scale;
+    //     int   radius      = max(int(fradius + 0.5f), 1);
+    //     bool  isguided    = full_radius >= 1.f;
+    // detailThreshold 默认 0.2 → full_radius = 0.7 < 1 → **走高斯核，不走引导滤波**。
+    // 移植时漏掉这个分支、一律 guidedFilter，radius 又被 max(1) 兜到 1：
+    // 1×1 窗口的引导滤波把 a 推成 1、b 推成 0，等价于恒等变换 + 方差放大，
+    // 噪点被整片拉成漩涡花纹（2026-11-26 用户 186MP 实拍，缩放正常、放大必现）。
+    //
+    // 调用方已按「渲染像素/源像素」缩过 `detail`，所以这里算出来的就是 ART 的 fradius。
+    // 判据用 fradius（ART 注释里被注释掉的旧写法）：scale=1 时两者等价；预览时
+    // fradius 更小、同样落进高斯分支，方向一致。
+    let fradius = detail * 3.5;
+    // gauss.cc 的 GAUSS_SKIP = 0.25：低于它 ART 直接不滤（等价 copy），
+    // 此时 `(L-mid)` 与 `(mid-base)` 都退化为同一个量，整段纹理只剩亚像素级的
+    // 微弱起伏——在缩略预览上跑它没有意义，整段跳过更诚实。
+    if fradius < 0.25 {
+        return Ok(());
+    }
+    let isguided = fradius >= 1.0;
+    let radius = ((fradius + 0.5) as i32).max(1) as u32;
     record_rgb_to_lab(chain, w, h)?; // L/A/B 分离平面（0..65535 域）
     // L 域 0..65535 → 0..1（÷65535），clamp 1e-5..32
     // 先 scale 到 0..1，再 clamp（plane_scale 只乘，clamp 靠 compose 里的 minval 兜底 + guided 输入 clamp）
@@ -1342,7 +1463,6 @@ pub fn record_texture_boost(chain: &mut Chain, w: usize, h: usize, strength: f32
     }, groups: ((npix as u32+255)/256,1,1) });
     // minval = min(L)（读回标量）
     let minval = chain_min_reduce(chain, "L", npix)?.max(1e-5);
-    let radius = ((detail*3.5+0.5).max(1.0)).round() as u32;
     let s = if strength>=0.0 { (strength/2.0).powf(0.3)*2.0 } else { strength };
     let s1 = if s>=0.0 {1.0+s} else {1.0/(1.0-s)};
     let s2 = if s>=0.0 {1.0+s/4.0} else {1.0/(1.0-s/2.0)};
@@ -1358,10 +1478,32 @@ pub fn record_texture_boost(chain: &mut Chain, w: usize, h: usize, strength: f32
         for nm in [t_tmp, t_t, t_mi, t_mp, t_ci, t_cp, t_var, t_cov, t_a, t_b, t_ma, t_mb] {
             chain.alloc(nm, npix)?;
         }
-        // mid = guided(L → L)，base = guided(mid → mid, radius*4)
+        // mid = guided(L → L)；isguided=false 时 = gaussianBlur(L, sigma=fradius)
+        // base = guided(mid → mid, radius*4)
         let mut steps = Vec::new();
-        guided_filter_steps(w as u32, h as u32, radius, 0.001, "L", "L", mid,
-            t_tmp, t_t, t_mi, t_mp, t_ci, t_cp, t_var, t_cov, t_a, t_b, t_ma, t_mb, &mut steps);
+        if isguided {
+            guided_filter_steps(w as u32, h as u32, radius, 0.001, "L", "L", mid,
+                t_tmp, t_t, t_mi, t_mp, t_ci, t_cp, t_var, t_cov, t_a, t_b, t_ma, t_mb, &mut steps);
+        } else {
+            // **不能写成 copy**：sigma=0.7 在 gauss.cc 里落的是真核（GAUSS_SKIP=0.25、
+            // GAUSS_3X3_LIMIT=0.6），copy 会让 mid≡L、(L-mid)=0，纹理直接失效。
+            // 水平 L→tb_tmp、垂直 tb_tmp→mid，省掉一次整平面拷贝。
+            let mut ug = mk_uni(npix as u32, w as u32, h as u32, 0);
+            set_f(&mut ug, 5, fradius);
+            let grp = ((npix as u32 + 255) / 256, 1, 1);
+            steps.push(Step {
+                pso: K_TB_GAUSS_H,
+                uavs: vec!["L", mid, t_tmp],
+                uni: ug,
+                groups: grp,
+            });
+            steps.push(Step {
+                pso: K_TB_GAUSS_V,
+                uavs: vec!["L", mid, t_tmp],
+                uni: ug,
+                groups: grp,
+            });
+        }
         let mut steps2 = Vec::new();
         guided_filter_steps(w as u32, h as u32, radius*4, 0.0001, mid, mid, base,
             t_tmp, t_t, t_mi, t_mp, t_ci, t_cp, t_var, t_cov, t_a, t_b, t_ma, t_mb, &mut steps2);

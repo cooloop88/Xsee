@@ -244,6 +244,8 @@ unsafe extern "C" {
         n: i32, regions: *const ArtCCRegion,
         abmask: *mut *mut *mut f32, lmask: *mut *mut *mut f32,
     );
+    /// 色轮 GUI (a,b) → CDL 色度偏移 (abca,abcb)，复用 C++ cc_abcoord2。
+    fn artalgo_cc_abcoord(a: f32, b: f32, ws9: *const f32, out_abca: *mut f32, out_abcb: *mut f32);
     fn artalgo_guided_smoothing(
         r: *mut *mut f32, g: *mut *mut f32, b: *mut *mut f32,
         w: i32, h: i32, ws9: *const f32, iws9: *const f32, scale: f64,
@@ -584,10 +586,22 @@ pub fn try_gpu_ops(arp: &Arp) -> Vec<crate::gpu_session::Op> {
         p[12]=1.0+sec_f32(s,"insaturation_1")/100.0;
         p[13]=1.0+sec_f32(s,"outsaturation_1")/100.0;
         p[14]=sec_f32(s,"hueshift_1")*std::f32::consts::PI/180.0;
-        let abscale=sec_f32(s,"abscale_1").max(1e-6);
-        p[15]=1.0/abscale; p[16]=1.0/abscale;
         let mode_s=sec_str(s,"mode_1").to_ascii_lowercase();
-        p[17]=if mode_s.contains("rgb") { if mode_s.contains("luminance"){2.0}else{1.0} } else {0.0};
+        let rgbmode=if mode_s.contains("rgb") { if mode_s.contains("luminance"){2.0}else{1.0} } else {0.0};
+        p[17]=rgbmode;
+        // 色轮 a/b → abca/abcb：ART 原生 cc_cdl_all 对非 RGB 模式用 cc_abcoord2 把
+        // GUI 色轮坐标转成 YUV 色度偏移，RGB 模式才保留 1/abscale。GPU 链没有这道
+        // 预处理，之前恒填 1/abscale(=1) → 色轮一偏中心就 u+=Y、v+=Y 满量程色偏，
+        // 看着"选一个颜色效果太明显"。复用 C++ 的 cc_abcoord2，与 CPU 路径同口径。
+        let abscale=sec_f32(s,"abscale_1").max(1e-6);
+        let mut abca=1.0/abscale; let mut abcb=1.0/abscale;
+        if rgbmode==0.0 {
+            unsafe {
+                artalgo_cc_abcoord(sec_f32(s,"a_1"), sec_f32(s,"b_1"),
+                                   WS9.as_ptr(), &mut abca, &mut abcb);
+            }
+        }
+        p[15]=abca; p[16]=abcb;
         p[18]=0.0; // 槽位保留（HLSL 未读）
         p[19]=WS9[3]; p[20]=WS9[4]; p[21]=WS9[5];
         // l0/l1/l2 = Rec2020 亮度行（与 fR/fG/fB 同值），供 cc_cdl 的 rgbmode!=0

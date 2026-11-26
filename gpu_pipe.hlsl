@@ -6,6 +6,13 @@
 // 约定：图像平面是行主序 float，长度 w*h；交错 RGB 平面长度 w*h*3。
 // 常量布局见 gpu_pipe.rs 的 Uni 结构（36 个 u32）。
 
+// 逐像素 kernel 的线性下标。`Dispatch` 每个维度的线程组上限是 65535：
+// 大图（> 65535*256 = 1677 万像素）groups.x 会溢出（22MP 算出 87310），
+// D3D12 直接判非法参数、整条 GPU 链静默失败。CPU 侧因此把 (g,1,1) 折成
+// (65535, ceil(g/65535), 1) 两维发（见 dx12::Cmd::dispatch），这里把 y 折回线性。
+// **只用于 256 线程的逐像素 kernel**；下面按行处理的 box_h/box_v（64 线程）不用。
+#define PX_ID(tid) ((tid).x + (tid).y * (65535u * 256u))
+
 cbuffer Uni : register(b0)
 {
     uint  n      : packoffset(c0.x);  // 元素数
@@ -49,14 +56,14 @@ inline float lg_apply(float x, float gray, float shadows, float dr, float linbas
 // ---- 通用逐元素 ----
 [numthreads(256, 1, 1)]
 void copy_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     b1buf[i] = b0buf[i];
 }
 
 // 交错 RGB → 亮度平面 Y（Rec2020 行1），夹到 [1e-5, 32]
 [numthreads(256, 1, 1)]
 void luma_main(uint3 tid : SV_DispatchThreadID) {
-    uint p = tid.x; if (p >= n) return;
+    uint p = PX_ID(tid); if (p >= n) return;
     float r = b0buf[p * 3u], g = b0buf[p * 3u + 1u], b = b0buf[p * 3u + 2u];
     float y = r * p0 + g * p1 + b * p2;
     b1buf[p] = clamp(y, 1e-5f, 32.f);
@@ -66,7 +73,7 @@ void luma_main(uint3 tid : SV_DispatchThreadID) {
 // u0=rgb(in/out)  u1=Y平面  u2=LUT(65536)
 [numthreads(256, 1, 1)]
 void apply_luma_lut_main(uint3 tid : SV_DispatchThreadID) {
-    uint p = tid.x; if (p >= n) return; // n = 像素数
+    uint p = PX_ID(tid); if (p >= n) return; // n = 像素数
     float cY = b1buf[p];
     float corr = b2buf[min((uint)(cY * 65535.0), 65535u)];
     b0buf[p * 3u]     *= corr;
@@ -75,50 +82,52 @@ void apply_luma_lut_main(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ---- 盒滤（滑动窗口均值），两遍：水平 u0→u1，垂直 u1→u0 ----
-// 用 double 累加窗口和，逐像素更新。每组一个线程处理一整行/列成本高；
-// 这里用 O(rad) 直接求和（子采样平面很小，rad 也有限）。
-// 水平盒滤：每个线程处理一整行，用滑动窗口累加 O(W)。
-[numthreads(64, 1, 1)]
+// 盒滤：**逐像素**，O(rad) 直接求和。
+//
+// 历史教训（别退回去）：这里原本是「一个线程处理一整行/一整列」的滑动窗口。
+// 6000×3000 时只有 3000 个线程、每个串行跑 6000 次；更致命的是 warp 内 32 个
+// 线程分布在 32 个不同的行上，每次访存都是 32 路**非合并**，带宽利用率不到 1/8。
+// 引导滤波一次就要 6 轮盒滤、TextureBoost 两轮引导 = 12 轮，50MP（10000×5000）
+// 下单条提交超过 8 秒 TDR 上限，DXGI 直接 device removed（0x887A0006），
+// 此后整条 GPU 编辑链永久回退 CPU。之前只把 double 换成 float 治的是症状。
+//
+// 现在改成 256 线程逐像素：warp 内 32 个线程沿 x 连续，访存完美合并；
+// 单轮 50MP 约 1~2ms。rad 由 detailthreshold 决定（界面固定 0.2 → rad=1，
+// 第二级半径 ×4=4），O(rad) 的重复读全部命中 L1，代价可忽略。
+// 若将来把 detail 开放给用户，rad 很大时需改回 tile + 共享内存的滑动窗口。
+[numthreads(256, 1, 1)]
 void box_h_main(uint3 tid : SV_DispatchThreadID) {
-    uint y = tid.x; if (y >= h) return;
+    uint i = PX_ID(tid);
+    if (i >= n) return;
+    uint x = i % w, y = i / w;
     int r = min((int)rad, (int)((min(w, h) - 1) / 2) - 1);
     r = max(r, 0);
+    uint lo = (x > (uint)r) ? x - (uint)r : 0u;
+    uint hi = min(x + (uint)r, w - 1);
     uint base = y * w;
-    // acc = 窗口 [max(0,x-r), min(w-1,x+r)] 的和，从 x=0 的 [0,r] 起步
-    double acc = 0.0;
-    uint hi0 = min((uint)r, w - 1);
-    for (uint k = 0; k <= hi0; ++k) acc += b0buf[base + k];
-    for (uint x = 0; x < w; ++x) {
-        uint lo = (x > (uint)r) ? x - (uint)r : 0u;
-        uint hi = min(x + (uint)r, w - 1);
-        b1buf[base + x] = (float)(acc / double(hi - lo + 1));
-        // 滑到 x+1：加入 x+r+1，移出 x-r
-        if (x + (uint)r + 1 < w) acc += b0buf[base + x + (uint)r + 1];
-        if (x >= (uint)r) acc -= b0buf[base + x - (uint)r];
-    }
+    float acc = 0.0;
+    for (uint k = lo; k <= hi; ++k) acc += b0buf[base + k];
+    b1buf[i] = acc / (float)(hi - lo + 1);
 }
-// 垂直盒滤：每个线程处理一整列，滑动窗口累加 O(H)。
-[numthreads(64, 1, 1)]
+// 垂直盒滤：读 u1 写 u0（与 box_h 的 u0→u1 配对，一趟往返回原平面）。
+[numthreads(256, 1, 1)]
 void box_v_main(uint3 tid : SV_DispatchThreadID) {
-    uint x = tid.x; if (x >= w) return;
+    uint i = PX_ID(tid);
+    if (i >= n) return;
+    uint x = i % w, y = i / w;
     int r = min((int)rad, (int)((min(w, h) - 1) / 2) - 1);
     r = max(r, 0);
-    double acc = 0.0;
-    uint hi0 = min((uint)r, h - 1);
-    for (uint k = 0; k <= hi0; ++k) acc += b1buf[k * w + x];
-    for (uint y = 0; y < h; ++y) {
-        uint lo = (y > (uint)r) ? y - (uint)r : 0u;
-        uint hi = min(y + (uint)r, h - 1);
-        b0buf[y * w + x] = (float)(acc / double(hi - lo + 1));
-        if (y + (uint)r + 1 < h) acc += b1buf[(y + (uint)r + 1) * w + x];
-        if (y >= (uint)r) acc -= b1buf[(y - (uint)r) * w + x];
-    }
+    uint lo = (y > (uint)r) ? y - (uint)r : 0u;
+    uint hi = min(y + (uint)r, h - 1);
+    float acc = 0.0;
+    for (uint k = lo; k <= hi; ++k) acc += b1buf[k * w + x];
+    b0buf[i] = acc / (float)(hi - lo + 1);
 }
 
 // 2x2 box 降采样：u0=源(w*h) → u1=目标((w/2)*(h/2))。w/h 为源尺寸。
 [numthreads(256, 1, 1)]
 void downsample2_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     uint dw = (w + 1u) / 2u, dh = (h + 1u) / 2u;
     if (i >= dw * dh) return;
     uint dx = i % dw, dy = i / dw;
@@ -129,7 +138,7 @@ void downsample2_main(uint3 tid : SV_DispatchThreadID) {
 // 双线性升采样：u0=源(sw*sh) → u1=目标(dw*dh)。uni: w=dw,h=dh,p0=sw,p1=sh
 [numthreads(256, 1, 1)]
 void upsample_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
+    uint i = PX_ID(tid);
     if (i >= w * h) return;
     uint x = i % w, y = i / w;
     float sw = p0, sh = p1;
@@ -147,7 +156,7 @@ void upsample_main(uint3 tid : SV_DispatchThreadID) {
 // 全部在降采样工作平面（w2×h2）上做，链尾升采样回全尺寸。
 // DRC_log: u0=H(亮度) → u1=log(max(H,eps))
 [numthreads(256,1,1)]
-void drc_log_main(uint3 tid:SV_DispatchThreadID){ uint i=tid.x; if(i>=n)return; b1buf[i]=log(max(b0buf[i],1e-4f)); }
+void drc_log_main(uint3 tid:SV_DispatchThreadID){ uint i=PX_ID(tid); if(i>=n)return; b1buf[i]=log(max(b0buf[i],1e-4f)); }
 
 // DRC_grad: u0=H → u1=|∇H|（central diff，边界 clamp）
 [numthreads(256,1,1)]
@@ -165,7 +174,7 @@ void drc_grad_main(uint3 tid:SV_DispatchThreadID){
 // DRC_fi: u0=grad, u1=局部平均grad(box blur结果) → u0=FI=pow((grad+noise)/(alpha*avg+eps), beta-1)
 [numthreads(256,1,1)]
 void drc_fi_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float g=b0buf[i], avg=b1buf[i];
     float a=max(p0*avg,1e-6f); // p0=alpha
     b0buf[i]=pow((g+p1)/a, p2); // p1=noise, p2=beta-1
@@ -199,7 +208,7 @@ void drc_div_main(uint3 tid:SV_DispatchThreadID){
 // DRC_jacobi: u0=U(cur),u1=div(F) → u2=U(next)=(neighbors - F)/4（Neumann 镜像边界）
 [numthreads(256,1,1)]
 void drc_jacobi_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     uint x=i%w, y=i/w;
     uint xl=(x==0?1:x-1), xr=(x+1==w?w-2:x+1);
     uint yu=(y==0?1:y-1), yd=(y+1==h?h-2:y+1);
@@ -208,10 +217,10 @@ void drc_jacobi_main(uint3 tid:SV_DispatchThreadID){
 
 // DRC_exp: u0=U → u0=exp(U)（写回同名，就地）
 [numthreads(256,1,1)]
-void drc_exp_main(uint3 tid:SV_DispatchThreadID){ uint i=tid.x; if(i>=n)return; b0buf[i]=exp(b0buf[i]); }
+void drc_exp_main(uint3 tid:SV_DispatchThreadID){ uint i=PX_ID(tid); if(i>=n)return; b0buf[i]=exp(b0buf[i]); }
 // 清零缓冲
 [numthreads(256,1,1)]
-void zero_main(uint3 tid:SV_DispatchThreadID){ uint i=tid.x; if(i>=n)return; b0buf[i]=0.0; }
+void zero_main(uint3 tid:SV_DispatchThreadID){ uint i=PX_ID(tid); if(i>=n)return; b0buf[i]=0.0; }
 
 // LogAuto 归约第一步：每 256 元素块算 (vmin,vmax,sum,cnt in [gmin,gmax])，写入 4 个数组
 // u0=Y平面, u1=vmin数组, u2=vmax数组, u3=sum数组(float), u4=cnt数组(float)
@@ -241,12 +250,12 @@ void logauto_sumcnt_block(uint3 tid:SV_DispatchThreadID){
 // 折半归约：u0=输入数组 → u1=输出（前一半），n=当前长度，每线程处理2个
 [numthreads(256,1,1)]
 void reduce_minmax(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     b1buf[i]=min(b0buf[i*2u],b0buf[i*2u+1u]);
 }
 [numthreads(256,1,1)]
 void reduce_sum(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     b1buf[i]=b0buf[i*2u]+b0buf[i*2u+1u];
 }
 
@@ -254,7 +263,7 @@ void reduce_sum(uint3 tid:SV_DispatchThreadID){
 // p0=scale, p1=offset, p2..p4=lum系数, p5=satcontrol
 [numthreads(256,1,1)]
 void drc_final_main(uint3 tid:SV_DispatchThreadID){
-    uint p=tid.x; if(p>=n)return; // n=像素数
+    uint p=PX_ID(tid); if(p>=n)return; // n=像素数
     float Y=max(b1buf[p],1e-4f);
     float L=max(b2buf[p],1e-4f);
     float l=max(L*(p0/Y),1e-4f);
@@ -280,7 +289,7 @@ void drc_final_main(uint3 tid:SV_DispatchThreadID){
 // posterize: Y2=clamp(log_norm(rgb),1e-5,128); Y=exp(round(log(Y2)*20)/20)
 [numthreads(256,1,1)]
 void logenc_posterize_main(uint3 tid:SV_DispatchThreadID){
-    uint p=tid.x; if(p>=n)return;
+    uint p=PX_ID(tid); if(p>=n)return;
     float r=b0buf[p*3u],g=b0buf[p*3u+1u],b=b0buf[p*3u+2u];
     float ar=abs(r),ag=abs(g),ab=abs(b);
     float d=ar*ar+ag*ag+ab*ab;
@@ -295,7 +304,7 @@ void logenc_posterize_main(uint3 tid:SV_DispatchThreadID){
 // f=apply(t)/t, f2=apply(t2)/t2, f=intp(blend,f,f2), rgb*=f
 [numthreads(256,1,1)]
 void logenc_blend_main(uint3 tid:SV_DispatchThreadID){
-    uint p=tid.x; if(p>=n)return;
+    uint p=PX_ID(tid); if(p>=n)return;
     float t=b2buf[p]; // Y 平滑场
     float r=b0buf[p*3u],g=b0buf[p*3u+1u],b=b0buf[p*3u+2u];
     float ar=abs(r),ag=abs(g),ab=abs(b);
@@ -315,7 +324,7 @@ void logenc_blend_main(uint3 tid:SV_DispatchThreadID){
 // 交错 RGB 盒滤模糊：u0=src(交错) → u1=dst(交错)。每线程一像素，3 通道，滑动窗口 rad=p0。
 [numthreads(256,1,1)]
 void usm_blur_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return; // n=像素数
+    uint i=PX_ID(tid); if(i>=n)return; // n=像素数
     uint x=i%w, y=i/w;
     int r=(int)p0;
     int iy=(int)y, ix=(int)x;
@@ -338,7 +347,7 @@ void usm_blur_main(uint3 tid:SV_DispatchThreadID){
 // u0=rgb(in/out), u1=local(box blur), p0=强度(amount→倍数), p1=阈值(0..1)
 [numthreads(256,1,1)]
 void drc_local_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return; // n=像素数
+    uint i=PX_ID(tid); if(i>=n)return; // n=像素数
     for(uint c=0;c<3u;++c){
         float orig=b0buf[i*3u+c], local=b1buf[i*3u+c];
         float diff=orig-local;
@@ -391,7 +400,7 @@ inline float2 pl_hsl2yuv(float h, float s){ return float2(s*sin(h), s*cos(h)); }
 // u0=rgb(0..1交错) → u1=L, u2=a, u3=b 平面
 [numthreads(256,1,1)]
 void rgb_to_lab_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float r=b0buf[i*3u]*65535.0f,g=b0buf[i*3u+1u]*65535.0f,b=b0buf[i*3u+2u]*65535.0f;
     float3 xyz=pl_rgbxyz(r,g,b);
     float x=xyz.x/0.9642f,y=xyz.y,z=xyz.z/0.8249f;
@@ -403,7 +412,7 @@ void rgb_to_lab_main(uint3 tid:SV_DispatchThreadID){
 // u1=L,u2=a,u3=b → u0=rgb(0..1交错)
 [numthreads(256,1,1)]
 void lab_to_rgb_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float LL=b1buf[i]/327.68f,aa=b2buf[i]/327.68f,bb=b3buf[i]/327.68f;
     float fy=LL/116.0f+16.0f/116.0f;
     float fx=0.002f*aa+fy, fz=fy-0.005f*bb;
@@ -417,14 +426,14 @@ void lab_to_rgb_main(uint3 tid:SV_DispatchThreadID){
 // YUV（0..1 域，行1=luminance）
 [numthreads(256,1,1)]
 void rgb_to_yuv_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float r=b0buf[i*3u],g=b0buf[i*3u+1u],b=b0buf[i*3u+2u];
     float Y=b4buf[3]*r+b4buf[4]*g+b4buf[5]*b;
     b1buf[i]=Y; b2buf[i]=Y-b; b3buf[i]=r-Y;
 }
 [numthreads(256,1,1)]
 void yuv_to_rgb_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float Y=b1buf[i],u=b2buf[i],v=b3buf[i];
     float b=Y-u,r=v+Y;
     float g=(Y-r*b4buf[3]-b*b4buf[5])/b4buf[4];
@@ -436,7 +445,7 @@ void yuv_to_rgb_main(uint3 tid:SV_DispatchThreadID){
 // 常量 p0=chroma
 [numthreads(256,1,1)]
 void lab_adjust_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float chroma=p0;
     float lv=b0buf[i];
     int li=(int)clamp(lv,0.0f,32767.0f);
@@ -466,7 +475,7 @@ inline float pl_tolin(float yy,float base){
 // prep: u0=yuv交错(n3,写回 h,s,Y)；u1=hueLUT,u2=satLUT,u3=litLUT(65536)；u4/u5/u6=mask_s/mask_l/mask_h(out)
 [numthreads(256,1,1)]
 void hsl_prep_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=(n/3u))return;
+    uint i=PX_ID(tid); if(i>=(n/3u))return;
     float Y=b0buf[i*3u],u=b0buf[i*3u+1u],v=b0buf[i*3u+2u];
     float2 hs=pl_yuv2hsl(u,v);
     float h=hs.x,s=hs.y;
@@ -480,7 +489,7 @@ void hsl_prep_main(uint3 tid:SV_DispatchThreadID){
 // apply: u0=交错(h,s,Y)；u1=mS,u2=mL,u3=mH（滤波后）；写回 u0=Y,u,v
 [numthreads(256,1,1)]
 void hsl_apply_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=(n/3u))return;
+    uint i=PX_ID(tid); if(i>=(n/3u))return;
     float h=b0buf[i*3u],s=b0buf[i*3u+1u],Y=b0buf[i*3u+2u];
     float ms=b1buf[i], ml=b2buf[i], mh=b3buf[i];
     float f=pl_tolin(ms,2.0f);
@@ -498,7 +507,7 @@ void hsl_apply_main(uint3 tid:SV_DispatchThreadID){
 // dark: u0=R,u1=G,u2=B,u3=dark(out)；p0/p1/p2=ambient。3x3 局部 min(r/amb)
 [numthreads(256,1,1)]
 void dehaze_dark_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     int x=(int)(i%w), y=(int)(i/w);
     float a0=max(p0,1e-4f),a1=max(p1,1e-4f),a2=max(p2,1e-4f); // ambient from constants
     float mn=1e9f;
@@ -512,7 +521,7 @@ void dehaze_dark_main(uint3 tid:SV_DispatchThreadID){
 // apply: u0=R,u1=G,u2=B(读写), u3=dark；p0=amb0,p1=amb1,p2=amb2,p3=omega(=0.85),p4=luminance
 [numthreads(256,1,1)]
 void dehaze_apply_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float R=b0buf[i],G=b1buf[i],B=b2buf[i];
     float dark=b3buf[i];
     float t=1.0f-p3*dark;
@@ -550,7 +559,7 @@ inline float pl_huelab2hsv2(float h){
 // chroma: u0=a,u1=b,u2=tmpa,u3=tmpb,u4=huecurve LUT(65536)；写 u5=fringe
 [numthreads(256,1,1)]
 void defringe_chroma_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float a=b0buf[i],b=b1buf[i],ta=b2buf[i],tb=b3buf[i];
     float chf=1.0f;
     float hue=atan2(b,a);
@@ -566,14 +575,14 @@ void defringe_chroma_main(uint3 tid:SV_DispatchThreadID){
 // threshfactor = 1/((thresh/33)²*chromave*5+chromave)，p2=thresh
 [numthreads(256,1,1)]
 void defringe_norm_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float f=b0buf[i];
     b1buf[i]=1.0f/(f+p0);
 }
 // window: u0=a,u1=b(原始只读),u2=fringe'(权重),u3=out a,u4=out b；p0=threshfactor,p1=halfwin
 [numthreads(256,1,1)]
 void defringe_window_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     int x=(int)(i%w), y=(int)(i/w);
     float wt0=b2buf[i]; // fringe' = 1/(chroma+chromave)
     float thr=p0;        // threshfactor
@@ -607,7 +616,7 @@ inline float pl_cdl(float vv, float sl, float off, float pw, float piv, float cm
 }
 [numthreads(256,1,1)]
 void cc_cdl_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float Y=b0buf[i],u=b1buf[i],v=b2buf[i];
     float sl0=b3buf[0],sl1=b3buf[1],sl2=b3buf[2];
     float of0=b3buf[3],of1=b3buf[4],of2=b3buf[5];
@@ -657,7 +666,7 @@ void cc_cdl_main(uint3 tid:SV_DispatchThreadID){
 // mark: u0=hpf(|L-lpf|), u1=impulse(out char-as-float)；p0=impthrDiv24
 [numthreads(256,1,1)]
 void impulse_mark_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     int x=(int)(i%w), y=(int)(i/w);
     float hpf=b0buf[i];
     float nb=0;
@@ -670,7 +679,7 @@ void impulse_mark_main(uint3 tid:SV_DispatchThreadID){
 // replace: u0=L,u1=A,u2=B(原始), u3=impulse标记；写 u4=L',u5=A',u6=B'（ping-pong）
 [numthreads(256,1,1)]
 void impulse_replace_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     int x=(int)(i%w), y=(int)(i/w);
     if(b3buf[i]<0.5f){ b4buf[i]=b0buf[i]; b5buf[i]=b1buf[i]; b6buf[i]=b2buf[i]; return; }
     float L=b0buf[i];
@@ -693,7 +702,7 @@ void impulse_replace_main(uint3 tid:SV_DispatchThreadID){
 //   op5: a/b(p1 保护)   op6: -a
 [numthreads(256,1,1)]
 void ew_bin_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float a=b0buf[i], b=b1buf[i];
     int op=(int)p0;
     float v;
@@ -711,7 +720,7 @@ void ew_bin_main(uint3 tid:SV_DispatchThreadID){
 // p0=nv(逐像素由 u1 提供则设 p0<0), p1=eps；u0=coeff, u1=nv(平面)
 [numthreads(256,1,1)]
 void ew_shrink_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float coeff=b0buf[i];
     float nv = p0<0.0 ? b1buf[i] : p0;
     float mag=coeff*coeff;
@@ -719,11 +728,47 @@ void ew_shrink_main(uint3 tid:SV_DispatchThreadID){
     float v=mag/(mag+nv*exp(-mag/(9.0f*nv))+p1);
     b2buf[i]=coeff*v;
 }
+// TextureBoost 的 mid 分支：ART 在 `isguided == false` 时走 gaussianBlur(sigma=fradius)。
+// **sigma=0.7 不是 δ**：gauss.cc 里 GAUSS_SKIP=0.25（小于它才不滤）、GAUSS_3X3_LIMIT=0.6
+// （小于它用固定 3×3），0.7 落在「真核」区间。曾经按「近似 δ」写成 copy，结果
+// mid ≡ L、(L-mid) 恒为 0，纹理整段失效（用户 2026-11-26 报「调了没有变化」）。
+// 可分离高斯，u0 源 → u2 目的（水平）、u2 源 → u1 目的（垂直）；p0 = sigma。
+inline float tb_gw(int k, float s) { return exp(-(float)(k*k) / (2.0f*s*s)); }
+[numthreads(256,1,1)]
+void tb_gauss_h_main(uint3 tid:SV_DispatchThreadID){
+    uint i=PX_ID(tid); if(i>=n)return;
+    uint x=i%w, y=i/w;
+    float s=max(p0,1e-3f);
+    int r=(int)ceil(3.0f*s); r=clamp(r,1,4);
+    float acc=b0buf[i], wsum=1.0f;
+    for(int k=1;k<=r;++k){
+        float wk=tb_gw(k,s);
+        int xl=max((int)x-k,0), xr=min((int)x+k,(int)w-1);
+        acc+=wk*(b0buf[y*w+xl]+b0buf[y*w+xr]);
+        wsum+=2.0f*wk;
+    }
+    b2buf[i]=acc/wsum;
+}
+[numthreads(256,1,1)]
+void tb_gauss_v_main(uint3 tid:SV_DispatchThreadID){
+    uint i=PX_ID(tid); if(i>=n)return;
+    uint x=i%w, y=i/w;
+    float s=max(p0,1e-3f);
+    int r=(int)ceil(3.0f*s); r=clamp(r,1,4);
+    float acc=b2buf[i], wsum=1.0f;
+    for(int k=1;k<=r;++k){
+        float wk=tb_gw(k,s);
+        int yl=max((int)y-k,0), yr=min((int)y+k,(int)h-1);
+        acc+=wk*(b2buf[yl*w+x]+b2buf[yr*w+x]);
+        wsum+=2.0f*wk;
+    }
+    b1buf[i]=acc/wsum;
+}
 // TextureBoost 合成：y = max(base + (y-mid)*s1 + (mid-base)*s2, minval) 再与旧 y 混合 blend
 // u0=y(读写), u1=mid, u2=base；p0=s1,p1=s2,p2=minval,p3=blend
 [numthreads(256,1,1)]
 void tb_compose_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float y=b0buf[i], mid=b1buf[i], base=b2buf[i];
     float nv=max(base+(y-mid)*p0+(mid-base)*p1, p2);
     b0buf[i]=nv*p3+y*(1.0f-p3);
@@ -734,7 +779,7 @@ inline uint pl_hash(uint x){ x^=x>>16; x*=2146121005u; x^=x>>15; x*=2221713035u;
 inline float pl_rand(uint seed){ return (float)(pl_hash(seed)&16777215u)/16777216.0f; }
 [numthreads(256,1,1)]
 void grain_noise_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return;
+    uint i=PX_ID(tid); if(i>=n)return;
     float a=b0buf[i];
     uint sd=(uint)p2+i*747796405u+2891336453u;
     float u1=max(pl_rand(sd),1e-6f), u2=pl_rand(sd+1u);
@@ -761,7 +806,7 @@ inline float pl_normn(float a, float b, int n){
 }
 [numthreads(256,1,1)]
 void pcv_apply_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return; // n=像素数
+    uint i=PX_ID(tid); if(i>=n)return; // n=像素数
     int x=(int)(i%w), y=(int)(i/w);
     float ex=b1buf[0],ey=b1buf[1],ew=b1buf[2],eh=b1buf[3];
     float oe_a=b1buf[4],oe_b=b1buf[5],oe1_a=b1buf[6],oe1_b=b1buf[7],oe2_a=b1buf[8],oe2_b=b1buf[9];
@@ -826,7 +871,7 @@ void drc_scale_final(uint3 tid:SV_DispatchThreadID){
 // drc_final 用 u5[0] 作为 scale（替代原 root const p0）
 [numthreads(256,1,1)]
 void drc_final_buf_main(uint3 tid:SV_DispatchThreadID){
-    uint p=tid.x; if(p>=n)return;
+    uint p=PX_ID(tid); if(p>=n)return;
     float Y=max(b1buf[p],1e-4f);
     float L=max(b2buf[p],1e-4f);
     float scale=b4buf[0];
@@ -843,7 +888,7 @@ void drc_final_buf_main(uint3 tid:SV_DispatchThreadID){
 
 [numthreads(256,1,1)]
 void usm_apply_main(uint3 tid:SV_DispatchThreadID){
-    uint i=tid.x; if(i>=n)return; // n = 像素数，每线程处理一个像素的 3 通道
+    uint i=PX_ID(tid); if(i>=n)return; // n = 像素数，每线程处理一个像素的 3 通道
     for(uint c=0;c<3u;++c){
         float orig=b0buf[i*3u+c], blur=b1buf[i*3u+c];
         b0buf[i*3u+c]=max(orig+p0*(orig-blur),0.0);
@@ -859,7 +904,7 @@ float3 lut3(uint ri, uint gi, uint bi) {
 }
 [numthreads(256, 1, 1)]
 void tone_curve_3dlut_main(uint3 tid : SV_DispatchThreadID) {
-    uint p = tid.x; if (p >= n) return;
+    uint p = PX_ID(tid); if (p >= n) return;
     float N1 = p1;
     float fr = clamp(b0buf[p*3u]   / p0 * N1, 0.0, N1);
     float fg = clamp(b0buf[p*3u+1u] / p0 * N1, 0.0, N1);
@@ -909,7 +954,7 @@ inline float lg_apply(float x, float gray, float shadows, float dr, float linbas
 // reg=0：m=log_norm(rgb)，f=apply(m)/m，rgb*=f
 [numthreads(256, 1, 1)]
 void log_enc_reg0_main(uint3 tid : SV_DispatchThreadID) {
-    uint p = tid.x; if (p >= n) return;
+    uint p = PX_ID(tid); if (p >= n) return;
     // 工作缓冲是 0..1（等价 C++ 的 plane/65535）。
     float r = b0buf[p*3u], g = b0buf[p*3u+1u], b = b0buf[p*3u+2u];
     // power_norm（对 0..1 域，与 C++ 对 plane/65535 同口径）
@@ -926,20 +971,20 @@ void log_enc_reg0_main(uint3 tid : SV_DispatchThreadID) {
 // xlin2log / xlog2lin（stage_ops.cpp:83-90），p0=base
 [numthreads(256, 1, 1)]
 void xlin2log_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float x = max(b0buf[i], 0.0);
     b1buf[i] = log(x * (p0 - 1.0) + 1.0) / log(p0);
 }
 [numthreads(256, 1, 1)]
 void xlog2lin_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float x = max(b0buf[i], 0.0);
     b1buf[i] = (pow(p0, x) - 1.0) / (p0 - 1.0);
 }
 // posterize：Y2=原值(b1), Y=exp2(round(log2(Y)*5)/5)(b2)
 [numthreads(256, 1, 1)]
 void posterize_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float y = b0buf[i];
     float l = clamp(log2(max(y, 1e-9)), -16.0, 6.0);
     float ll = round(l * 5.0) / 5.0;
@@ -951,7 +996,7 @@ void posterize_main(uint3 tid : SV_DispatchThreadID) {
 // op: 0=MUL(a*b→o) 1=DIVEPS(a/(b+eps)→o) 2=SUBMUL(c-a*b→o)
 [numthreads(256, 1, 1)]
 void elem_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float a = b0buf[i], b = b1buf[i], c = b2buf[i];
     uint op = (uint)p0;
     float r;
@@ -966,7 +1011,7 @@ void elem_main(uint3 tid : SV_DispatchThreadID) {
 // 交错 RGB(u0) → R(u1)/G(u2)/B(u3) 三平面。n=像素数。
 [numthreads(256, 1, 1)]
 void rgb_split_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     b1buf[i] = b0buf[i*3u];
     b2buf[i] = b0buf[i*3u+1u];
     b3buf[i] = b0buf[i*3u+2u];
@@ -974,7 +1019,7 @@ void rgb_split_main(uint3 tid : SV_DispatchThreadID) {
 // R(u1)/G(u2)/B(u3) 三平面 → 交错 RGB(u0)。n=像素数。
 [numthreads(256, 1, 1)]
 void rgb_merge_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     b0buf[i*3u]   = b1buf[i];
     b0buf[i*3u+1u] = b2buf[i];
     b0buf[i*3u+2u] = b3buf[i];
@@ -983,7 +1028,7 @@ void rgb_merge_main(uint3 tid : SV_DispatchThreadID) {
 // 用于 Denoise 亮度/色度混合。n=像素数。
 [numthreads(256, 1, 1)]
 void rgb_lerp_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float w = p0;
     b0buf[i*3u]   = b0buf[i*3u]  *(1.0-w) + b1buf[i*3u]  *w;
     b0buf[i*3u+1u] = b0buf[i*3u+1u]*(1.0-w) + b1buf[i*3u+1u]*w;
@@ -992,13 +1037,13 @@ void rgb_lerp_main(uint3 tid : SV_DispatchThreadID) {
 // 单平面亮度 lerp：out = u0*(1-p0) + u1*p0（写回 u0）。n=像素数。
 [numthreads(256, 1, 1)]
 void plane_lerp_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     b0buf[i] = b0buf[i]*(1.0-p0) + b1buf[i]*p0;
 }
 // 单平面标量乘：u0 *= p0。n=元素数。
 [numthreads(256, 1, 1)]
 void plane_scale_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     b0buf[i] = b0buf[i]*p0;
 }
 // 交错 RGB(u0) → 交错 Yuv(u0 写回)。Y=Rec2020 行1。n=像素数。供 HSL 均衡器用
@@ -1006,7 +1051,7 @@ void plane_scale_main(uint3 tid : SV_DispatchThreadID) {
 // M18 矩阵在 u1（b1buf），区别于分离平面版放在 u4。
 [numthreads(256, 1, 1)]
 void rgb_to_yuv_i_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float r=b0buf[i*3u], g=b0buf[i*3u+1u], b=b0buf[i*3u+2u];
     float Y=b1buf[3]*r+b1buf[4]*g+b1buf[5]*b;
     b0buf[i*3u]=Y; b0buf[i*3u+1u]=Y-b; b0buf[i*3u+2u]=r-Y;
@@ -1014,7 +1059,7 @@ void rgb_to_yuv_i_main(uint3 tid : SV_DispatchThreadID) {
 // 交错 Yuv(u0) → 交错 RGB(u0 写回)。n=像素数。M18 矩阵在 u1。
 [numthreads(256, 1, 1)]
 void yuv_i_to_rgb_main(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x; if (i >= n) return;
+    uint i = PX_ID(tid); if (i >= n) return;
     float Y=b0buf[i*3u], u=b0buf[i*3u+1u], v=b0buf[i*3u+2u];
     float b=Y-u, r=v+Y;
     float g=(Y-r*b1buf[3]-b*b1buf[5])/b1buf[4];
