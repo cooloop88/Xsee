@@ -27,6 +27,21 @@ pub fn size(path: &str) -> Option<(u32, u32)> {
 
 /// 解码结果：目标尺寸的紧凑 RGBA（已经过色调映射）。
 pub fn decode(path: &str, bw: u32, bh: u32) -> Option<Rgba> {
+    decode_inner(path, bw, bh, None)
+}
+
+/// 同 [`decode`]，但边解边交"上面已解完一段"的预览帧（下面留黑）。
+/// 只给**没有缓存档**的大图首屏用；最后返回的正片和 [`decode`] 完全一致。
+pub fn decode_emit(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(&Rgba)) -> Option<Rgba> {
+    decode_inner(path, bw, bh, Some(emit))
+}
+
+fn decode_inner(
+    path: &str,
+    bw: u32,
+    bh: u32,
+    mut emit: Option<&mut dyn FnMut(&Rgba)>,
+) -> Option<Rgba> {
     let data = std::fs::read(path).ok()?;
     let (head, mut p) = read_header_slice(&data)?;
     let (tw, th) = crate::dec::fit(head.w, head.h, bw, bh);
@@ -86,112 +101,253 @@ pub fn decode(path: &str, bw: u32, bh: u32) -> Option<Rgba> {
     let mut acc = vec![0f32; tuw * tuh * 3];
     let mut cnt = vec![0u32; tuw * tuh];
     let mut samp: Vec<f32> = Vec::with_capacity(wu / 64 + 1);
-    // 十几万像素以下分线程的开销比算的还贵，格子里那种小图就一条线做完。
-    let total_px: usize = groups.iter().map(|g| g.1.len() * wu).sum();
-    let nthreads = if total_px >= 2_000_000 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(32)
-            .min(groups.len().max(1))
-    } else {
-        1
-    };
 
+    // 不看图线：一次并行走完再统一色调映射（原有口径，最快）。
+    if emit.is_none() {
+        // 十几万像素以下分线程的开销比算的还贵，格子里那种小图就一条线做完。
+        let nthreads = pick_threads(&groups, wu, 2_000_000);
+        let hi = groups.last().map(|g| g.0).unwrap_or(0);
+        run_groups(
+            &data,
+            &starts,
+            wu,
+            tuw,
+            head.flip_x,
+            head.exposure,
+            &mut acc,
+            &mut cnt,
+            &groups,
+            0,
+            nthreads,
+            &mut samp,
+        );
+        divide_rows(&mut acc, &cnt, 0, hi, tuw);
+        let guide = guide_of(&mut samp);
+        let px = crate::job::tone_map(&acc, tuw * tuh, false, Some(guide));
+        return Some(Rgba { w: tw, h: th, px });
+    }
+
+    // 看图线：按目标行分段，段内并行。预览帧按 1600 长边出，和 1:1 的目标盒
+    // 大小无关（一帧只要几毫秒），全屏模式也能一边解一边长。
+    // 段数只是候选点，交不交看时间预算：交帧累计耗时不超过解码已用时的 20%。
+    let (pw0, ph0) = crate::dec::fit(head.w, head.h, 1600, 1600);
+    let (pw, ph) = if pw0 >= tw && ph0 >= th {
+        (tuw, tuh)
+    } else {
+        (pw0.max(1) as usize, ph0.max(1) as usize)
+    };
+    let steps = PROGRESS_STEPS.min(groups.len()).max(1);
+    let per = groups.len().div_ceil(steps).max(1);
+    let total_chunks = groups.len().div_ceil(per).max(1);
+    let t0 = std::time::Instant::now();
+    let mut spent = 0f64;
+    let mut prev = 0usize;
+    let mut last: Option<Rgba> = None;
+    for (ci, chunk) in groups.chunks(per).enumerate() {
+        let lo = chunk[0].0;
+        let hi = chunk[chunk.len() - 1].0;
+        let nthreads = pick_threads(chunk, wu, 1_000_000);
+        run_groups(
+            &data,
+            &starts,
+            wu,
+            tuw,
+            head.flip_x,
+            head.exposure,
+            &mut acc[lo * tuw * 3..(hi + 1) * tuw * 3],
+            &mut cnt[lo * tuw..(hi + 1) * tuw],
+            chunk,
+            lo,
+            nthreads,
+            &mut samp,
+        );
+        divide_rows(&mut acc, &cnt, prev, hi, tuw);
+        prev = hi + 1;
+        let is_last = ci + 1 == total_chunks;
+        // 最后一段一定得算（那是返回值）；中间的段按预算决定交不交
+        if !is_last && spent * 5.0 > t0.elapsed().as_secs_f64() {
+            continue;
+        }
+        let t = std::time::Instant::now();
+        if !is_last {
+            // 已解完的行在预览里占几行（向上取整）
+            let guide = guide_of(&mut samp);
+            let used = ((prev * ph).div_ceil(tuh)).min(ph).max(1);
+            let mut small = Vec::with_capacity(used * pw * 3);
+            for py in 0..used {
+                let ty = (py * tuh / ph).min(prev - 1);
+                for txi in 0..pw {
+                    let tx = txi * tuw / pw;
+                    let d = (ty * tuw + tx) * 3;
+                    small.push(acc[d]);
+                    small.push(acc[d + 1]);
+                    small.push(acc[d + 2]);
+                }
+            }
+            let part = crate::job::tone_map(&small, used * pw, false, Some(guide));
+            let mut canvas = vec![0u8; pw * ph * 4];
+            canvas[..used * pw * 4].copy_from_slice(&part);
+            if let Some(cb) = emit.as_deref_mut() {
+                cb(&Rgba {
+                    w: pw as u32,
+                    h: ph as u32,
+                    px: canvas,
+                });
+            }
+        }
+        spent += t.elapsed().as_secs_f64();
+        if is_last {
+            let guide = guide_of(&mut samp);
+            let n = prev * tuw;
+            let px = crate::job::tone_map(&acc[..n * 3], n, false, Some(guide));
+            let mut canvas = vec![0u8; tuw * tuh * 4];
+            canvas[..n * 4].copy_from_slice(&px);
+            last = Some(Rgba {
+                w: tw,
+                h: th,
+                px: canvas,
+            });
+        }
+    }
+    last
+}
+
+/// 渐进交帧的候选段数（真正段数由时间预算决定）。
+const PROGRESS_STEPS: usize = 24;
+
+/// 分段细了以后每段变小，门槛可以跟着降一点，保证每段仍然能并行；
+/// 一趟式路径仍用原来的 200 万门槛，避免小图多付线程开销。
+fn pick_threads(groups: &[(usize, Vec<usize>)], wu: usize, min_px: usize) -> usize {
+    let total_px: usize = groups.iter().map(|g| g.1.len() * wu).sum();
+    if total_px < min_px {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(32)
+        .min(groups.len().max(1))
+}
+
+/// 把 `groups` 里这些目标行解进 `acc/cnt`。`acc/cnt` 从第 `lo` 个目标行起切好传进来，
+/// 所以线程内写的行号要减 `lo`。
+#[allow(clippy::too_many_arguments)]
+fn run_groups(
+    data: &[u8],
+    starts: &[usize],
+    wu: usize,
+    tuw: usize,
+    flip_x: bool,
+    exposure: f32,
+    acc: &mut [f32],
+    cnt: &mut [u32],
+    groups: &[(usize, Vec<usize>)],
+    lo: usize,
+    nthreads: usize,
+    samp: &mut Vec<f32>,
+) {
     if nthreads <= 1 {
         let mut row = vec![0u8; wu * 4];
-        for (ty, ks) in &groups {
+        for (ty, ks) in groups {
             for &k in ks {
                 add_row(
-                    &data,
+                    data,
                     starts[k],
                     wu,
                     tuw,
-                    *ty,
-                    head.flip_x,
-                    head.exposure,
-                    &mut acc,
-                    &mut cnt,
+                    *ty - lo,
+                    flip_x,
+                    exposure,
+                    acc,
+                    cnt,
                     &mut row,
-                    &mut samp,
+                    samp,
                 );
             }
         }
-    } else {
-        // 按目标行切块：各块写的 acc/cnt 行互不重叠，切片借出去就没有共享写。
-        let per = groups.len().div_ceil(nthreads).max(1);
-        let mut acc_rest: &mut [f32] = &mut acc[..];
-        let mut cnt_rest: &mut [u32] = &mut cnt[..];
-        let mut cur = 0usize;
-        let mut parts = Vec::new();
-        for ch in groups.chunks(per) {
-            let lo = ch[0].0;
-            let hi = ch[ch.len() - 1].0;
-            let (_, r) = acc_rest.split_at_mut((lo - cur) * tuw * 3);
-            let (ap, r2) = r.split_at_mut((hi - lo + 1) * tuw * 3);
-            acc_rest = r2;
-            let (_, c) = cnt_rest.split_at_mut((lo - cur) * tuw);
-            let (cp, c2) = c.split_at_mut((hi - lo + 1) * tuw);
-            cnt_rest = c2;
-            parts.push((lo, ap, cp, ch));
-            cur = hi + 1;
-        }
-        let local: Vec<Vec<f32>> = std::thread::scope(|s| {
-            let data: &[u8] = &data;
-            let starts: &[usize] = &starts;
-            let hs: Vec<_> = parts
-                .into_iter()
-                .map(|(lo, ap, cp, ch)| {
-                    s.spawn(move || {
-                        let mut row = vec![0u8; wu * 4];
-                        let mut sp: Vec<f32> = Vec::with_capacity(wu / 64 + 1);
-                        for &(ty, ref ks) in ch {
-                            for &k in ks {
-                                add_row(
-                                    data,
-                                    starts[k],
-                                    wu,
-                                    tuw,
-                                    ty - lo,
-                                    head.flip_x,
-                                    head.exposure,
-                                    ap,
-                                    cp,
-                                    &mut row,
-                                    &mut sp,
-                                );
-                            }
+        return;
+    }
+    // 按目标行切块：各块写的 acc/cnt 行互不重叠，切片借出去就没有共享写。
+    let per = groups.len().div_ceil(nthreads).max(1);
+    let mut acc_rest: &mut [f32] = acc;
+    let mut cnt_rest: &mut [u32] = cnt;
+    let mut cur = lo;
+    let mut parts = Vec::new();
+    for ch in groups.chunks(per) {
+        let l = ch[0].0;
+        let h = ch[ch.len() - 1].0;
+        let (_, r) = acc_rest.split_at_mut((l - cur) * tuw * 3);
+        let (ap, r2) = r.split_at_mut((h - l + 1) * tuw * 3);
+        acc_rest = r2;
+        let (_, c) = cnt_rest.split_at_mut((l - cur) * tuw);
+        let (cp, c2) = c.split_at_mut((h - l + 1) * tuw);
+        cnt_rest = c2;
+        parts.push((l, ap, cp, ch));
+        cur = h + 1;
+    }
+    let local: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let hs: Vec<_> = parts
+            .into_iter()
+            .map(|(l, ap, cp, ch)| {
+                s.spawn(move || {
+                    let mut row = vec![0u8; wu * 4];
+                    let mut sp: Vec<f32> = Vec::with_capacity(wu / 64 + 1);
+                    for &(ty, ref ks) in ch {
+                        for &k in ks {
+                            add_row(
+                                data,
+                                starts[k],
+                                wu,
+                                tuw,
+                                ty - l,
+                                flip_x,
+                                exposure,
+                                ap,
+                                cp,
+                                &mut row,
+                                &mut sp,
+                            );
                         }
-                        sp
-                    })
+                    }
+                    sp
                 })
-                .collect();
-            hs.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        for mut v in local {
-            samp.append(&mut v);
+            })
+            .collect();
+        hs.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for mut v in local {
+        samp.append(&mut v);
+    }
+}
+
+/// 把第 `from..=to` 个目标行的累加值除以样本数（每行只除一次）。
+fn divide_rows(acc: &mut [f32], cnt: &[u32], from: usize, to: usize, tuw: usize) {
+    for y in from..=to {
+        for x in 0..tuw {
+            let i = (y * tuw + x) * 3;
+            let c = cnt[y * tuw + x].max(1) as f32;
+            acc[i] /= c;
+            acc[i + 1] /= c;
+            acc[i + 2] /= c;
         }
     }
-    for i in 0..acc.len() {
-        let c = cnt[i / 3].max(1) as f32;
-        acc[i] /= c;
-    }
+}
+
+fn guide_of(samp: &mut Vec<f32>) -> crate::job::ToneGuide {
     samp.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     let p50 = samp
         .get(samp.len() / 2)
         .or(samp.last())
         .copied()
         .unwrap_or(f32::INFINITY);
-    let guide = crate::job::ToneGuide {
+    crate::job::ToneGuide {
         p50,
         over1: if samp.is_empty() {
             0.0
         } else {
             samp.iter().filter(|&&v| v > 1.0).count() as f32 / samp.len() as f32
         },
-    };
-    let px = crate::job::tone_map(&acc, tuw * tuh, false, Some(guide));
-    Some(Rgba { w: tw, h: th, px })
+    }
 }
 
 /// 把一条扫描线解进第 ty 个目标行：整行按列分桶累加，顺带收曝光统计样本。

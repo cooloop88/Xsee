@@ -1066,6 +1066,10 @@ pub fn pre_mul_from_wb(wb: [f32; 4]) -> Option<[f32; 3]> {
 /// ART 的图像统计白平衡（rawimage.cc get_colorsCoeff 的 cam_mul==-1 分支）：
 /// 8×8 块采样，块内任一像素越过 [black+8, white-25] 就整块丢弃并扣计数；
 /// 每通道输出「像素数 / 像素值和」= 平均值的倒数。
+///
+/// 只服务 rawler 显影兜底链的调试打印，随 rawler 一起做成可选 feature；
+/// 主程序已无调用者，默认构建里这段不会编译。
+#[cfg(feature = "rawler")]
 pub fn stat_wb(raw: &rawler::rawimage::RawImage) -> Option<[f64; 4]> {
     use rawler::rawimage::{RawImageData, RawPhotometricInterpretation};
     let d = match &raw.data {
@@ -3428,11 +3432,14 @@ pub fn render(
     deconv_radius: f32,
     want: (u32, u32),
 ) -> Option<Vec<u8>> {
-    render_emit(path, cam, wb, sat_our, planes, w, h, pm, deconv_radius, want, &mut |_| {})
+    render_emit(path, cam, wb, sat_our, planes, w, h, pm, deconv_radius, want, None)
 }
 
-/// 同 [`render`]，但在「解码+白平衡+色彩链完成、锐化之前」把当前画面经 emit 吐出一版
-/// （全幅 BGRA，无锐化），供编辑窗口先贴屏；随后继续锐化出最终图。emit 调用一次。
+/// 同 [`render`]，但把**最终那一版**额外拷贝一份经 emit 交出去，供查看器先贴
+/// 低清帧（调用方缩到 1600 长边）再换全幅。emit 与返回值内容完全一致，只有
+/// 分辨率不同。早先它放在 Neutral 曲线之前，低清帧少了曲线，全解码时会先
+/// "灰一版"再换一版，观感像两张不同的图（2026-11-26 用户报）。
+/// 不需要低清帧的线传 None，省掉整幅拷贝。
 pub fn render_emit(
     path: &str,
     cam: &Cam,
@@ -3444,7 +3451,7 @@ pub fn render_emit(
     pm: Option<[f32; 4]>,
     _deconv_radius: f32,
     _want: (u32, u32),
-    emit: &mut dyn FnMut(Vec<u8>),
+    mut emit: Option<&mut dyn FnMut(u32, u32, Vec<u8>)>,
 ) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || planes.len() < w * h {
         return None;
@@ -3551,6 +3558,87 @@ pub fn render_emit(
         Some((curve_lut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, CatCtxPtr(ctx)))
     } else { None };
 
+    // 工作空间像素 → 套 Neutral 色调曲线。低清帧和正片共用这一份，保证换帧
+    // 色调一致（低清帧只是把同一套换算跑在 1600 长边的抽样上）。
+    let apply_neutral = |ws: &mut [f32], w: usize, _h: usize| {
+        let no_nlut = std::env::var_os("XSEE_ART_NO_NLUT").is_some();
+        if no_nlut {
+            if let Some((clut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, _ctx)) = &cpp {
+                ws.par_chunks_mut(w * 3).for_each(|row| {
+                    for x in 0..w {
+                        let mut rgb = [row[x * 3] * 65535.0, row[x * 3 + 1] * 65535.0, row[x * 3 + 2] * 65535.0];
+                        unsafe {
+                            artalgo_neutral(rgb.as_mut_ptr(), clut.as_ptr(), to_out.as_ptr(),
+                                to_work.as_ptr(), iws.as_ptr(), *rhue, *bhue, *yhue, *rrange, *brange, *yrange);
+                        }
+                        row[x * 3] = rgb[0] / 65535.0;
+                        row[x * 3 + 1] = rgb[1] / 65535.0;
+                        row[x * 3 + 2] = rgb[2] / 65535.0;
+                    }
+                });
+            } else if let Some(n) = &neutral {
+                ws.par_chunks_mut(w * 3).for_each(|row| {
+                    for x in 0..w {
+                        let (r, g, b) = n.apply_px(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
+                        row[x * 3] = r;
+                        row[x * 3 + 1] = g;
+                        row[x * 3 + 2] = b;
+                    }
+                });
+            }
+        } else {
+            let apply: Option<Box<dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync>> =
+                if let Some((clut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, _ctx)) = &cpp {
+                    // 只读指针进 Sync 闭包：与 CatCtxPtr 同款（数据生命周期
+                    // 覆盖整个 render 调用，内容构建后只读）。
+                    #[derive(Clone, Copy)]
+                    struct ReadOnlyPtrs(*const f32, *const f32, *const f32, *const f32);
+                    unsafe impl Sync for ReadOnlyPtrs {}
+                    let p = ReadOnlyPtrs(clut.as_ptr(), to_out.as_ptr(), to_work.as_ptr(), iws.as_ptr());
+                    let (rhue, bhue, yhue, rrange, brange, yrange) =
+                        (*rhue, *bhue, *yhue, *rrange, *brange, *yrange);
+                    Some(Box::new(move |r, g, b| {
+                        // edition 2024 闭包逐字段捕获：p.0 或解构模式都会把裸
+                        // 指针字段单独捕进闭包绕过 Sync 包装——先整体 move 一份
+                        // 再用，闭包捕获的才是 ReadOnlyPtrs 整体。
+                        let p = p;
+                        let mut rgb = [r * 65535.0, g * 65535.0, b * 65535.0];
+                        unsafe {
+                            artalgo_neutral(rgb.as_mut_ptr(), p.0, p.1, p.2, p.3,
+                                rhue, bhue, yhue, rrange, brange, yrange);
+                        }
+                        (rgb[0] / 65535.0, rgb[1] / 65535.0, rgb[2] / 65535.0)
+                    }))
+                } else {
+                neutral.as_ref().map(|n| {
+                    Box::new(move |r: f32, g: f32, b: f32| n.apply_px(r, g, b))
+                        as Box<dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync>
+                })
+            };
+            if let Some(apply) = apply {
+                let lut = neutral_lut_cached(curve_hash(&curve), &apply);
+                let lut = &lut;
+                ws.par_chunks_mut(w * 3).for_each(|row| {
+                    for x in 0..w {
+                        let (r, g, b) = (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
+                        // 域内走 LUT；域外（极端正曝光推到 >2）直算兜底，逐位一致。
+                        if r <= NEUTRAL_LUT_MAX && g <= NEUTRAL_LUT_MAX && b <= NEUTRAL_LUT_MAX {
+                            let (a, bb, c) = neutral_lut_apply(lut, r, g, b);
+                            row[x * 3] = a;
+                            row[x * 3 + 1] = bb;
+                            row[x * 3 + 2] = c;
+                        } else {
+                            let (a, bb, c) = apply(r, g, b);
+                            row[x * 3] = a;
+                            row[x * 3 + 1] = bb;
+                            row[x * 3 + 2] = c;
+                        }
+                    }
+                });
+            }
+        }
+    };
+
     // 把工作空间 ws 转成显示用 BGRA。快速帧（锐化前）和最终帧共用，保证两帧同一套色彩换算。
     let convert_ws_to_bgra = |ws: &[f32], w: usize, h: usize| -> Vec<u8> {
         let mut out = vec![0u8; w * h * 4];
@@ -3645,12 +3733,35 @@ pub fn render_emit(
     }
     art_mark!("stage01"); // 含 .arp [Exposure] 的 HLRecovery（高光重建，最可疑的热段）
 
-    // 渐进加载：此刻解码+白平衡+色彩链已完成、锐化还没跑。吐出一版无锐化的全幅图
-    // 供编辑窗口先贴屏（约 0.9s 出图），锐化在后台继续算，算完由最终返回值替换。
-    emit(convert_ws_to_bgra(&ws, w, h));
+    // 渐进加载：色彩链主体已走完，把画面抽样到 1600 长边、套上与正片完全相同的
+    // STAGE_2 / Neutral / STAGE_3，先交一版低清帧（约 0.9s 出图）。它与正片是
+    // 同一套换算，只有清晰度不同——不会出现"先灰一版再换一版"。
+    if emit.is_some() {
+        let (pw, ph) = crate::dec::fit(w as u32, h as u32, 1600, 1600);
+        let (pw, ph) = (pw.max(1) as usize, ph.max(1) as usize);
+        let mut small = vec![0f32; pw * ph * 3];
+        for y in 0..ph {
+            let sy = (y * h) / ph;
+            for x in 0..pw {
+                let sx = (x * w) / pw;
+                let o = (sy * w + sx) * 3;
+                let d = (y * pw + x) * 3;
+                small[d..d + 3].copy_from_slice(&ws[o..o + 3]);
+            }
+        }
+        if let Some(arp) = &stages_arp {
+            crate::art_stages::apply_stage2(arp, &mut small, pw, ph);
+        }
+        apply_neutral(&mut small, pw, ph);
+        if let Some(arp) = &stages_arp {
+            crate::art_stages::apply_stage3(arp, &mut small, pw, ph);
+        }
+        if let Some(e) = emit.as_deref_mut() {
+            e(pw as u32, ph as u32, convert_ws_to_bgra(&small, pw, ph));
+        }
+    }
 
     // ② 锐化：已从实时链路移除，放到后期编辑阶段（见 sharpen_gpu）。
-    // emit 的「无锐化快速帧」与最终返回值现在内容相同，保留 emit 以维持两段式贴屏节奏。
     art_mark!("锐化");
 
     // ART STAGE_2（improcfun.cc:675-690）：sharpening(上面已做) → impulsedenoise →
@@ -3664,82 +3775,7 @@ pub fn render_emit(
     // 逐像素 JzAzBz 全算 20MP≈0.45s，改 65³ 三线性 LUT（构建 ~10ms、插值
     // ~0.1s）。域 [0, 2]（CAT+曝光后实际值 ≤~1.1，超界钳到顶端——曲线顶端
     // 本来就是平台）。XSEE_ART_NO_NLUT=1 退回逐像素（对拍/排障用）。
-    let no_nlut = std::env::var_os("XSEE_ART_NO_NLUT").is_some();
-    if no_nlut {
-        if let Some((clut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, _ctx)) = &cpp {
-            ws.par_chunks_mut(w * 3).for_each(|row| {
-                for x in 0..w {
-                    let mut rgb = [row[x * 3] * 65535.0, row[x * 3 + 1] * 65535.0, row[x * 3 + 2] * 65535.0];
-                    unsafe {
-                        artalgo_neutral(rgb.as_mut_ptr(), clut.as_ptr(), to_out.as_ptr(),
-                            to_work.as_ptr(), iws.as_ptr(), *rhue, *bhue, *yhue, *rrange, *brange, *yrange);
-                    }
-                    row[x * 3] = rgb[0] / 65535.0;
-                    row[x * 3 + 1] = rgb[1] / 65535.0;
-                    row[x * 3 + 2] = rgb[2] / 65535.0;
-                }
-            });
-        } else if let Some(n) = &neutral {
-            ws.par_chunks_mut(w * 3).for_each(|row| {
-                for x in 0..w {
-                    let (r, g, b) = n.apply_px(row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
-                    row[x * 3] = r;
-                    row[x * 3 + 1] = g;
-                    row[x * 3 + 2] = b;
-                }
-            });
-        }
-    } else {
-            let apply: Option<Box<dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync>> =
-                if let Some((clut, to_out, to_work, iws, rhue, bhue, yhue, rrange, brange, yrange, _ctx)) = &cpp {
-                    // 只读指针进 Sync 闭包：与 CatCtxPtr 同款（数据生命周期
-                    // 覆盖整个 render 调用，内容构建后只读）。
-                    #[derive(Clone, Copy)]
-                    struct ReadOnlyPtrs(*const f32, *const f32, *const f32, *const f32);
-                    unsafe impl Sync for ReadOnlyPtrs {}
-                    let p = ReadOnlyPtrs(clut.as_ptr(), to_out.as_ptr(), to_work.as_ptr(), iws.as_ptr());
-                    let (rhue, bhue, yhue, rrange, brange, yrange) =
-                        (*rhue, *bhue, *yhue, *rrange, *brange, *yrange);
-                    Some(Box::new(move |r, g, b| {
-                        // edition 2024 闭包逐字段捕获：p.0 或解构模式都会把裸
-                        // 指针字段单独捕进闭包绕过 Sync 包装——先整体 move 一份
-                        // 再用，闭包捕获的才是 ReadOnlyPtrs 整体。
-                        let p = p;
-                        let mut rgb = [r * 65535.0, g * 65535.0, b * 65535.0];
-                        unsafe {
-                            artalgo_neutral(rgb.as_mut_ptr(), p.0, p.1, p.2, p.3,
-                                rhue, bhue, yhue, rrange, brange, yrange);
-                        }
-                        (rgb[0] / 65535.0, rgb[1] / 65535.0, rgb[2] / 65535.0)
-                    }))
-                } else {
-                neutral.as_ref().map(|n| {
-                    Box::new(move |r: f32, g: f32, b: f32| n.apply_px(r, g, b))
-                        as Box<dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync>
-                })
-            };
-        if let Some(apply) = apply {
-            let lut = neutral_lut_cached(curve_hash(&curve), &apply);
-            let lut = &lut;
-            ws.par_chunks_mut(w * 3).for_each(|row| {
-                for x in 0..w {
-                    let (r, g, b) = (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
-                    // 域内走 LUT；域外（极端正曝光推到 >2）直算兜底，逐位一致。
-                    if r <= NEUTRAL_LUT_MAX && g <= NEUTRAL_LUT_MAX && b <= NEUTRAL_LUT_MAX {
-                        let (a, bb, c) = neutral_lut_apply(lut, r, g, b);
-                        row[x * 3] = a;
-                        row[x * 3 + 1] = bb;
-                        row[x * 3 + 2] = c;
-                    } else {
-                        let (a, bb, c) = apply(r, g, b);
-                        row[x * 3] = a;
-                        row[x * 3 + 1] = bb;
-                        row[x * 3 + 2] = c;
-                    }
-                }
-            });
-        }
-    }
+    apply_neutral(&mut ws, w, h);
     art_mark!("Neutral");
     // ART STAGE_3（improcfun.cc:691-716）：toneCurve(上面已做) → rgbCurves →
     // labAdjustments → softLight → localContrast → B&W 等。由 .arp Enabled 门控，

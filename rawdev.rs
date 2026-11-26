@@ -4,7 +4,7 @@
 //! 和 WIC 出图同一条口径。相机没收录、档损坏、显影里撞上 todo!() 都返回 None，
 //! 调用方落回机内预览那条，观感和以前一样。
 
-use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
+use crate::x3f::Intermediate;
 
 /// 参照图（机内预览）够不够格拿来标定，长边门槛。
 ///
@@ -35,10 +35,10 @@ pub fn preview(path: &str) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(v) = preview_rawler(path) {
+        if let Some(v) = preview_libraw(path) {
             // 机内预览小得离谱的（长边不到 1024）再扫一遍字节：有的 DNG 里塞了
-            // 好几张内嵌图，rawler 按容器结构挑的可能不是最大那张，而扫字节取
-            // 面积最大的 JPEG 更接近"相机给的那张预览"。
+            // 好几张内嵌图，LibRaw 只取 unpack_thumb 选中的那张，可能不是最大那张，
+            // 而扫字节取面积最大的 JPEG 更接近"相机给的那张预览"。
             if v.0.max(v.1) >= 1024 {
                 return Some(v);
             }
@@ -84,11 +84,13 @@ fn rgba_bgra(img: image::RgbaImage) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, bgra))
 }
 
-fn preview_rawler(path: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let src = rawler::rawsource::RawSource::new(std::path::Path::new(path)).ok()?;
-    let d = rawler::get_decoder(&src).ok()?;
-    let p = rawler::decoders::RawDecodeParams::default();
-    rgba_bgra(d.preview_image(&src, &p).ok()??.into_rgba8())
+/// 接管 rawler：LibRaw 选中的那张内嵌缩略图 → BGRA。
+///
+/// 实测 62 档 thumb 覆盖 59 档，缺的 3 档是 CRW/GPR（rawler 也没有）+ X3F
+/// （由 crate::x3f 自写模块在 preview 入口提前接管）。MI 8 那种只有 672×378
+/// 缩略图、无预览段的档，LibRaw unpack_thumb 也能取到（JPG 55000 字节）。
+fn preview_libraw(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    crate::libraw::thumb_bgra(path)
 }
 
 /// 对齐影调用的参照图：优先机内预览，没有预览段再退到 rawler 的缩略图。
@@ -157,17 +159,11 @@ fn save_reference(path: &str, v: &(u32, u32, Vec<u8>)) {
 }
 
 fn reference_uncached(path: &str) -> Option<(u32, u32, Vec<u8>)> {
-    if let Some(v) = preview(path) {
-        return Some(v);
-    }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let src = rawler::rawsource::RawSource::new(std::path::Path::new(path)).ok()?;
-        let d = rawler::get_decoder(&src).ok()?;
-        let p = rawler::decoders::RawDecodeParams::default();
-        rgba_bgra(d.thumbnail_image(&src, &p).ok()??.into_rgba8())
-    }))
-    .ok()
-    .flatten()
+    // preview() 内部已含「LibRaw thumb → 扫字节最大 JPEG」两条互补路径；
+    // 实测 62 档里所有 rawler thumbnail_image 能取到的档，LibRaw thumb 同样
+    // 取到（含 MI 8 的 672×378、Leica M8 的 320×240 BMP、3FR/IIQ/DCR 等），
+    // 原 rawler::thumbnail_image 兜底已冗余，删掉即可让 rawler 从预览链彻底退出。
+    preview(path)
 }
 
 /// RAW 显影后的真实尺寸，**不用真显影**。
@@ -228,21 +224,14 @@ fn measure(path: &str) -> Option<(u32, u32, u16)> {
         let (w, h) = crate::x3f::size(path)?;
         return Some((w, h, 1));
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let raw = rawler::decode_file(path).ok()?;
-        let (w, h) = raw
-            .crop_area
-            .as_ref()
-            .or(raw.active_area.as_ref())
-            .map(|a| (a.d.w as u32, a.d.h as u32))
-            .unwrap_or((raw.width as u32, raw.height as u32));
-        if w == 0 || h == 0 || w > 60_000 || h > 60_000 {
-            return None;
-        }
-        Some((w, h, raw.orientation.to_u16()))
-    }))
-    .ok()
-    .flatten()
+    // 接管 rawler::decode_file：尺寸取 crop 后宽高（sizes.width/height，
+    // 等价原 crop_area/active_area），方向取 EXIF 1~8。
+    // 只解 header（open_file），不做去马赛克，比 rawler 整档 decode 快得多。
+    let (w, h) = crate::libraw::dims(path)?;
+    if w > 60_000 || h > 60_000 {
+        return None;
+    }
+    Some((w, h, crate::libraw::orientation(path)))
 }
 
 /// 尺寸/方向缓存：路径 → (大小, 修改时间, 宽, 高, 方向)。RAW 解一次要 5~300ms，
@@ -273,16 +262,27 @@ pub fn develop_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 /// 1.8 倍以上，PPG 插出来的那些超奈奎斯特细节留不住，而合桶这一步顺手把
 /// 噪声平均掉 4 份，后面降噪也轻。22MP 的 CR2 实测显影 265ms → 135ms。
 pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
-    develop_bgra_core_emit(path, want, &mut |_, _, _| {})
+    develop_core(path, want, None)
 }
 
-/// 同 [`develop_bgra_core`]，但在「解码+色彩链完成、锐化之前」经 emit 吐出一版全幅 BGRA
-/// （无锐化），供编辑窗口先贴屏；emit 签名为 (w, h, bgra)。emit 仅在走 LibRaw 主线时触发一次。
+/// 同 [`develop_bgra_core`]，额外在色彩链**完全走完后**经 emit 交一版全幅 BGRA
+/// （与返回值同一份像素，调用方自己缩），供查看器先贴低清帧再换全幅。
+/// emit 仅在走 LibRaw 主线时触发一次。
 pub fn develop_bgra_core_emit(
     path: &str,
     want: (u32, u32),
     emit: &mut dyn FnMut(u32, u32, Vec<u8>),
 ) -> Option<(u32, u32, Vec<u8>)> {
+    develop_core(path, want, Some(emit))
+}
+
+fn develop_core(
+    path: &str,
+    want: (u32, u32),
+    mut emit: Option<&mut dyn FnMut(u32, u32, Vec<u8>)>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    // 不需要低清帧的线（缩略图/编辑）不传 emit，末尾那一次整幅拷贝也一并省掉。
+    let want_emit = emit.is_some();
     // 固定镜头机畸变校正参数：闭包内 decode 后填充，出口处应用（见末尾）。
     let mut distortion: Option<crate::lens::DistMode> = None;
     // rawler 里有 todo!()/panic!() 的角落（冷门格式、没见过的 CFA）：
@@ -304,8 +304,9 @@ pub fn develop_bgra_core_emit(
             // 后面 align_look 的 ±96 限幅根本压不回来。固定 0..1。
             return intermediate_to_bgra(inter, path, false, Some((0.0, 1.0)), None);
         }
-        // 路线 A（默认主线）：LibRaw 解码 + ART rcd 去马赛克 + ART 色彩链（完全照搬 ART）。
-        // rawler 降为备选：设 XSEE_USE_RAWLER 强制回退，或 LibRaw 两档都失败时才用。
+        // 唯一显影主线：LibRaw 解码 + ART rcd 去马赛克 + ART 色彩链（完全照搬 ART），
+        // 两档都失败就返回 None。rawler 兜底链已按用户决定移除（不再需要安全网）。
+        // XSEE_USE_RAWLER 保留为"禁止显影"的调试开关：设了即直接返回 None。
         if std::env::var_os("XSEE_USE_RAWLER").is_none() {
             let (make, model) = crate::libraw::make_model(path);
             // 先按机型取畸变模式，供下面两条 LibRaw 出图路径共用。
@@ -336,12 +337,21 @@ pub fn develop_bgra_core_emit(
             if let Ok((planes, w, h, wb, rgb_cam, cmatrix, pm, deconv_radius)) = crate::libraw::develop_planes(path) {
                 let t_decode = t_raw.elapsed();
                 let sat = [1.0f32, 1.0, 1.0];
-                let mut emit_fast = |bgra: Vec<u8>| emit(w as u32, h as u32, bgra);
+                let mut emit_fast = |ew: u32, eh: u32, bgra: Vec<u8>| {
+                    if let Some(e) = emit.as_deref_mut() {
+                        e(ew, eh, bgra);
+                    }
+                };
+                let emit_arg: Option<&mut dyn FnMut(u32, u32, Vec<u8>)> = if want_emit {
+                    Some(&mut emit_fast as &mut dyn FnMut(u32, u32, Vec<u8>))
+                } else {
+                    None
+                };
                 let bgra = if let Some(cam) = crate::art::cam_for(&make, &model) {
-                    crate::art::render_emit(path, cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, &mut emit_fast)
+                    crate::art::render_emit(path, cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, emit_arg)
                 } else {
                     let dyn_cam = crate::art::cam_from_libraw(&rgb_cam, &cmatrix);
-                    crate::art::render_emit(path, &dyn_cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, &mut emit_fast)
+                    crate::art::render_emit(path, &dyn_cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, emit_arg)
                 };
                 if std::env::var_os("XSEE_RAW_TIME").is_some() {
                     eprintln!(
@@ -362,177 +372,7 @@ pub fn develop_bgra_core_emit(
                 return Some(apply_libraw_dist(w, h, bgra));
             }
         }
-        let raw = match rawler::decode_file(path) {
-            Ok(r) => r,
-            Err(e) => {
-                if std::env::var_os("XSEE_ART_DEBUG").is_some() {
-                    eprintln!("decode_file failed: {e:?}");
-                }
-                return None;
-            }
-        };
-        // 四色（RGBE）传感器：rawler 的四色转换没有相机自己的白平衡，亮部会被
-        // 拉成霓虹绿（Sony DSC-F828 的 SRF 就是这样）。这类机型最后要拿机内预览
-        // 把色相收回来，见 chroma_from_preview。
-        // 固定镜头机的畸变校正（LensFun ptlens）：从 EXIF 读焦距 + 按机型取系数表。
-        if std::env::var_os("XSEE_NO_DISTORT").is_none() {
-            // Sony/Fuji 用 EXIF MakerNote 曲线（ART lensexif.cc 同款），优先于 lensfun ptlens。
-            if let Some(sd) = crate::lens::sony_distortion(&raw.clean_model) {
-                distortion = Some(crate::lens::DistMode::Sony(sd));
-            } else if let Some(fd) = crate::lens::fuji_distortion(&raw.clean_model) {
-                distortion = Some(crate::lens::DistMode::Fuji(fd));
-            } else {
-                let focal = crate::lens::read_focal(path);
-                distortion = crate::lens::distortion_params(&raw.clean_make, &raw.clean_model)
-                    .and_then(|(tbl, sensor_w)| focal.map(|f| (tbl, sensor_w, f)))
-                    .or_else(|| focal.and_then(|f|
-                        crate::lens::distortion_params_interchangeable(&raw.clean_make, &raw.clean_model, f)
-                            .map(|(tbl, sensor_w)| (tbl, sensor_w, f))))
-                    .map(|(tbl, sw, f)| crate::lens::DistMode::PtLens(tbl, sw, f));
-            }
-        }
-        let apply_distortion = move |w: u32, h: u32, bgra: Vec<u8>| -> (u32, u32, Vec<u8>) {
-            match distortion {
-                Some(crate::lens::DistMode::Sony(sd)) => {
-                    let out = crate::lens::undistort_sony_bgra(w as usize, h as usize, &bgra, sd, sd.fill);
-                    (w, h, out)
-                }
-                Some(crate::lens::DistMode::Fuji(fd)) => {
-                    let out = crate::lens::undistort_fuji_bgra(w as usize, h as usize, &bgra, fd);
-                    (w, h, out)
-                }
-                Some(crate::lens::DistMode::PtLens(tbl, sensor_w, focal)) => {
-                    let out = crate::lens::undistort_bgra(w as usize, h as usize, &bgra, tbl, focal, sensor_w, 1.06);
-                    (w, h, out)
-                }
-                None => (w, h, bgra),
-            }
-        };
-        let four = matches!(
-            &raw.photometric,
-            rawler::rawimage::RawPhotometricInterpretation::Cfa(c) if c.colors.plane_count() == 4
-        );
-        // 半尺寸只在**两轴都确实要缩小一半以上**时才用。判据吃的是 `fit` 算出来的
-        // 真实出图尺寸（不是盒子本身）：盒子的长边比往往用不满，按盒子判会把
-        // 一堆本该走合桶的档误判成全幅（D700 那张竖图就是）。
-        let (cw, ch) = raw
-            .crop_area
-            .as_ref()
-            .or(raw.active_area.as_ref())
-            .map(|a| (a.d.w as u32, a.d.h as u32))
-            .unwrap_or((raw.width as u32, raw.height as u32));
-        let want = if want.0 > 0 && want.1 > 0 { want } else { (cw, ch) };
-        let (tw, th) = crate::dec::fit(cw, ch, want.0, want.1);
-        // **只有 Bayer 能合桶**：X-Trans 的 2×2 块里有一大半缺一个颜色
-        // （三绿一红 / 三绿一蓝），合出来是品红脸，见 rawler develop.rs 的注释。
-        // 四色传感器本来就走另一支（`unique_colors() == 4`），这里一并挡掉。
-        let bayer = matches!(
-            &raw.photometric,
-            rawler::rawimage::RawPhotometricInterpretation::Cfa(c)
-                if c.sensor == rawler::imgop::sensor::SensorType::Bayer && c.colors.plane_count() == 3
-        );
-        let half = bayer && tw.saturating_mul(2) <= cw && th.saturating_mul(2) <= ch;
-        // Adobe DCP 显影：有这台相机的标定文件就走它（PS/Camera Raw 同源数据）。
-        // 这是**按机型固定**的流程，不逐图自适应——这条链上不做 auto_levels
-        // 分位拉伸、不做对齐机内预览的 CDF/3D LUT，见 intermediate_to_bgra。
-        // sRAW（LinearRaw，解码端已去马赛克）在白电平整回后同样走 DCP：
-        // 之前比旧链暗 15~30 级的根因是 cr2.rs 里三通道白电平被统一 >>8 削顶
-        // （见交接报告第 5 节），已按 ColorData 系数逐通道归回。
-        let linear_raw = matches!(
-            &raw.photometric,
-            rawler::rawimage::RawPhotometricInterpretation::LinearRaw
-        );
-        // ART 查看链：机型常量命中且 as-shot 白平衡有效时优先走它
-        // （观感基准就是 ART 默认档，ART 自己不做简单 rgb scaling，
-        // 白平衡全在 apply_cat 里，见 art.rs ArtPipe）。
-        let art_hit = crate::art::cam_for(&raw.clean_make, &raw.clean_model)
-            .filter(|_| {
-                let w = raw.wb_coeffs;
-                w[0] > 0.0 && w[1] > 0.0 && w[2] > 0.0 && w[0].is_finite() && w[2].is_finite()
-            })
-            .map(|c| {
-                // planes 的逐通道 (white-black)：rawler 的白电平可能与 ART
-                // camconst 不同（5D3: 15321 vs 16362），ArtPipe 用它把
-                // planes 重标定回 ART 的 65535 域。
-                let linear_raw = matches!(
-                    &raw.photometric,
-                    rawler::rawimage::RawPhotometricInterpretation::LinearRaw
-                );
-                let sat_our = if linear_raw {
-                    let wv = raw.whitelevel.as_vec();
-                    let bv = raw.blacklevel.as_vec();
-                    let at = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(v[0]);
-                    [
-                        at(&wv, 0) - at(&bv, 0),
-                        at(&wv, 1) - at(&bv, 1),
-                        at(&wv, 2) - at(&bv, 2),
-                    ]
-                } else {
-                    let wv = raw.whitelevel.as_bayer_array();
-                    let bv = raw.blacklevel.as_bayer_array();
-                    [
-                        wv[0] - bv[0],
-                        (wv[1] - bv[1] + wv[2] - bv[2]) * 0.5,
-                        wv[3] - bv[3],
-                    ]
-                };
-                if sat_our.iter().any(|v| !(*v > 0.0)) {
-                    return None;
-                }
-                Some((c, [raw.wb_coeffs[0], raw.wb_coeffs[1], raw.wb_coeffs[2]], sat_our))
-            })
-            .flatten();
-        if std::env::var_os("XSEE_ART_DEBUG").is_some() {
-            let mx = match &raw.data {
-                rawler::rawimage::RawImageData::Integer(v) => v.iter().copied().max().unwrap_or(0) as f32,
-                rawler::rawimage::RawImageData::Float(v) => v.iter().copied().fold(0.0f32, f32::max),
-            };
-            eprintln!(
-                "art: {} {} wb={:?} black={:?} white={:?} max={}",
-                raw.clean_make, raw.clean_model, raw.wb_coeffs, raw.blacklevel, raw.whitelevel, mx
-            );
-            if let Some(s) = crate::art::stat_wb(&raw) {
-                eprintln!("art stat pre_mul={:?}", s);
-            }
-        }
-        let dcp_ready = if art_hit.is_none() && (bayer || linear_raw) {
-            crate::dcp::Dcp::for_model(&raw.clean_make, &raw.clean_model).and_then(|d| d.prepare(raw.wb_coeffs))
-        } else {
-            None
-        };
-        // 不带 SRgb：要在线性域先定黑白点，再自己套 gamma。
-        let demo = if half {
-            ProcessingStep::DemosaicHalf
-        } else {
-            ProcessingStep::Demosaic
-        };
-        let mut steps = vec![
-            ProcessingStep::Rescale,
-            demo,
-            ProcessingStep::FujiRotate,
-            ProcessingStep::CropActiveArea,
-        ];
-        if dcp_ready.is_none() && art_hit.is_none() {
-            // DCP 链自己吃未白平衡的相机 RGB；旧链才要 rawler 的白平衡+校色。
-            steps.push(ProcessingStep::WhiteBalance);
-            steps.push(ProcessingStep::Calibrate);
-        }
-        steps.push(ProcessingStep::CropDefault);
-        let inter = RawDevelop::new_with(&steps).develop_intermediate_owned(raw).ok()?;
-        if let Some((cam, wb, sat_our)) = art_hit {
-            if let Intermediate::ThreeColor(px) = &inter {
-                if let Some(bgra) =
-                    crate::art::render(path, cam, wb, sat_our, &px.data, px.width, px.height, None, 0.0, want)
-                {
-                    dcp_mark(path, true);
-                    art_mark(path, true);
-                    let (w, h, bgra) = apply_distortion(px.width as u32, px.height as u32, bgra);
-                    return Some((w, h, bgra));
-                }
-            }
-        }
-        intermediate_to_bgra(inter, path, four, None, dcp_ready.as_ref())
-            .map(|(w, h, bgra)| apply_distortion(w, h, bgra))
+        None
     }))
     .unwrap_or(None)
 }
@@ -546,17 +386,9 @@ fn intermediate_to_bgra(
     fixed_levels: Option<(f32, f32)>,
     dcp: Option<&crate::dcp::Ready>,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    // **直接吃 `Color2D::data`（本来就是交错的 [f32;3]）**：`flatten()` 会把
-    // 24MP×3 通道再拷一份 288MB，实测白花 80ms。单色也只是就地展开成三元组。
-    let (w, h, mut planes): (usize, usize, Vec<[f32; 3]>) = match inter {
-        Intermediate::ThreeColor(px) => (px.width, px.height, px.data),
-        Intermediate::Monochrome(px) => (
-            px.width,
-            px.height,
-            px.data.iter().map(|g| [*g, *g, *g]).collect(),
-        ),
-        Intermediate::FourColor(_) => return None,
-    };
+    // 直接吃交错的 [f32;3]（X3F 真解码的输出格式）：`flatten()` 会把
+    // 24MP×3 通道再拷一份 288MB，实测白花 80ms。
+    let Intermediate { width: w, height: h, data: mut planes } = inter;
     if w == 0 || h == 0 || w > 60_000 || h > 60_000 {
         return None;
     }
@@ -1835,7 +1667,7 @@ fn corr(a: &[f32; 256], b: &[f32; 256]) -> f32 {
 #[cfg(test)]
 fn tone(v: f32, black: f32, span: f32) -> u8 {
     let lin = ((v - black) / span).clamp(0.0, 1.0);
-    (rawler::imgop::srgb::srgb_apply_gamma(lin) * 255.0 + 0.5) as u8
+    (crate::dcp::srgb_apply_gamma(lin) * 255.0 + 0.5) as u8
 }
 
 /// 色调 LUT 的档数。4096 档（16KB）已经让**每档的 8 位输出误差 < 0.5 级**：
@@ -1857,7 +1689,7 @@ fn tone_lut() -> Vec<u8> {
     (0..TONE_LUT_N)
         .map(|i| {
             let lin = i as f32 / (TONE_LUT_N - 1) as f32;
-            (rawler::imgop::srgb::srgb_apply_gamma(lin) * 255.0 + 0.5) as u8
+            (crate::dcp::srgb_apply_gamma(lin) * 255.0 + 0.5) as u8
         })
         .collect()
 }

@@ -72,6 +72,9 @@ serde_json = "1.0"
 # 认的格式是这七种起步，avif/exr/tga 等默认格式段也要保留（用户点名要支持）——
 # 不关 default，多链的解码器是格式支持不是肥肉。其余格式（heic/psd/raw）走 WIC/自写解码。
 image = { version = "0.25.10", features = ["png", "jpeg", "bmp", "gif", "tiff", "ico", "webp"] }
+# PNG 流式解码：image 库只给整幅 decode，慢图要边解边 emit 就得自己驱动 png::Reader
+# （next_row）。版本跟 image 的间接依赖一致（已在 Cargo.lock），fdeflate 后端由它带进来。
+png = "0.18.1"
 # EXR 按块直接累加到目标盒：要自己驱动 exr 的分块 reader。image 也用它，
 # 版本跟着 image 走（已在 Cargo.lock）。默认 feature 带 rayon，解压仍多线程。
 exr = "1.74.2"
@@ -135,7 +138,14 @@ jpeg-encoder = "0.7.0"
 #   3. develop.rs 拆出 `develop_intermediate_owned`，省掉整幅 RawImage 克隆。
 #   4. imgop/mod.rs `convert_to_f32_unscaled`、pixarray.rs `Color2D::crop` 改并行。
 #   5. imgop/develop.rs 的 `neutral_wb`（档里没 WB 时的兜底，防 NaN 显影成黑）—— 上游没有。
-rawler = { path = "vendor/rawler" }
+# 可选：主程序显影/预览/尺寸/方向已全部由 LibRaw + 自写 X3F/GPR 接管，
+# 只有 verify/rawcmp/linprobe 三个开发期探针还需要它做像素级对照。
+# 默认关闭 → 主 exe 不再链接这 30 个解码器；探针用 --features rawler 编译。
+rawler = { path = "vendor/rawler", optional = true }
+
+[features]
+default = []
+rawler = ["dep:rawler"]
 
 # GoPro GPR 的 VC-5 压缩块只有官方参考解码器能解（Apache-2.0 / MIT 双许可）。
 # C 源码 vendor 在 third_party/gpr_vc5，build.rs 用 cc 离线编成静态库。
@@ -152,20 +162,8 @@ name = "xsee_glass"
 path = "bin/browse.rs"
 
 [[bin]]
-name = "memprobe"
-path = "bin/memprobe.rs"
-
-[[bin]]
-name = "tbcheck"
-path = "bin/tbcheck.rs"
-
-[[bin]]
 name = "uiact"
 path = "bin/uiact.rs"
-
-[[bin]]
-name = "edtest"
-path = "bin/edtest.rs"
 
 [[bin]]
 name = "tm"
@@ -186,6 +184,7 @@ path = "bin/cprobe.rs"
 [[bin]]
 name = "verify"
 path = "bin/verify.rs"
+required-features = ["rawler"]
 
 [[bin]]
 name = "exsort"
@@ -237,6 +236,7 @@ path = "bin/mkglyphs.rs"
 [[bin]]
 name = "rawcmp"
 path = "bin/rawcmp.rs"
+required-features = ["rawler"]
 
 [[bin]]
 name = "probe_art"
@@ -245,6 +245,7 @@ path = "bin/probe_art.rs"
 [[bin]]
 name = "linprobe"
 path = "bin/linprobe.rs"
+required-features = ["rawler"]
 
 [[bin]]
 name = "undistort"
@@ -279,11 +280,6 @@ path = "bin/rawbench.rs"
 [[bin]]
 name = "gpu_oracle"
 path = "bin/gpu_oracle.rs"
-
-[[bin]]
-name = "display_probe"
-path = "bin/display_probe.rs"
-
 
 # 横评画幅对齐探针：不同家输出尺寸不同时 SAD 搜索像素偏移
 [[bin]]

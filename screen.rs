@@ -41,6 +41,11 @@ pub fn floats(path: &str) -> bool {
     matches!(ext_lower(path).as_str(), "hdr" | "pic" | "exr")
 }
 
+/// 屏幕档只对这两种浮点图开放。
+fn float_cache(path: &str) -> bool {
+    matches!(ext_lower(path).as_str(), "hdr" | "exr")
+}
+
 /// 屏幕档缓存总开关。**暂时关着**：双击查看一律真解码原图（RAW 就是重新显影），
 /// 不读也不写盘上那份已经把影调烘死的成品 JPEG。代码全部保留，改回 true 即恢复。
 ///
@@ -52,6 +57,11 @@ const TIER_CACHE: bool = false;
 /// 真解码开着时显影要几百毫秒起，和 PSD/TIFF 同样值得存一份。
 /// RAW 以前从没存过屏幕档，开关换挡不存在新旧口径混缓存。
 pub fn wants(path: &str, nw: u32, nh: u32) -> bool {
+    // .hdr / .exr 不受下面总开关约束：解码要把整份文件读进来做色调映射，
+    // 存一份屏幕档后第二次起直接贴，也不用再渐进。其余浮点格式仍按总开关。
+    if float_cache(path) {
+        return true;
+    }
     if !TIER_CACHE {
         return false;
     }
@@ -60,11 +70,6 @@ pub fn wants(path: &str, nw: u32, nh: u32) -> bool {
     }
     if crate::preview::is_raw(path) {
         return crate::job::raw_dev_on();
-    }
-    // 浮点环境图不管多大都要整份读进来做色调映射，不设尺寸门槛：
-    // 2K 的 hdr 也存，翻第二遍就是 25 毫秒。
-    if floats(path) {
-        return true;
     }
     let pix = nw as u64 * nh as u64;
     (slow_ext(path) && pix >= MIN_PIX) || pix >= BIG_PIX
@@ -110,7 +115,8 @@ pub fn load(path: &str, nw: u32, nh: u32) -> Option<View> {
 
 /// 把已经按 box_of 解好的这一帧存成屏幕档。解的不是这一档就别存。
 pub fn save(path: &str, v: &View) {
-    if !TIER_CACHE {
+    // .hdr / .exr 始终存：查看器靠它第二次起直接贴、不再渐进。
+    if !TIER_CACHE && !float_cache(path) {
         return;
     }
     let (bw, bh) = box_of(v.nw, v.nh);

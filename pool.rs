@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -47,11 +48,26 @@ impl Drop for Permit<'_> {
     }
 }
 
-static IO: OnceLock<Sem> = OnceLock::new();
+/// 每块盘一道闸门：读缩略图档（在缓存盘）和读原图（可能在另一块盘）
+/// 是两种不同的介质，不能共用一个令牌数。按盘符分开，各问各的。
+static IO: OnceLock<Mutex<HashMap<u8, &'static Sem>>> = OnceLock::new();
 
-/// 只问一次，结果钉在进程里。路径落在哪块盘就按哪块盘定；问不到就不设限。
+fn drive_of(path: &str) -> u8 {
+    let p = path.replace('/', "\\");
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        b[0].to_ascii_uppercase()
+    } else {
+        0
+    }
+}
+
+/// 路径落在哪块盘就按哪块盘定；问不到盘型就不设限。
 fn io_gate(path: &str) -> &'static Sem {
-    IO.get_or_init(|| {
+    let drive = drive_of(path);
+    let m = IO.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap();
+    g.entry(drive).or_insert_with(|| {
         let n = std::env::var("XSEE_IOPERMIT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -60,10 +76,11 @@ fn io_gate(path: &str) -> &'static Sem {
                 Some(false) => 8,
                 None => 8,
             });
-        Sem {
+        let sem: &'static Sem = Box::leak(Box::new(Sem {
             free: Mutex::new(n.max(1)),
             cv: Condvar::new(),
-        }
+        }));
+        sem
     })
 }
 
@@ -185,10 +202,17 @@ impl Pool {
                         drop(guard);
                         // 读盘令牌整趟都拿着：这一趟从头读到尾，中间放手就等于让别人插进来抢磁头。
                         // 详细资料档那一趟只开文件头几十字节，不占令牌。
+                        // 令牌按「这一趟实际读哪块盘」算：命中缩略图档读的是缓存盘，
+                        // 没档才回去读原图所在的盘——两块盘介质不同，不该共用一个限流。
                         let _io = if dims_only {
                             None
                         } else {
-                            Some(io_gate(&paths[idx]).get())
+                            let io_path = if !fresh && crate::cache::has_thumb(&paths[idx], bw, bh) {
+                                crate::cache::dir().to_string_lossy().into_owned()
+                            } else {
+                                paths[idx].clone()
+                            };
+                            Some(io_gate(&io_path).get())
                         };
                         let t = std::time::Instant::now();
                         let (made, mismatch) = if dims_only {

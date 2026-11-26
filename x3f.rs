@@ -25,8 +25,16 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
-use rawler::imgop::develop::Intermediate;
-use rawler::pixarray::Color2D;
+/// 显影中间结果：三通道 f32 交错像素（[R,G,B] 逐点排布）。
+///
+/// 这里原先用 rawler 的 `Intermediate::ThreeColor(Color2D<f32,3>)`——那只是
+/// `{ width, height, data }` 三层壳子，rawler 显影兜底链删除后只剩 X3F 一支
+/// 产出它，故就地收成最小等价结构，避免为一个容器继续链接整个 rawler。
+pub struct Intermediate {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<[f32; 3]>,
+}
 
 /// `SECd` 目录里的一项。
 #[derive(Clone, Copy)]
@@ -578,7 +586,7 @@ pub fn intermediate(path: &str) -> Option<Intermediate> {
         }
     });
 
-    Some(Intermediate::ThreeColor(Color2D::new_with(out, cw, ch)))
+    Some(Intermediate { width: cw, height: ch, data: out })
 }
 
 /// XYZ(D65) → 线性 sRGB。

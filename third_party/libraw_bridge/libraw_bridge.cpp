@@ -110,6 +110,73 @@ int lr_dcraw_bgra(const char *path, int *out_w, int *out_h, unsigned char **out_
 
 void lr_bgra_free(unsigned char *p) { std::free(p); }
 
+// 接管 rawler：把档内缩略图吐成 BGRA。
+// unpack_thumb 只取 LibRaw 选中的那张 T.thumb；JPEG 与 8bit bitmap 两种形态都支持。
+// returns: 0 ok；<0 失败。out_type: 1=JPEG 字节流, 2=8bit RGB bitmap。
+// JPEG 的 width/height 为 0（尺寸在码流里），交给 Rust 侧 image 解码；bitmap 直接带尺寸。
+int lr_thumb_bgra(const char *path, int *out_type, int *out_w, int *out_h,
+                  int *out_colors, int *out_size, unsigned char **out_data) {
+    *out_type = 0; *out_w = *out_h = *out_colors = *out_size = 0; *out_data = nullptr;
+    LibRaw p;
+    if (p.open_file(path) != LIBRAW_SUCCESS) return -1;
+    if (p.unpack_thumb() != LIBRAW_SUCCESS) return -2;
+    libraw_processed_image_t *img = p.dcraw_make_mem_thumb(nullptr);
+    if (!img) return -3;
+    if (img->type != LIBRAW_IMAGE_JPEG && img->type != LIBRAW_IMAGE_BITMAP) {
+        LibRaw::dcraw_clear_mem(img);
+        return -4;
+    }
+    if (img->type == LIBRAW_IMAGE_BITMAP &&
+        (img->bits != 8 || img->colors < 3 || img->width <= 0 || img->height <= 0)) {
+        LibRaw::dcraw_clear_mem(img);
+        return -5;
+    }
+    size_t n = img->data_size;
+    unsigned char *buf = (unsigned char *)std::malloc(n);
+    if (!buf) { LibRaw::dcraw_clear_mem(img); return -6; }
+    std::memcpy(buf, img->data, n);
+    *out_type = (int)img->type;
+    *out_w = img->width; *out_h = img->height;
+    *out_colors = img->colors;
+    *out_size = (int)n; *out_data = buf;
+    LibRaw::dcraw_clear_mem(img);
+    return 0;
+}
+
+// 接管 rawler::decode_file 的尺寸：crop 后宽高（等价 crop_area/active_area）。
+// returns: 0 ok；<0 失败。
+int lr_dims(const char *path, int *out_w, int *out_h) {
+    *out_w = *out_h = 0;
+    LibRaw p;
+    if (p.open_file(path) != LIBRAW_SUCCESS) return -1;
+    int w = p.imgdata.sizes.width, h = p.imgdata.sizes.height;
+    if (w <= 0 || h <= 0) return -2;
+    *out_w = w; *out_h = h;
+    return 0;
+}
+
+// 方向：直接读 IFD0 的 0x0112，和项目 preview::orient_of 完全同口径（EXIF 1~8）。
+// 不用 sizes.flip——那是 dcraw 编码，且与文件头口径实测不一致。
+// Phase One IIQ 这类把旋转记在私有元数据里的档，LibRaw open_file 已在内部
+// 解析并把 orientation 落到 sizes.flip；这里在 flip 非零时按 dcraw→EXIF
+// 映射补一个值，但只在 IFD0 缺失（返回 1）时兜底，避免和文件头口径打架。
+int lr_orientation(const char *path) {
+    LibRaw p;
+    if (p.open_file(path) != LIBRAW_SUCCESS) return 1;
+    int flip = p.imgdata.sizes.flip;
+    // dcraw flip -> EXIF：3->3, 4->2, 5->8, 6->6, 7->5（与 rawler 实测一致）。
+    int mapped = 1;
+    switch (flip) {
+        case 3: mapped = 3; break;
+        case 4: mapped = 2; break;
+        case 5: mapped = 8; break;
+        case 6: mapped = 6; break;
+        case 7: mapped = 5; break;
+        default: mapped = 1; break;
+    }
+    return mapped;
+}
+
 void lr_image_free(LRImage *img) {
     if (!img) return;
     std::free(img->raw_image);

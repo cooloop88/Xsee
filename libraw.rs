@@ -44,6 +44,13 @@ unsafe extern "C" {
                             out_r: *mut f32, out_g: *mut f32, out_b: *mut f32);
     fn lr_dcraw_bgra(path: *const c_char, out_w: *mut i32, out_h: *mut i32, out_data: *mut *mut u8) -> i32;
     fn lr_bgra_free(p: *mut u8);
+    // 接管 rawler 的档内预览/参照图：LibRaw 选中的那张内嵌缩略图。
+    fn lr_thumb_bgra(
+        path: *const c_char, out_type: *mut i32, out_w: *mut i32, out_h: *mut i32,
+        out_colors: *mut i32, out_size: *mut i32, out_data: *mut *mut u8,
+    ) -> i32;
+    fn lr_dims(path: *const c_char, out_w: *mut i32, out_h: *mut i32) -> i32;
+    fn lr_orientation(path: *const c_char) -> i32;
     // ART deconvautoradius.cc 照搬：从 raw CFA 算 rld 自动半径
     fn artalgo_deconv_auto_radius(
         raw_data: *const *const f32, w: i32, h: i32,
@@ -119,6 +126,65 @@ pub fn develop_bgra_full(path: &str) -> Result<(usize, usize, Vec<u8>), String> 
     let out = unsafe { std::slice::from_raw_parts(data, w as usize * h as usize * 4).to_vec() };
     unsafe { lr_bgra_free(data); }
     Ok((w as usize, h as usize, out))
+}
+
+/// 接管 rawler 的档内预览/参照图：LibRaw `unpack_thumb` 选中的那张内嵌图。
+///
+/// 返回 (宽, 高, BGRA)。JPEG 形态交给 image 解码（width/height 在 bridge 里是 0），
+/// 8bit RGB bitmap 形态直接转 BGRA。两种都按 image 那份的 60000 上限挡一下。
+/// 实测 62 档：59 档有缩略图；缺的 3 档是 CRW/GPR（rawler 也没有）+ X3F（自写模块接管）。
+pub fn thumb_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let cpath = std::ffi::CString::new(path).ok()?;
+    let (mut ty, mut w, mut h, mut colors) = (0i32, 0i32, 0i32, 0i32);
+    let (mut size, mut data) = (0i32, std::ptr::null_mut::<u8>());
+    let r = unsafe {
+        lr_thumb_bgra(cpath.as_ptr(), &mut ty, &mut w, &mut h, &mut colors, &mut size, &mut data)
+    };
+    if r != 0 || data.is_null() || size <= 0 {
+        if !data.is_null() { unsafe { lr_bgra_free(data); } }
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data, size as usize).to_vec() };
+    unsafe { lr_bgra_free(data); }
+    if ty == 1 {
+        // JPEG 字节流：image 解码（bridge 的 w/h 为 0，尺寸从码流读）
+        let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        let (iw, ih) = (img.width(), img.height());
+        if iw == 0 || ih == 0 || iw > 60_000 || ih > 60_000 { return None; }
+        let mut bgra = Vec::with_capacity(img.len());
+        for p in img.pixels() { bgra.extend_from_slice(&[p[2], p[1], p[0], 0xFF]); }
+        Some((iw, ih, bgra))
+    } else if ty == 2 {
+        // 8bit RGB(A) bitmap，bridge 已确认 bits==8 && colors>=3，通道数由 colors 明确给出
+        let (uw, uh, ch) = (w as usize, h as usize, colors as usize);
+        if uw == 0 || uh == 0 || uw > 60_000 || uh > 60_000 || ch < 3 { return None; }
+        if bytes.len() < uw * uh * ch { return None; }
+        let mut bgra = Vec::with_capacity(uw * uh * 4);
+        for i in 0..uw * uh {
+            let o = i * ch;
+            bgra.extend_from_slice(&[bytes[o + 2], bytes[o + 1], bytes[o], 0xFF]);
+        }
+        Some((w as u32, h as u32, bgra))
+    } else {
+        None
+    }
+}
+
+/// 接管 rawler::decode_file 的尺寸：crop 后宽高。
+pub fn dims(path: &str) -> Option<(u32, u32)> {
+    let cpath = std::ffi::CString::new(path).ok()?;
+    let (mut w, mut h) = (0i32, 0i32);
+    if unsafe { lr_dims(cpath.as_ptr(), &mut w, &mut h) } != 0 { return None; }
+    if w <= 0 || h <= 0 { return None; }
+    Some((w as u32, h as u32))
+}
+
+/// 接管 rawler 的方向：EXIF 1~8。
+pub fn orientation(path: &str) -> u16 {
+    match std::ffi::CString::new(path) {
+        Ok(c) => unsafe { lr_orientation(c.as_ptr()) }.clamp(1, 8) as u16,
+        Err(_) => 1,
+    }
 }
 
 /// 底层：对已经过 `prepare_cfa` 的 CFA 做 ART rcd 去马赛克，输入输出 0..65535 域。

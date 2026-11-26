@@ -32,7 +32,7 @@ pub const WM_VQUICK: u32 = WM_APP + 22;
 pub enum Cmd {
     Open,
     Explore,
-    Edit,
+    // [EDIT-OFF] 编辑模式移除（2026-11-26）：Edit 变体删除，宿主 cmd_of 映射同步删除。
     Delete,
     Prop,
     Up,
@@ -55,7 +55,7 @@ pub enum Icon {
     ZoomIn,
     Big,
     Refresh,
-    Edit,
+    // [EDIT-OFF] 编辑模式移除（2026-11-26）：Edit 变体删除。
     Move,
     Copy,
     Del,
@@ -171,18 +171,13 @@ const BTNS: &[Btn] = &[
         sep: true,
         icon: Icon::Refresh,
     },
-    Btn {
-        label: "编辑",
-        row: 0,
-        k: KC(C::Edit),
-        sep: true,
-        icon: Icon::Edit,
-    },
+    // [EDIT-OFF] 编辑模式移除（2026-11-26）：编辑按钮整枚删除，见 git 快照 30369ddb。
+    // 「删除」钮的 sep 置 true 顶替原编辑钮的分隔线。
     Btn {
         label: "删除",
         row: 0,
         k: KC(C::Delete),
-        sep: false,
+        sep: true,
         icon: Icon::Del,
     },
     Btn {
@@ -501,25 +496,29 @@ fn idle_ms() -> u64 {
     now_ms().saturating_sub(at)
 }
 
-/// 取这张图最清楚的一帧：真解码清晰帧 > 预览清晰帧 > 粗帧。
+/// 取这张图最清楚的一帧：真解码清晰帧 > 预览清晰帧 > 粗帧；
+/// 同为清晰帧取像素最多的那张——全尺寸帧一旦解出来，适应窗口/全屏/1:1
+/// 任何模式都贴它，不会退回按小盒子解的那一版。
 fn frame_get(idx: usize) -> Option<(Arc<View>, bool, (u32, u32), f64)> {
     let mut g = frames().lock().unwrap();
     let at = now_ms();
     let f = g
         .iter_mut()
         .filter(|f| f.idx == idx)
-        .max_by_key(|f| (f.full, f.forced))?;
+        .max_by_key(|f| (f.full, f.forced, f.view.w as u64 * f.view.h as u64))?;
     f.at = at;
     Some((f.view.clone(), f.full, f.box_, f.ms))
 }
 
-/// 这张、这个盒子有没有清晰帧（有就不用再解了）。
-fn frame_full(idx: usize, b: (u32, u32)) -> bool {
+/// 这张图有没有一帧已经把 (bw,bh) 这个盒子盖住（像素不小于要的盒子）。
+/// 全尺寸那一帧在适应窗口、全屏、1:1 下都够用：只要解过一次全幅，切模式、
+/// 切全屏、改窗口尺寸都不许再算一遍（2026-11-26 用户定）。
+fn frame_covers(idx: usize, b: (u32, u32)) -> bool {
     frames()
         .lock()
         .unwrap()
         .iter()
-        .any(|f| f.idx == idx && f.full && f.box_ == b)
+        .any(|f| f.idx == idx && f.full && f.view.w >= b.0 && f.view.h >= b.1)
 }
 
 /// 这张有没有任意一帧（粗的也算）。内存预取靠它跳过已经有东西的格子。
@@ -577,12 +576,9 @@ fn frame_clear() {
     // 槽里那个下标是夹子内的，不清会在换夹子后拿上一夹子的大图顶上来
     big_clear();
     reg_clear();
-}
-
-/// 只丢某一张的所有帧，别的图缓存不动。退全屏时用：全屏那张是真显影帧，
-/// 留在缓存里 show() 又会把它贴回来（普通模式本该用预览），所以先赶走让预览重解。
-fn frame_drop(idx: usize) {
-    frames().lock().unwrap().retain(|f| f.idx != idx);
+    // 显示副本（全尺寸帧缩到屏幕大小那一份）攥着源帧的 Arc：不清的话
+    // 关掉查看器后最后那张全幅图还挂在静态里，内存看着就是不降。
+    *disp().lock().unwrap() = None;
 }
 
 /// 只容一张的封顶帧。它不进 `frames()`：`frame_get` 只按 idx 取最清楚的一条，
@@ -721,6 +717,42 @@ fn host() -> Option<HWND> {
         None
     } else {
         Some(HWND(h as *mut core::ffi::c_void))
+    }
+}
+
+/// 大图正在等图。只有「屏幕上还没有任何画面」才算等：屏幕档一贴上去，
+/// 即使后台还在解全幅，指针也该回到箭头（用户 2026-11-26 定）。
+pub fn waiting() -> bool {
+    if !ON.load(Ordering::SeqCst) {
+        return false;
+    }
+    if !(BUSY.load(Ordering::SeqCst) || QBUSY.load(Ordering::SeqCst)) {
+        return false;
+    }
+    // view 还是 1×1 占位：画布空着，这时候才转圈。
+    app_lock()
+        .as_ref()
+        .map(|c| c.view.w <= 1 || c.view.h <= 1)
+        .unwrap_or(false)
+}
+
+/// 上一次给窗口设的是不是「箭头 + 忙碌圈」。
+static WAIT_CUR: AtomicBool = AtomicBool::new(false);
+
+/// 等待状态一变就自己拨一次指针：鼠标不动时系统不会再来 WM_SETCURSOR，
+/// 光靠消息处理会让忙碌圈一直留着或一直不出现。
+fn sync_wait_cursor() {
+    let w = waiting();
+    if WAIT_CUR.swap(w, Ordering::SeqCst) == w {
+        return;
+    }
+    unsafe {
+        let id = if w { IDC_APPSTARTING } else { IDC_ARROW };
+        let _ = SetCursor(Some(LoadCursorW(None, id).unwrap_or_default()));
+        // 让系统按新状态重发一次，把类光标顶回去（或顶成忙碌圈）。
+        if let Some(h) = host() {
+            let _ = PostMessageW(Some(h), WM_SETCURSOR, WPARAM(h.0 as usize), LPARAM(HTCLIENT as isize));
+        }
     }
 }
 
@@ -1250,13 +1282,9 @@ pub fn exit_full() {
             c.mode = m;
             c.scale = s;
         }
-        // 全屏那张是真显影帧：赶走缓存 + 撤掉"清晰帧"标记，让普通模式重新走预览路。
-        // 不清的话 show() 会把缓存里的真显影帧又贴回来，画面停留在解码版、不变回预览。
-        let cur = c.idx;
-        c.src_full = false;
-        c.full_box = (0, 0);
+        // 全尺寸那一帧留在帧缓存里（2026-11-26 用户定）：全幅解出来以后切回查看模式
+        // 仍按它显示，不再重新显影、画面也不会从显影版变回预览版。
         *QUICK.lock().unwrap() = None;
-        frame_drop(cur);
         if let Some(h) = host() {
             c.rc = client_of(h);
         }
@@ -1353,6 +1381,8 @@ fn show(idx: usize) {
     // 先查内存里有没有这张的现成帧：滚轮翻页时这一条最要紧，
     // 命中就完全不用等后台，画面立刻换。
     let hit = frame_get(idx);
+    // 换了图，等待状态跟着变：命中缓存就是箭头，没命中就先把沙漏亮起来。
+    sync_wait_cursor();
     let mut moved = false;
     {
         let mut g = app_lock();
@@ -1490,7 +1520,15 @@ fn cheap_frame(
             None => job::decode_view_fast(path, bw, bh, &mut |_| {}),
         };
         if let Ok(v) = got {
-            return Some((v, true, t.elapsed().as_secs_f64() * 1000.0));
+            // RAW 真解码开着时：全屏这一帧只是机内预览/半尺寸脸，不算到位
+            // （全屏要全幅）；查看模式则算到位——查看求快，半尺寸/预览已是
+            // 这条线要的清晰度，follow 不必再解一遍（2026-11-26 用户定）。
+            let exact = if crate::preview::is_raw(path) && crate::job::raw_dev_on() {
+                !fullscreen()
+            } else {
+                true
+            };
+            return Some((v, exact, t.elapsed().as_secs_f64() * 1000.0));
         }
     }
     // 全解太慢的大图：JPEG 还有一档 DCT 降档可吃，滚过去至少看得见中间那张
@@ -1566,8 +1604,8 @@ fn quick_follow() {
                 nh,
             );
             done = want;
-            // 已经是这张的清晰帧、盒子也对得上：粗帧不用再出
-            if frame_full(want, (bw, bh)) {
+            // 已经是这张的清晰帧、盒子也盖得住：粗帧不用再出
+            if frame_covers(want, (bw, bh)) {
                 break;
             }
             let Some((v, full, ms)) =
@@ -1708,6 +1746,18 @@ fn tier_work() {
     }
 }
 
+/// 解码慢的几种格式：全幅解一次就到处复用（2026-11-26 用户定）。
+/// PSD/TIFF/HDR/EXR/RAW 与**所有尺寸**的 PNG 都算（PNG 按用户要求不分大小，
+/// 2026-11-26）；JPG/WebP/BMP 这类百毫秒级的按盒子解更省内存，
+/// 重解也不值一提，不进这一档。
+fn slow_decode(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "psd" | "psb" | "tif" | "tiff" | "exr" | "hdr" => true,
+        _ => crate::preview::is_raw(path),
+    }
+}
+
 /// 精确解码线程。先等停留，再做当前这张；停够了再补邻居。
 /// 抢不到 BUSY 就说明有人还在跑，他收尾时会重看 WANT，不用再起一个。
 fn follow() {
@@ -1744,6 +1794,9 @@ fn follow() {
             let aw = (a.right - a.left).max(1) as u32;
             let ah = (a.bottom - a.top).max(1) as u32;
             let (mut bw, mut bh) = box_for(mode, aw, ah, nw, nh);
+            // 适应窗口这一档的显示尺寸：慢格式下面会被换成原尺寸解码，
+            // 先留一手给「解完顺手预缩显示副本」用（省掉界面线程第一次现算）。
+            let (fit_bw, fit_bh) = (bw, bh);
             // 1:1 被上限砍过的这一张，不能被屏幕档顶替：档比封顶盒还小，
             // 顶上来等于按下 1:1 只拿到一张屏幕档。
             let capped = mode == Mode::Actual && capped_box(nw, nh).is_some();
@@ -1755,10 +1808,18 @@ fn follow() {
             if !capped && screen && bw.max(bh) <= tier.0.max(tier.1) {
                 (bw, bh) = tier;
             }
+            // 解码慢的格式在**全屏**下按原尺寸解一次（渐进帧照交），不按画布盒
+            // 解半尺寸。查看模式仍按画布盒解（半尺寸，快）；一旦全屏解出过全幅
+            // 帧，之后查看模式与全屏都由 frame_covers 复用那张，不再重解。
+            // JPG/WebP/BMP 这类百毫秒级的全屏也仍按盒子解。
+            // 超过 1:1 上限（64MP）的同样按盒子解，不为此分配几百 MB。
+            if fullscreen() && slow_decode(&path) && capped_box(nw, nh).is_none() {
+                (bw, bh) = (nw, nh);
+            }
             done = want;
             // 盘上已经有这一档的屏幕档：那张本来就是同一档的成品，再解一遍原图
             // 只是白烧几百毫秒，还顺手跟铺档、缩略图那几条抢内存带宽。
-            if !capped && screen && (bw, bh) == tier && !frame_full(want, (bw, bh)) {
+            if !capped && screen && (bw, bh) == tier && !frame_covers(want, (bw, bh)) {
                 if let Some(v) = crate::screen::load(&path, nw, nh) {
                     frame_put(want, true, (bw, bh), 0.0, Arc::new(v), false);
                     if WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req {
@@ -1770,7 +1831,9 @@ fn follow() {
             }
             // 没有这一盒子的清晰帧就走一遍 decode_view：内部预览优先，
             // 读不到预览才按屏幕盒子解码。封顶 1:1 已有大帧则不重复解。
-            if !frame_full(want, (bw, bh)) && !(capped && big_has(&path)) {
+            // 没有盖得住这一盒子的清晰帧才解：全尺寸那一帧在适应窗口、全屏、1:1
+            // 三处共用，来回切模式不重算、画面不跳。
+            if !frame_covers(want, (bw, bh)) && !(capped && big_has(&path)) {
                 // 先等停留够 150 毫秒：滚轮一路拨过去的时候一张精解都不做
                 loop {
                     // 等停留的时候被要求换盒子（缩放/框选）：重算盒子，别按旧的解
@@ -1787,20 +1850,36 @@ fn follow() {
                 // 挂个牌子让铺档那条别在这 1~2 秒里跟它抢磁头
                 DECODING.store(true, Ordering::SeqCst);
                 // 看图一律预览优先（秒回），读不到预览才按屏幕盒子解码。
-                // 解码中途先交低清帧顶着；封顶 1:1 不 emit（屏上已有清晰底帧）。
-                let got = if capped {
-                    job::decode_view(&path, bw, bh)
-                } else {
-                    let mut emit = |v: View| {
-                        frame_put(want, false, (bw, bh), 0.0, Arc::new(v), false);
-                        if WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req {
-                            unsafe {
-                                let _ = PostMessageW(Some(hwnd), WM_VCLEAR, WPARAM(want), LPARAM(0));
-                            }
+                // 解码中途先交低清帧顶着；封顶 1:1 也边解边上屏：pngfast 会交
+                // 低清预览帧（每解出约 1/12 高一张），解完再用 1:1 原图盖掉，
+                // 不用对着转圈干等一秒。
+                // 粗帧必须走 QUICK + WM_VQUICK：WM_VCLEAR 那条只收 full=true 的
+                // 精确帧，从这里塞 full=false 会被 clear_msg 直接丢掉，屏上什么都不会长。
+                let mut emit = |v: View| {
+                    let v = Arc::new(v);
+                    frame_put(want, false, (bw, bh), 0.0, v.clone(), false);
+                    if WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req {
+                        *QUICK.lock().unwrap() = Some((want, v, false, (bw, bh), 0.0));
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_VQUICK, WPARAM(want), LPARAM(0));
                         }
-                    };
-                    // 看图线专用口径：没有可用预览的 RAW 半尺寸解码求快（2026-11-22 用户定）
+                    }
+                };
+                // 全屏 / 实际尺寸：RAW 按原尺寸全解码（不拿机内预览顶、不钳半尺寸），
+                // 与 hdr/exr 的口径一致；封顶过（>actual_max）的仍按封顶盒子解。
+                // 查看模式（窗口内适应窗口）仍按画布盒解，半尺寸求快（用户 2026-11-26 定）。
+                let raw_full = crate::preview::is_raw(&path)
+                    && job::raw_dev_on()
+                    && !capped
+                    && (fullscreen() || mode == Mode::Actual);
+                let (rbw, rbh) = if raw_full { (0, 0) } else { (bw, bh) };
+                // 查看模式（窗口内适应窗口）按半尺寸求快：走 decode_view_fast，
+                // RAW 会先吃机内预览、读不到才钳半尺寸显影；其它格式两条口径一致。
+                // 全屏与实际尺寸仍走 decode_view_actual（RAW 全幅）。
+                let got = if !fullscreen() && mode == Mode::Fit {
                     job::decode_view_fast(&path, bw, bh, &mut emit)
+                } else {
+                    job::decode_view_actual(&path, rbw, rbh, &mut emit)
                 };
                 DECODING.store(false, Ordering::SeqCst);
                 let Ok(v) = got else {
@@ -1820,6 +1899,15 @@ fn follow() {
                 }
                 let still =
                     WANT.load(Ordering::SeqCst) == want && REQ.load(Ordering::SeqCst) == req;
+                // 全幅帧要在屏幕里缩到一半以下时，顺手在这条后台线程里预缩一份
+                // 显示副本：界面线程第一次画就不用现做那几十毫秒的面积平均。
+                if mode == Mode::Fit
+                    && !capped
+                    && v.w as i64 >= fit_bw as i64 * 2
+                    && v.h as i64 >= fit_bh as i64 * 2
+                {
+                    let _ = disp_view(&v, fit_bw as i32, fit_bh as i32);
+                }
                 if still {
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_VCLEAR, WPARAM(want), LPARAM(0));
@@ -1999,6 +2087,50 @@ unsafe fn txt(hdc: HDC, r: &RECT, s: &str, c: u32, font: HFONT, extra: DRAW_TEXT
 
 unsafe fn text_w(hdc: HDC, s: &str, font: HFONT) -> i32 {
     crate::ui::paint_gdi::measure(hdc, s, font).0.max(8)
+}
+
+/// 全尺寸帧缩到屏幕大小用的显示副本，只留一张。
+/// GDI 的 HALFTONE 大倍率缩小会把高频噪点/摩尔纹留在画面上（他 2026-11-26 报
+/// "缩到屏幕那么大或更小时有噪点"），这里先按帐篷核做一遍面积平均，再 1:1 贴上。
+/// 按源帧 Arc 与目标尺寸对账：换图、改窗口大小才重做，平移/重绘都吃缓存。
+struct DispView {
+    src: Arc<View>,
+    w: i32,
+    h: i32,
+    view: Arc<View>,
+}
+
+static DISP: OnceLock<Mutex<Option<DispView>>> = OnceLock::new();
+
+fn disp() -> &'static Mutex<Option<DispView>> {
+    DISP.get_or_init(|| Mutex::new(None))
+}
+
+/// 取（或现做）这张全尺寸帧按 (dw,dh) 缩好的显示副本。
+/// 目标尺寸按 128 像素一档取整：拖窗口 / 连续滚轮缩放时不会每改几像素就重做一遍。
+fn disp_view(src: &Arc<View>, dw: i32, dh: i32) -> Option<Arc<View>> {
+    if dw <= 0 || dh <= 0 {
+        return None;
+    }
+    let qw = (((dw as u32).saturating_add(127)) / 128) * 128;
+    let qh = (((dh as u32).saturating_add(127)) / 128) * 128;
+    let (qw, qh) = (qw.min(src.w).max(1), qh.min(src.h).max(1));
+    {
+        let g = disp().lock().unwrap();
+        if let Some(d) = g.as_ref() {
+            if d.w as u32 == qw && d.h as u32 == qh && Arc::ptr_eq(&d.src, src) {
+                return Some(d.view.clone());
+            }
+        }
+    }
+    let v = Arc::new(job::resize_view(src, qw, qh)?);
+    *disp().lock().unwrap() = Some(DispView {
+        src: src.clone(),
+        w: qw as i32,
+        h: qh as i32,
+        view: v.clone(),
+    });
+    Some(v)
 }
 
 unsafe fn dib(hdc: HDC, dst: &RECT, src: &View) {
@@ -2323,6 +2455,13 @@ unsafe fn paint_status(hdc: HDC, sr: RECT) {
     txt(hdc, &r, &left, s.ink, f, DT_VCENTER | DT_SINGLELINE);
     // 像素尺寸、文件大小、解码耗时挪到状态栏右边：右侧那一栏已经按他要求撤掉了
     let mut meta: Vec<String> = Vec::new();
+    // 解码还在跑（精帧或便宜帧）就在状态栏亮一句，别让人以为界面没反应。
+    // RAW 全幅显影要几秒，低清帧到了这张"显影中…"还留着，直到正片换上。
+    if BUSY.load(Ordering::SeqCst) {
+        meta.push("显影中…".to_string());
+    } else if QBUSY.load(Ordering::SeqCst) {
+        meta.push("载入中…".to_string());
+    }
     if nw > 0 && nh > 0 {
         meta.push(format!("{nw} x {nh}"));
     }
@@ -2638,7 +2777,22 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
     if anim {
         dib_cover(hdc, &dst, &view);
     } else {
-        dib(hdc, &dst, &view);
+        // 全尺寸帧在屏幕上缩到一半以下时，先缩一份面积平均的显示副本再贴：
+        // 直接把 8000×6000 丢给 GDI 做 4 倍缩小，噪点会被采样成一片花斑。
+        let (dw, dh) = (dst.right - dst.left, dst.bottom - dst.top);
+        let copy = if dw > 0
+            && dh > 0
+            && view.w as i64 >= dw as i64 * 2
+            && view.h as i64 >= dh as i64 * 2
+        {
+            disp_view(&view, dw, dh)
+        } else {
+            None
+        };
+        match &copy {
+            Some(v) => dib(hdc, &dst, v),
+            None => dib(hdc, &dst, &view),
+        }
     }
     // 封顶帧上面那块真 1:1：按它在原图里的位置钉住画，平移时跟着图走，
     // 所以覆盖不到的边缘是糊的、中间是锐的，不会出现整屏跳一下。
@@ -2706,6 +2860,7 @@ fn chrome_off() -> i32 {
 
 /// 宿主在自己的双缓冲上直接画这一整张脸。
 pub unsafe fn paint(hdc: HDC, rc: RECT) {
+    sync_wait_cursor();
     paint_face(hdc, rc, false)
 }
 
@@ -3577,6 +3732,8 @@ pub fn close() {
     QWANT.store(usize::MAX, Ordering::SeqCst);
     frame_clear();
     *QUICK.lock().unwrap() = None;
+    // 退出大图时可能正卡在解一半：把沙漏收回箭头，浏览页不该留着。
+    sync_wait_cursor();
 }
 
 fn drop_snapshot(c: &mut Cur) {
@@ -3599,6 +3756,7 @@ fn finish_close() {
     QWANT.store(usize::MAX, Ordering::SeqCst);
     frame_clear();
     *QUICK.lock().unwrap() = None;
+    sync_wait_cursor();
     kick();
 }
 

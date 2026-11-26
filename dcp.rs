@@ -9,7 +9,47 @@
 //!
 //! 只支持三通道 Bayer；sRAW / X-Trans / 四色 / Foveon 不走这里。
 
-use rawler::imgop::xyz::{XYZ_TO_PROFOTORGB_D50, XYZ_TO_SRGB_D50};
+// 以下两个矩阵与 sRGB 曲线原样取自 rawler 0.8.0（imgop/xyz.rs、imgop/srgb.rs）。
+// 它们只是 DNG 规范里的固定常数与标准传递函数，与解码器无关；内联进来后
+// 主程序不再为这几个常量/函数链接整个 rawler crate。
+#[allow(clippy::excessive_precision)]
+const XYZ_TO_SRGB_D50: [[f32; 3]; 3] = [
+    [3.1338561, -1.6168667, -0.4906146],
+    [-0.9787684, 1.9161415, 0.0334540],
+    [0.0719453, -0.2289914, 1.4052427],
+];
+#[allow(clippy::excessive_precision)]
+const XYZ_TO_PROFOTORGB_D50: [[f32; 3]; 3] = [
+    [1.3459433, -0.2556075, -0.0511118],
+    [-0.5445989, 1.5081673, 0.0205351],
+    [0.0000000, 0.0000000, 1.2118128],
+];
+
+const SRGB_GAMMA: f32 = 2.4;
+const SRGB_CROSSOVER: f32 = 0.00304;
+const SRGB_LINEAR_GAIN: f32 = 12.92;
+const SRGB_GAIN: f32 = 1.055;
+const SRGB_OFFSET: f32 = SRGB_GAIN - 1.0;
+
+/// 线性 → sRGB 编码。逐位照抄 rawler::imgop::srgb::srgb_apply_gamma。
+#[inline]
+pub(crate) fn srgb_apply_gamma(v: f32) -> f32 {
+    if v <= SRGB_CROSSOVER {
+        v * SRGB_LINEAR_GAIN
+    } else {
+        v.powf(1.0 / SRGB_GAMMA) * SRGB_GAIN - SRGB_OFFSET
+    }
+}
+
+/// sRGB 编码 → 线性。逐位照抄 rawler::imgop::srgb::srgb_invert_gamma。
+#[inline]
+pub(crate) fn srgb_invert_gamma(v: f32) -> f32 {
+    if v <= SRGB_CROSSOVER * SRGB_LINEAR_GAIN {
+        v / SRGB_LINEAR_GAIN
+    } else {
+        ((v + SRGB_OFFSET) / SRGB_GAIN).powf(SRGB_GAMMA)
+    }
+}
 
 const PROFILE_DIR: &str = r"C:\ProgramData\Adobe\CameraRaw\CameraProfiles";
 const LOOK_DIR: &str = r"C:\ProgramData\Adobe\CameraRaw\Settings\Adobe\Profiles\Adobe Raw";
@@ -804,7 +844,7 @@ fn hsd_apply(tab: &DeltaTable, h: &mut f32, s: &mut f32, v: &mut f32) {
         sat_scale = sf0 * (hf0 * e00.sat_scale + hf * e01.sat_scale) + sf * (hf0 * e10.sat_scale + hf * e11.sat_scale);
         val_scale = sf0 * (hf0 * e00.val_scale + hf * e01.val_scale) + sf * (hf0 * e10.val_scale + hf * e11.val_scale);
     } else {
-        let v_enc = if tab.srgb_gamma { rawler::imgop::srgb::srgb_apply_gamma(*v) } else { *v };
+        let v_enc = if tab.srgb_gamma { srgb_apply_gamma(*v) } else { *v };
         let v_scaled = v_enc.clamp(0.0, 1.0) * (vd - 1) as f32;
         let v0 = (v_scaled as i32).clamp(0, vd as i32 - 2) as usize;
         let vf = v_scaled - v0 as f32;
@@ -829,7 +869,7 @@ fn hsd_apply(tab: &DeltaTable, h: &mut f32, s: &mut f32, v: &mut f32) {
         if tab.srgb_gamma {
             // 不 clamp 上限：>1 的高光保持比例，色域外由 apply_delta 回退原值，
             // 绝不能在这里把云钳平。
-            *v = rawler::imgop::srgb::srgb_invert_gamma((v_enc * val_scale).max(0.0));
+            *v = srgb_invert_gamma((v_enc * val_scale).max(0.0));
             *h = (*h + hue_shift * 6.0 / 360.0).rem_euclid(6.0);
             *s *= sat_scale;
             return;

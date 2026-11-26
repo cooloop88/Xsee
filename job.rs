@@ -857,11 +857,17 @@ fn big_permit() -> Option<Permit> {
 const MEM_DECODE_MAX: u64 = 160 * 1024 * 1024;
 
 fn read_all(path: &str) -> Option<Vec<u8>> {
+    read_all_max(path, MEM_DECODE_MAX)
+}
+
+/// 同 `read_all`，但上限由调用方给：看图线放宽到 [`VIEW_MEM_MAX`]，
+/// 缩略图线维持 160MB。超过上限返回 None，调用方回落文件名直读。
+fn read_all_max(path: &str, max: u64) -> Option<Vec<u8>> {
     // 大小先认扫描线带回来的那份，问不到才去 stat。
     let len = crate::cache::file_stamp(path)
         .map(|(l, _)| l)
         .or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))?;
-    if len > MEM_DECODE_MAX {
+    if len > max {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
@@ -1110,41 +1116,48 @@ fn psd_scaled(path: &str, bw: u32, bh: u32) -> Option<(u32, u32, u32, u32, Vec<u
     }
     let _p = big_permit()?;
     let psd = crate::psd::decode(path)?;
-    let (sw, sh, mode) = (psd.w, psd.h, psd.mode);
-    let icc = psd.icc;
-    let raw = psd.px;
-    let (bw, bh) = if bw == 0 || bh == 0 {
-        (sw, sh)
-    } else {
-        (bw, bh)
-    };
+    let (sw, sh) = (psd.w, psd.h);
     // CMYK 合成图先在 mscms 里按档翻成 sRGB（WIC 那条链吃不了 CMYK 源）；
     // RGB / 灰度那种把档一路递下去，在缩放之后由 WIC 套一次。
     // 色彩全在 mscms 里做掉（原因见 `dec::rgb_to_srgb` 的注释），到这里像素已是 sRGB，
     // 后面 WIC 只负责缩放，不再带源档。
-    let bgra = if mode == 4 {
-        crate::dec::cmyk_to_bgra(sw, sh, &raw, icc.as_deref())?
-    } else {
-        match icc.as_deref() {
-            Some(p) => crate::dec::rgb_to_srgb(sw, sh, &raw, p)?,
-            None => raw,
-        }
-    };
-    // 目标就是原尺寸（编辑窗的 PSD 打开、看图线的整幅）时**不要再过一遍 WIC**：
-    // 那条路会先把 bgra 抄进一张 WIC 位图、再抄出一份同尺寸结果，白搭两整幅
-    // 内存与两次全幅拷贝（50MP = 每份 200MB，打开那一刻的峰值就是这么来的）。
+    let bgra = psd_to_bgra(sw, sh, psd.mode, psd.px, psd.icc.as_deref())?;
+    let (bw, bh) = if bw == 0 || bh == 0 { (sw, sh) } else { (bw, bh) };
     if crate::dec::fit(sw, sh, bw, bh) == (sw, sh) {
         return Some((sw, sh, sw, sh, bgra));
     }
+    let (w, h, px) = wic_scale_bgra(sw, sh, bgra, bw, bh)?;
+    Some((sw, sh, w, h, px))
+}
+
+/// PSD 合成图的 4 字节组 → BGRA：CMYK 走 mscms 按档翻 sRGB，其余只在有 ICC 时套一次。
+fn psd_to_bgra(sw: u32, sh: u32, mode: u16, raw: Vec<u8>, icc: Option<&[u8]>) -> Option<Vec<u8>> {
+    if mode == 4 {
+        crate::dec::cmyk_to_bgra(sw, sh, &raw, icc)
+    } else {
+        match icc {
+            Some(p) => crate::dec::rgb_to_srgb(sw, sh, &raw, p),
+            None => Some(raw),
+        }
+    }
+}
+
+/// 已转 sRGB 的整幅 BGRA 交给 WIC 缩到目标框。位图建好后原缓冲先释放，
+/// 别让两份全幅同时活着（50MP = 每份 200MB）。
+fn wic_scale_bgra(
+    sw: u32,
+    sh: u32,
+    bgra: Vec<u8>,
+    bw: u32,
+    bh: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
     let factory = FACTORY.with(|f| f.clone());
     unsafe {
         let bmp = factory
             .CreateBitmapFromMemory(sw, sh, &GUID_WICPixelFormat32bppBGRA, sw * 4, &bgra)
             .ok()?;
-        // WIC 把像素抄进自己的位图了，这份先撒手，别让两份 111 MB 同时活着。
         drop(bgra);
-        let (w, h, px) = crate::dec::source_to_box_bgra(&factory, &bmp, bw, bh).ok()?;
-        Some((sw, sh, w, h, px))
+        crate::dec::source_to_box_bgra(&factory, &bmp, bw, bh).ok()
     }
 }
 
@@ -1176,9 +1189,9 @@ fn rawler_scaled_emit(
     path: &str,
     bw: u32,
     bh: u32,
+    live: bool,
     emit: &mut dyn FnMut(u32, u32, Vec<u8>),
 ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
-    let _ = emit;
     let _p = big_permit()?;
     // RAW 显示核心：**rawler 显影优先**（2026-11-16 换引擎）。
     //
@@ -1196,7 +1209,34 @@ fn rawler_scaled_emit(
     // 竖拍 PEF 就被转了两次——2162×3264 竖图被转成横图，用户看到的就是"方向不对"。
     //
     // 盒子传下去：显影层据此决定要不要走半尺寸合桶（反正还要缩一半以上）。
-    let (sw, sh, bgra) = match crate::rawdev::develop_bgra_core(path, (bw, bh)) {
+    // 只有"没有可用机内预览"的 RAW 才会走到这里（有预览的在 preview_view 就返回了），
+    // 所以渐进只对这些格式生效。live=true 时把「上色完成、锐化之前」的整幅先缩小交一帧，
+    // 尺寸/摆正/显示收尾都和正片同一口径，最后换锐化版，中间不跳。
+    let mut quick = |w: u32, h: u32, bgra: Vec<u8>| {
+        if !live || w == 0 || h == 0 {
+            return;
+        }
+        let (tw, th) = if bw == 0 || bh == 0 {
+            // 按原尺寸显影（实际尺寸/全屏全解码）时，进度帧按 1600 长边出，
+            // 不能每帧都拷一整幅几十 MB。
+            let (pw, ph) = crate::dec::fit(w, h, 1600, 1600);
+            (pw.max(1), ph.max(1))
+        } else {
+            crate::dec::fit(w, h, bw.max(1), bh.max(1))
+        };
+        if let Some(mut px) = bgra_resize(w, h, bgra, tw, th) {
+            crate::rawdev::display_finish(&mut px, tw, th, path);
+            emit(tw, th, px);
+        }
+    };
+    // 不看图线时走不带 emit 的那条：带 emit 的版本会在锐化前额外拷一份整幅
+    // （24MP 约 96MB），缩略图/编辑线不该付这份钱。
+    let developed = if live {
+        crate::rawdev::develop_bgra_core_emit(path, (bw, bh), &mut quick)
+    } else {
+        crate::rawdev::develop_bgra_core(path, (bw, bh))
+    };
+    let (sw, sh, bgra) = match developed {
         // `develop_bgra_core` 内部已经标定过了（`intermediate_to_bgra` 末尾），
         // 这里**不能再标一次**——那是把整幅 24MP 套两遍 LUT、外加白问一次
         // 参照图（实测重复的这 240ms 纯属白花）。
@@ -1252,6 +1292,30 @@ fn bgra_resize(sw: u32, sh: u32, bgra: Vec<u8>, tw: u32, th: u32) -> Option<Vec<
     }
     if (sw, sh) == (tw, th) {
         return Some(bgra);
+    }
+    resize_bgra(sw, sh, &bgra, tw, th)
+}
+
+/// 查看窗把全尺寸帧缩到屏幕大小时用：只读源像素，不搬走那张 View 的缓冲。
+/// 走的是同一套帐篷核（大倍率缩小时支持半径跟着放大，等于面积平均），
+/// GDI 的 HALFTONE 大倍率缩小会把高频噪点采样成花斑（他 2026-11-26 报的噪点）。
+pub fn resize_view(v: &View, tw: u32, th: u32) -> Option<View> {
+    if v.w == 0 || v.h == 0 || tw == 0 || th == 0 || (v.w, v.h) == (tw, th) {
+        return None;
+    }
+    let px = resize_bgra(v.w, v.h, &v.px, tw, th)?;
+    Some(View {
+        w: tw,
+        h: th,
+        nw: v.nw,
+        nh: v.nh,
+        px,
+    })
+}
+
+fn resize_bgra(sw: u32, sh: u32, bgra: &[u8], tw: u32, th: u32) -> Option<Vec<u8>> {
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return None;
     }
     let (sw, sh, tw, th) = (sw as usize, sh as usize, tw as usize, th as usize);
     use rayon::prelude::*;
@@ -1361,6 +1425,17 @@ fn preview_too_small(src_max: u32, bw: u32, bh: u32) -> bool {
     src_max.saturating_mul(2) < bw.max(bh)
 }
 
+/// 这些容器里常带一张内嵌预览（TIFF 的缩略图、JPEG 的 EXIF 缩略图、HEIF 的
+/// 预览、PSD 的缩略图资源等），查看模式可以先拿它出图，不读整幅。
+/// RAW 不在这里——它有自己的机内预览分支（`preview_view`）。
+fn has_embedded(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "tif" | "tiff" | "jpg" | "jpeg" | "jpe" | "heic" | "heif" | "avif" | "webp" | "psd" | "psb"
+    )
+}
+
 fn preview_view(path: &str, bw: u32, bh: u32) -> Option<View> {
     if bw == 0 || bh == 0 {
         return None;
@@ -1388,7 +1463,13 @@ fn preview_view(path: &str, bw: u32, bh: u32) -> Option<View> {
 /// 头尺寸少几个像素，屏幕档的键两边各算各的就差一像素，档永远存不进也读不出。
 /// 显影中途先交低清 View 给 `emit`（摆正、口径与正片完全一致，粗帧和正片连
 /// 倍率算法吃的尺寸都一样，换帧无跳变）。
-fn rawler_view_emit(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(View)) -> Option<View> {
+fn rawler_view_emit(
+    path: &str,
+    bw: u32,
+    bh: u32,
+    live: bool,
+    emit: &mut dyn FnMut(View),
+) -> Option<View> {
     if !(preview::is_raw(path) && raw_dev_on()) {
         return None;
     }
@@ -1397,7 +1478,7 @@ fn rawler_view_emit(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(View)) ->
     let (cbw, cbh) = if o >= 5 && bw > 0 && bh > 0 { (bh, bw) } else { (bw, bh) };
     // nw/nh 一次定好，低清帧和正片共用——两边各查一遍就给了口径漂留缝隙。
     let onw = open_size(path).ok();
-    let (snw, snh, mut w, mut h, mut px) = rawler_scaled_emit(path, cbw, cbh, &mut |mut tw, mut th, mut qx| {
+    let (snw, snh, mut w, mut h, mut px) = rawler_scaled_emit(path, cbw, cbh, live, &mut |mut tw, mut th, mut qx| {
         crate::dec::orient(&mut qx, &mut tw, &mut th, o);
         let (nw, nh) = onw.unwrap_or((tw, th));
         emit(View { w: tw, h: th, nw, nh, px: qx });
@@ -1519,7 +1600,7 @@ pub fn wic_size(path: &str) -> Result<(u32, u32)> {
 /// 看图用：按显示口径出图（RAW 预览优先、显影补位，见 [`decode_view_mode_emit`]）。
 /// bw/bh 传 0 表示按原图尺寸出图。
 pub fn decode_view(path: &str, bw: u32, bh: u32) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, false, false, &mut |_| {})
+    decode_view_mode_emit(path, bw, bh, None, false, false, false, false, &mut |_| {})
 }
 
 /// 同 [`decode_view`]，RAW 真解码中途先交低清 View 给 `emit`（同一张脸，见
@@ -1533,13 +1614,50 @@ pub fn decode_view_emit(
     force_raw: bool,
     emit: &mut dyn FnMut(View),
 ) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, force_raw, false, emit)
+    decode_view_mode_emit(path, bw, bh, None, force_raw, false, false, false, emit)
+}
+
+/// 这张原图在盘上有没有屏幕档（缓存档）。有就别再渐进，按现在的方式一趟出图。
+fn tier_cached(path: &str) -> bool {
+    match open_size(path) {
+        Ok((nw, nh)) if nw > 0 && nh > 0 => crate::screen::on_disk(path, nw, nh),
+        _ => false,
+    }
+}
+
+/// 看图线的大 HDR：解一段交一段（上部分先出、下面留黑），最后交正片。
+/// 目标盒太小（缩略图/格子）不交帧，直接一趟出图。
+fn hdr_view_emit(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(View)) -> Option<View> {
+    if !is_hdr(path) || bw == 0 || bh == 0 {
+        return None;
+    }
+    let (nw, nh) = crate::hdr::size(path)?;
+    let (tw, th) = crate::dec::fit(nw, nh, bw, bh);
+    if (tw as u64) * (th as u64) < 1_000_000 {
+        return None;
+    }
+    let to_view = |img: &Rgba| -> View {
+        let mut px = img.px.clone();
+        // View 的像素是 BGRA，hdr::decode 给的是 RGBA。
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        View {
+            w: img.w,
+            h: img.h,
+            nw,
+            nh,
+            px,
+        }
+    };
+    let img = crate::hdr::decode_emit(path, bw, bh, &mut |p| emit(to_view(p)))?;
+    Some(to_view(&img))
 }
 
 /// 强制真显影出图（编辑/编码这条线）：RAW 一律显影（bw/bh=0 按原尺寸），
 /// 显影不出回落普通口径（预览）。给"要真 RAW 数据"的场合用。
 pub fn decode_view_raw(path: &str, bw: u32, bh: u32) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, true, false, &mut |_| {})
+    decode_view_mode_emit(path, bw, bh, None, true, false, false, false, &mut |_| {})
 }
 
 /// JPEG 的 DCT 降档：扫描数据照样整份读，但 IDCT 只做 1/2、1/4、1/8 里的一档。
@@ -1619,7 +1737,7 @@ pub fn decode_view_mode(
     bh: u32,
     mode: Option<WICBitmapInterpolationMode>,
 ) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, mode, false, false, &mut |_| {})
+    decode_view_mode_emit(path, bw, bh, mode, false, false, false, false, &mut |_| {})
 }
 
 /// 看图线专用（2026-11-22 用户定）：没有可用预览的 RAW 一律半尺寸解码求快。
@@ -1628,10 +1746,17 @@ pub fn decode_view_mode(
 /// 有可用预览照旧走预览；编辑/编码（[`decode_view_raw`]）与工具（[`decode_view`]）
 /// 不受影响，仍按要的尺寸出图。放大态超过半分辨率的上采样发虚是接受的取舍。
 pub fn decode_view_fast(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(View)) -> Result<View> {
-    decode_view_mode_emit(path, bw, bh, None, false, true, emit)
+    decode_view_mode_emit(path, bw, bh, None, false, true, false, true, emit)
+}
+
+/// 实际尺寸（右键「实际尺寸」、全屏里切到 100%）：RAW 也要解全幅，
+/// 不拿机内预览顶、不钳半尺寸。其余格式与 [`decode_view`] 同口径。
+pub fn decode_view_actual(path: &str, bw: u32, bh: u32, emit: &mut dyn FnMut(View)) -> Result<View> {
+    decode_view_mode_emit(path, bw, bh, None, false, false, true, true, emit)
 }
 
 /// 同 [`decode_view_mode`]，RAW 显影中途先交低清 View 给 `emit`。
+#[allow(clippy::too_many_arguments)]
 pub fn decode_view_mode_emit(
     path: &str,
     bw: u32,
@@ -1639,8 +1764,25 @@ pub fn decode_view_mode_emit(
     mode: Option<WICBitmapInterpolationMode>,
     force_raw: bool,
     half: bool,
+    raw_full: bool,
+    progressive: bool,
     emit: &mut dyn FnMut(View),
 ) -> Result<View> {
+    // 大 PNG：流式解码，缩小场景边解边上屏（渐进），原尺寸也走这条直接出图。
+    // WIC 解一张 8000×6000 的 16bit PNG 实测 5 秒，这里 1.5 秒。
+    // 小图仍留给 WIC（不动它们既有的 alpha/缩放口径）；隔行、解到一半出错
+    // 同样返回 None，回落到下面 WIC 原路径。
+    if !force_raw
+        && mode.is_none()
+        && crate::pngfast::enabled(path)
+        && (progressive || crate::pngfast::big(path))
+    {
+        // 不再判方向：`preview::orientation` 只解 TIFF / JPEG 头，PNG 恒返回 1，
+        // 原来那条 `progressive || orientation <= 1` 只会让人误以为渐进路径漏了摆正。
+        if let Some(v) = crate::pngfast::decode_view_emit(path, bw, bh, emit) {
+            return Ok(v);
+        }
+    }
     if preview::is_raw(path) {
         // RAW 显示口径（2026-11-20 用户改定，取代 11-16 那版）：
         // ① **看图一律预览优先**——查看档与全屏档同一口径：有档内预览就显示预览，
@@ -1650,7 +1792,7 @@ pub fn decode_view_mode_emit(
         //    不解原图全幅；显影观感向预览看齐（align_look + display_finish）。
         // ③ **真解析全幅只在编辑/编码窗口**：decode_view_raw 传 force_raw=true、
         //    bw/bh=0，要的就是原尺寸真数据；测速工具也走这条口径。
-        if !force_raw {
+        if !force_raw && !raw_full {
             if let Some(v) = preview_view(path, bw, bh) {
                 return Ok(v);
             }
@@ -1679,11 +1821,34 @@ pub fn decode_view_mode_emit(
         } else {
             (bw, bh)
         };
-        if let Some(v) = rawler_view_emit(path, bw, bh, emit) {
+        if let Some(v) = rawler_view_emit(path, bw, bh, progressive, emit) {
             return Ok(v);
         }
         if let Some(v) = embedded_view(path, bw, bh) {
             return Ok(v);
+        }
+    }
+    // 档内缩略图优先（2026-11-26 用户定）：带内嵌预览的容器先看预览撑不撑得起
+    // 画布，撑得起就直接用它出图，不读整幅（TIFF 大图这一步省得最多）。
+    // 门槛沿用 RAW 那条：预览源长边不到画布长边一半（放大超过 2 倍）就不用。
+    // 条保险：预览必须比原图小（别把主图里的 JPEG 段当预览）、
+    // 宽高比要和原图对得上（允许 90° 差）。只走查看模式的口径（half=true）；
+    // 全屏与 1:1 追求精度，仍按盒子/全幅真解码，不吃预览。
+    if half && !force_raw && bw > 0 && bh > 0 && has_embedded(path) {
+        if let Ok((nw, nh)) = open_size(path) {
+            if nw > 0 && nh > 0 && (bw < nw || bh < nh) {
+                if let Some((v, src_max)) = embedded_view_sized(path, bw, bh) {
+                    let near = |a: f64, b: f64| ((a - b) / b).abs() <= 0.04;
+                    let ar_v = v.w as f64 / v.h.max(1) as f64;
+                    let ar_n = nw as f64 / nh as f64;
+                    if (near(ar_v, ar_n) || near(ar_v, 1.0 / ar_n))
+                        && (src_max as u64) * 2 >= bw.max(bh) as u64
+                        && src_max < nw.max(nh)
+                    {
+                        return Ok(v);
+                    }
+                }
+            }
         }
     }
     if let Some(v) = psd_view(path, bw, bh) {
@@ -1694,7 +1859,19 @@ pub fn decode_view_mode_emit(
     if crate::exrfast::enabled()
         && path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("exr"))
     {
+        // 有缓存档就一趟出图（现在的方式）；没有才边解边交预览帧。
+        if progressive && !tier_cached(path) {
+            if let Some(v) = crate::exrfast::decode_view_emit(path, bw, bh, emit) {
+                return Ok(v);
+            }
+        }
         if let Some(v) = crate::exrfast::decode_view(path, bw, bh) {
+            return Ok(v);
+        }
+    }
+    // HDR：有缓存档就一趟出图；没有才边解边交预览帧。
+    if progressive && !tier_cached(path) {
+        if let Some(v) = hdr_view_emit(path, bw, bh, emit) {
             return Ok(v);
         }
     }
@@ -1713,6 +1890,13 @@ pub fn decode_view_wic(path: &str, bw: u32, bh: u32) -> Result<View> {
     unsafe { wic_view(path, bw, bh, None) }
 }
 
+/// 看图线整份读盘的上限。WIC 从文件名解码是按 4KB 小缓冲往盘上读的：
+/// 一张 8000×6000 的 16bit PNG（253MB）走文件名要 4 秒，顺序 read 只要约 0.4 秒，
+/// 解码本身不到 0.1 秒——慢在全在盘上。这里给看图线单独放宽到 512MB，
+/// 让这类图也能先整份读进内存再交 WIC 内存流；缩略图线仍走 160MB 的老上限。
+/// 再大的档（1.9GB TIF）不读进内存，宁可慢也不把整档塞进去。
+const VIEW_MEM_MAX: u64 = 512 * 1024 * 1024;
+
 unsafe fn wic_view(
     path: &str,
     bw: u32,
@@ -1721,12 +1905,28 @@ unsafe fn wic_view(
 ) -> Result<View> {
     unsafe {
         let factory = FACTORY.with(|f| f.clone());
-        let decoder = factory.CreateDecoderFromFilename(
-            &HSTRING::from(path),
-            None,
-            GENERIC_READ,
-            WICDecodeMetadataCacheOnDemand,
-        )?;
+        // 先整份读进内存再解：比 CreateDecoderFromFilename 的 4KB 缓冲快一个数量级。
+        // bytes 必须活到 source_to_box_bgra_mode 返回（WIC 内存流借用不复制）。
+        let bytes = read_all_max(path, VIEW_MEM_MAX);
+        let stream = bytes.as_ref().and_then(|b| {
+            let s = factory.CreateStream().ok()?;
+            s.InitializeFromMemory(b).ok()?;
+            Some(s)
+        });
+        // 内存流解码器不认（个别第三方组件）就回落文件名直读，别让整条看图线断掉。
+        let decoder = match stream.as_ref().and_then(|s| {
+            factory
+                .CreateDecoderFromStream(s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()
+        }) {
+            Some(d) => d,
+            None => factory.CreateDecoderFromFilename(
+                &HSTRING::from(path),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )?,
+        };
         let frame = decoder.GetFrame(0)?;
         let (mut nw, mut nh) = (0u32, 0u32);
         frame.GetSize(&mut nw, &mut nh)?;
@@ -1738,6 +1938,9 @@ unsafe fn wic_view(
         // 同上：WIC 在存储方向里 fit，竖拍档先把盒子换回存储方向。
         let o = preview::orientation(path);
         let (cbw, cbh) = if o >= 5 && bw > 0 && bh > 0 { (bh, bw) } else { (bw, bh) };
+        // 插值档回项目既定口径：mode=None 时由 pick_mode 决定（大图 Linear）。
+        // 曾针对大缩比强塞 Fant 抗杂点，实测在这张 16bit 大 PNG 上比 Linear 慢 650ms，
+        // 是负优化，已撤。杂点问题另用缓存/抖动处理，不在这里改插值。
         let (mut w, mut h, mut px) =
             crate::dec::source_to_box_bgra_mode(&factory, &frame, cbw, cbh, mode)?;
         crate::dec::orient(&mut px, &mut w, &mut h, o);

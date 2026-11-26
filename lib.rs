@@ -13,20 +13,20 @@ pub mod dec;
 pub mod acr3_tone;
 pub mod dcp;
 pub mod denoise_art;
-pub mod dx12;         
-pub mod gpu;          
-pub mod gpu_edit;     
-pub mod gpu_display;  
-pub mod gpu_lut;      
-pub mod gpu_session;  
-pub mod gpu_pipe;     
+pub mod dx12;
+pub mod gpu;
+pub mod gpu_edit;
+pub mod gpu_lut;
+pub mod gpu_pipe;
+// [EDIT-OFF] 编辑专用 GPU 模块移除（2026-11-26）：gpu_session/gpu_display 已删。
+// 保留 dx12/gpu/gpu_edit/gpu_pipe 是看图显影必需（RLD 锐化 + ART stage 链）。
 pub mod lens;
 pub mod libraw;
 pub mod drag;
 pub mod drop;
 pub mod texture_boost;
 pub mod edit;
-pub mod editor;
+// [EDIT-OFF] 编辑窗模块移除（2026-11-26）：editor.rs 已删除，git 快照 30369ddb 可恢复。
 pub mod encode;
 pub mod exif;
 pub mod exrfast;
@@ -48,6 +48,7 @@ pub mod pick;
 pub mod pool;
 pub mod preview;
 pub mod psd;
+pub mod pngfast;
 pub mod rawdev;
 pub mod refwin;
 pub mod scan;

@@ -818,15 +818,7 @@ const BTNS: &[BtnDef] = &[
         off: false,
         caret: false,
     },
-    BtnDef {
-        id: M_EDITOR,
-        slot: "editor",
-        label: "编辑",
-        icon: Ik::Edit,
-        sep: false,
-        off: false,
-        caret: false,
-    },
+    // [EDIT-OFF] 编辑模式移除（2026-11-26）：底坞「编辑」按钮删除，见 git 快照 30369ddb。
     BtnDef {
         id: M_REF,
         slot: "ref",
@@ -1195,7 +1187,7 @@ const CTX_MENU: &[MenuItem] = &[
     // 以后只从左栏进（他 2026-11-02 定）。Ctrl+Shift+E 照旧有效。
     mi("以图搜图(&S)", "", M_FINDSIM),
     msub("图片对比(&P)", CMP_MENU),
-    mi("编辑图像(&E)...", "", M_EDITOR),
+    // [EDIT-OFF] 编辑模式移除（2026-11-26）：右键「编辑图像」删除，见 git 快照 30369ddb。
     mi("格式转换(&E)...", "Ctrl+E", M_CONV),
     msep(),
     mi("选取全部文件(&L)", "Ctrl+A", M_ALL),
@@ -1592,6 +1584,9 @@ struct App {
     /// 详细资料档每一行的大小、修改时间。按完整路径记，画的时候不再每帧碰盘。
     stats: HashMap<String, (u64, String)>,
     queued: HashSet<usize>,
+    /// 本目录预热的状态：0 = 还没决定，1 = 已整份排进池子，2 = 目录太大不预热。
+    /// 换目录 / 重启池子时清零。
+    warm_state: u8,
     pool: Option<Pool>,
     got: usize,
     err: usize,
@@ -2960,6 +2955,7 @@ fn app() -> &'static Mutex<App> {
             bpps: HashMap::new(),
             stats: HashMap::new(),
             queued: HashSet::new(),
+            warm_state: 0,
             pool: None,
             got: 0,
             err: 0,
@@ -4224,7 +4220,7 @@ impl App {
             paths,
             bw,
             bh,
-            4,
+            8,
             true,
             self.fix_mode,
             self.mode == Mode::Detail,
@@ -4237,6 +4233,8 @@ impl App {
         self.got = 0;
         self.err = 0;
         self.t0 = Instant::now();
+        // 新池子：这个目录的整份预热还没排过，让 feed 再排一次。
+        self.warm_state = 0;
     }
 
     /// 按三个过滤开关把列表筛一遍。第一格那个"上一级"是回家的路，藏着就回不去了，永远留着。
@@ -4640,7 +4638,52 @@ impl App {
         let rc = client(hwnd);
         let z = zones(self, rc, menu_h(hwnd));
         self.clamp_scroll(z.grid);
+        // 进目录先把整份缩略图排进池子：滚到哪一格都是内存里的现成图。
+        self.queue_all();
         self.queue_visible(z.grid);
+    }
+
+    /// 整份预热的内存预算：约 1.5GB。一档缩略图按格子实际尺寸算像素，
+    /// 226×156 的那档约 141KB，折算下来能装一万张上下。再大的目录
+    /// 退回「可见区 + 前后两屏」的滚动预取，避免把内存吃光。
+    const WARM_BYTES: usize = 1536 * 1024 * 1024;
+
+    /// 这个目录能预热多少张：按 `WARM_BYTES` 和实际格子尺寸折算，至少 1000 张。
+    fn warm_cap(&self) -> usize {
+        let (bw, bh) = self.tbox();
+        let per = (bw.max(1) as usize) * (bh.max(1) as usize) * 4;
+        (Self::WARM_BYTES / per.max(1)).max(1000)
+    }
+
+    /// 进目录后一次性把全目录图片排进池子。盘子已有档的只解一张小 JPEG，
+    /// 没有的就现做一张（首次进目录会慢一些，之后都走内存）。
+    fn queue_all(&mut self) {
+        if self.warm_state != 0 || !self.wants_thumb() {
+            return;
+        }
+        let n = self.entries.iter().filter(|e| e.is_image).count();
+        if n == 0 {
+            return;
+        }
+        if n > self.warm_cap() {
+            // 太大：记下结论，别每帧再数一遍；滚动预取照旧负责。
+            self.warm_state = 2;
+            return;
+        }
+        let mut fresh = Vec::with_capacity(n);
+        for (i, e) in self.entries.iter().enumerate() {
+            if !e.is_image || self.thumbs.contains_key(&i) || self.queued.contains(&i) {
+                continue;
+            }
+            self.queued.insert(i);
+            fresh.push(i);
+        }
+        if let Some(p) = &self.pool {
+            if !fresh.is_empty() {
+                p.submit(&fresh);
+            }
+        }
+        self.warm_state = 1;
     }
 
     /// 设置页改草稿后，进程内其它窗口（编辑窗/参考窗/浮窗/查看窗）的图标大小来自
@@ -4986,10 +5029,13 @@ impl App {
         p.prioritize(&vis);
         // 队里那些早就滚出视野的当场撤掉：身后留一屏（往回滚不至于空白），
         // 身前留着刚才按滚动方向多排的那几屏。撤掉的从「已排队」里摘掉，滚回去还能重排。
-        let from = first.saturating_sub(span.max(1));
-        let to = (last + ahead).min(self.entries.len());
-        for i in p.revoke(|i| i >= from && i < to) {
-            self.queued.remove(&i);
+        // 整份预热过的目录不撤：那批任务的目的就是让全目录都进内存。
+        if self.warm_state != 1 {
+            let from = first.saturating_sub(span.max(1));
+            let to = (last + ahead).min(self.entries.len());
+            for i in p.revoke(|i| i >= from && i < to) {
+                self.queued.remove(&i);
+            }
         }
     }
 
@@ -7253,7 +7299,7 @@ unsafe fn view_icon(
             Some(g) => draw_glyph_box(hdc, g, x, y, w, h, col, bg),
             None => icon_box(hdc, Ik::Clock, x, y, w, h, col, bg),
         },
-        I::Edit => icon_box(hdc, Ik::Edit, x, y, w, h, col, bg),
+        // [EDIT-OFF] 编辑模式移除（2026-11-26）：I::Edit 绘制分支删除（viewer::Icon::Edit 已删）。
         I::Move => icon_box(hdc, Ik::Move, x, y, w, h, col, bg),
         I::Copy => icon_box(hdc, Ik::Copy, x, y, w, h, col, bg),
         I::Del => icon_box(hdc, Ik::Del, x, y, w, h, col, bg),
@@ -7345,7 +7391,7 @@ unsafe fn view_icon_sq(
             Some(g) => draw_glyph(hdc, g, x, y, sz, col, bg),
             None => icon(hdc, Ik::Clock, x, y, sz, col, bg),
         },
-        I::Edit => icon(hdc, Ik::Edit, x, y, sz, col, bg),
+        // [EDIT-OFF] 编辑模式移除（2026-11-26）：I::Edit 绘制分支删除（viewer::Icon::Edit 已删）。
         I::Move => icon(hdc, Ik::Move, x, y, sz, col, bg),
         I::Copy => icon(hdc, Ik::Copy, x, y, sz, col, bg),
         I::Del => icon(hdc, Ik::Del, x, y, sz, col, bg),
@@ -24402,8 +24448,8 @@ unsafe fn sim_intro(hwnd: HWND) {
     open_ask(hwnd, "以图搜图 · 第一次使用", body, false, M_FINDSIM);
 }
 
-/// 找不回的那类删除先弹确认框（彻底删除、删类别）；正文按命令现取，点"是"后才重发原命令。
-/// 进回收站的那条不问——回收站里能还原。
+/// 三种删除都先弹确认框（进回收站、彻底删除、删类别）；正文按命令现取，
+/// 点"是"后才重发原命令。
 unsafe fn ask_delete(hwnd: HWND, id: usize) {
     let (title, body) = if id == M_CAT_DEL {
         let (cid, name) = {
@@ -24453,10 +24499,17 @@ unsafe fn ask_delete(hwnd: HWND, id: usize) {
             refresh(hwnd);
             return;
         }
-        (
-            "彻底删除",
-            format!("把选中的 {n} 个文件彻底删掉？\n\n不进回收站，删掉就找不回了。"),
-        )
+        if id == M_DEL {
+            (
+                "删除到回收站",
+                format!("把选中的 {n} 个文件放进回收站？\n\n以后还能从回收站还原。"),
+            )
+        } else {
+            (
+                "彻底删除",
+                format!("把选中的 {n} 个文件彻底删掉？\n\n不进回收站，删掉就找不回了。"),
+            )
+        }
     };
     open_ask(hwnd, title, &body, true, id);
 }
@@ -26924,39 +26977,8 @@ fn retire_overlay(legacy: &Path) {
     }
 }
 
-/// 打开编辑器窗口。整合进主程序后，编辑器是主进程内的一个窗口（和查看窗口同一范式），
-/// 由主消息循环驱动；保存后仍通过 WM_COPYDATA 回传主窗口，主窗口在 WM_EDIT_SAVED 重扫目录。
-unsafe fn launch_editor(hwnd: HWND, path: &str) {
-    // 只有编辑链才用 GPU，而且它走的是 dx12::shared() 那台设备（gpu::DEVICE 是 RLD
-    // 独立那条，现在只有测试在用）。后台把共享设备建起来，和建窗并行；PSO 仍在
-    // gpu_session/gpu_pipe 首次用到时编译。失败静默忽略，执行阶段照旧报错。
-    std::thread::spawn(|| {
-        let _ = xsee_host::dx12::shared();
-    });
-    let (skin, density) = {
-        let g = app_lock();
-        (g.skin.clone(), g.density.clone())
-    };
-    // 编辑窗抄主窗外框来摆，四扇窗的顶条/底坞/左栏在屏幕上才落在同一处（切窗动效的前提）。
-    let mut frame = RECT::default();
-    let icon = IsIconic(hwnd).as_bool();
-    let frame = if !icon
-        && GetWindowRect(hwnd, &mut frame).is_ok()
-        && frame.right > frame.left
-        && frame.bottom > frame.top
-    {
-        Some(frame)
-    } else {
-        None
-    };
-    let ok = xsee_host::editor::open_with(hwnd, path, &skin, &density, frame);
-    if ok {
-        app_lock().msg = format!("已在编辑器中打开 {}", stem(path));
-    } else {
-        app_lock().msg = "编辑器窗口创建失败".to_string();
-    }
-    refresh(hwnd);
-}
+// [EDIT-OFF] 编辑窗入口移除（2026-11-26）：launch_editor 整段删除（原在 26929~26961）。
+// 原实现见 git 快照 30369ddb。保存回传链 WM_EDIT_SAVED 一并保留（无害死代码，避免牵动消息号）。
 
 /// 一批转换的结果：(成功, 跳过, 失败, 是不是中途停的)。开始下一批时重写。
 static CONV_LAST: Mutex<(usize, usize, usize, bool)> = Mutex::new((0, 0, 0, false));
@@ -33531,7 +33553,7 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
     match btn {
         M_EDIT => {
             let mut v = vec![
-                BItem::new("在编辑器中打开(&O)", M_EDITOR),
+                // [EDIT-OFF] 编辑模式移除（2026-11-26）：▾「在编辑器中打开」删除，见 git 快照 30369ddb。
                 BItem::new("以外部程序打开(&P)...", M_EXTAPP),
                 BItem::new("方向右转 90°（只改标记，不重编码）", M_REORIENT_R),
                 BItem::new("方向左转 90°（只改标记，不重编码）", M_REORIENT_L),
@@ -33847,9 +33869,8 @@ unsafe fn save_clip_image(hwnd: HWND, v: &xsee_host::View) -> String {
 }
 
 unsafe fn command(hwnd: HWND, id: usize) {
-    // 删除进回收站不用问：回收站里能还原。找不回的这两类（彻底删除、删类别）
-    // 先过确认框，点过"是"的那次带 ask_go 标记，才真的往下执行
-    if matches!(id, M_CAT_DEL | M_DEL_PERM) {
+    // 进回收站与彻底删除都先过确认框：点过"是"的那次带 ask_go 标记，才真的往下执行
+    if matches!(id, M_CAT_DEL | M_DEL | M_DEL_PERM) {
         let go = app_lock().ask_go;
         if go != id {
             ask_delete(hwnd, id);
@@ -34627,6 +34648,22 @@ unsafe fn command(hwnd: HWND, id: usize) {
             } else {
                 clip::delete_to_recycle(&paths)
             };
+            // 删除失败要弹一个确认框：只写状态栏一行太容易漏看。
+            // 最常见的失败是文件被占用（NTFS 把「未共享删除」报成 ACCESS_DENIED，
+            // 资源管理器就写成「需要管理员权限」），所以正文里直接给出处置办法。
+            if let Err(ref e) = res {
+                let body = format!(
+                    "{e}\n\n文件可能正被其他程序打开（本软件的缩略图预览也会占用）。\n关掉占用它的程序后重试；仍失败可用管理员权限删除。"
+                );
+                unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        &windows::core::HSTRING::from(body),
+                        &windows::core::HSTRING::from("删除失败"),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
             let ok = res.is_ok();
             {
                 let mut g = app_lock();
@@ -34885,15 +34922,8 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 }
             }
         }
-        M_EDITOR => {
-            let p = app_lock().selected_paths().into_iter().next();
-            if let Some(p) = p {
-                launch_editor(hwnd, &p);
-            } else {
-                app_lock().msg = "没有选中文件".to_string();
-                refresh(hwnd);
-            }
-        }
+        // [EDIT-OFF] 编辑窗命令分支移除（2026-11-26）：M_EDITOR 常量保留（供菜单/位图等索引对齐），
+        // 但不再有入口分发到这里；原实现见 git 快照 30369ddb。
         M_BATCH => open_dlg(hwnd, DlgKind::BatchRename),
         M_DBBACKUP => {
             let stamp = unsafe { stamp_now() };
@@ -37565,9 +37595,7 @@ fn cmd_of(c: xsee_host::viewer::Cmd) -> (usize, bool) {
     match c {
         Open => (M_OPEN, false),
         Explore => (M_EXPL, true),
-        // 大图工具条上那颗「编辑」直接开编辑窗，不弹下拉：那一串（外部程序、
-        // 转方向、外部命令）在列表的工具栏和右键里都有。
-        Edit => (M_EDITOR, false),
+        // [EDIT-OFF] 编辑模式移除（2026-11-26）：viewer::Cmd::Edit 变体已删，映射同步删除。
         Delete => (M_DEL, true),
         Prop => (M_PROP, false),
         Up => (M_UP, true),
@@ -38194,6 +38222,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        // 大图在等解码/显影：系统自带的「箭头 + 忙碌圈」。
+        WM_SETCURSOR => {
+            if xsee_host::viewer::waiting() {
+                unsafe {
+                    let c = LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default();
+                    SetCursor(Some(c));
+                }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         // 带 WS_THICKFRAME 的窗口，系统还会默认描一圈非客户区边框：激活时左上有
         // 白高光、右下深灰阴影，失焦时整圈变浅。客户区已经铺满窗口，这圈是多余的。
         WM_NCPAINT => LRESULT(0),
@@ -39492,13 +39532,8 @@ fn main() {
             // 只认得的后缀才这么办：不认得的留在格子里，走 shell 那条分支会
             // 又把 Xsee 叫起来（它就是这些格式自己），双击一下起一串进程。
             if scan::is_image(&start) {
-                // 无人值守自测入口：XSEE_AUTO_EDIT=1 时直接进编辑窗（等同点「编辑」），
-                // 省掉「先开查看窗、再点一下」那一步。平时不设这个变量，行为不变。
-                if std::env::var("XSEE_AUTO_EDIT").map(|v| v == "1").unwrap_or(false) {
-                    launch_editor(hwnd, &start);
-                } else {
-                    spawn_viewer(Path::new(&start), hwnd, None);
-                }
+                // [EDIT-OFF] 编辑模式移除（2026-11-26）：XSEE_AUTO_EDIT 自测后门删除，统一走看图。
+                spawn_viewer(Path::new(&start), hwnd, None);
             }
         }
         request_pv(hwnd);
