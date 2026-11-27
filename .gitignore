@@ -15,3 +15,6 @@
 # 调试日志 / 验证截图（程序或探针运行时产生的临时产物）
 /dbg_*.log
 /gpu_*_verify*.png
+
+# 本地运行数据（分类库 catalog / 其备份 / debug-run 快照，随机器走，不入库）
+/resources/data/
