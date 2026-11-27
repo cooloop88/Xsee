@@ -1,8 +1,9 @@
 //! Radiance HDR（.hdr / .pic）的抽样解码。
 //!
-//! 这类文件是环境贴图，缩略图和大图预览只需要"看出这是什么"，不需要原始分辨率：
-//! 解全图要展开一亿个像素成浮点（1.2 GB 内存、一秒多），而只解目标高度那几十上百条
-//! 扫描线，像素量只剩百分之一二，画质在缩略图这一档肉眼没有区别。
+//! 这类文件是环境贴图，缩略图只需要"看出这是什么"，不需要原始分辨率：
+//! 解全图要展开上亿个像素成浮点（1.2 GB 内存、一秒多），缩略图这一档只解目标高度
+//! 那几十上百条扫描线就够。**目标尺寸接近原图时（全屏 / 1:1 / 大查看档）不再抽样**，
+//! 覆盖到的源行全部解出并按面积平均——抽样会把垂直方向的细节丢掉，屏幕上就是糊的。
 //!
 //! 格式：文字头 + 空行 + 分辨率行 + 像素流。像素流有四种写法，这里都认：
 //! 新式 RLE（每行 4 字节头 2,2,hi,lo）、旧式 RLE（1,1,hi,lo）、平面 RGBE、以及
@@ -54,12 +55,21 @@ fn decode_inner(
     // 这是"带太阳的天空"，曝光会按普通场景给，天空整片白掉。
     // 表里直接记目标行号，不能用源行号反算归属：档高只有一两行时，
     // 代表行反算会落进相邻桶，被抢走的桶一个像素都没有，输出成整行 0。
+    // 每个目标行要解哪些源扫描线。
+    // 目标尺寸接近原图（全屏 / 1:1 / 大查看档）时把覆盖到的源行**全部**解出：
+    // 只抽一条等于把 band-1 条源行丢掉，垂直方向少掉八九成细节——19696×9848
+    // 的档缩到 4K 全屏 band≈5，屏幕上就是糊的（2026-11-27 用户报）。
+    // 大缩比（缩略图那种，band>16）仍按原公式抽，最多 8 条，不拖慢格子。
     let mut special = vec![-1i32; hu];
     for ty in 0..tuh {
         let y0 = ty * hu / tuh;
         let y1 = ((ty + 1) * hu / tuh).max(y0 + 1).min(hu);
         let band = y1 - y0;
-        let n = (band / 16).clamp(1, 8);
+        let n = if band <= 16 {
+            band
+        } else {
+            (band / 16).clamp(1, 8)
+        };
         for j in 0..n {
             let rep = (y0 + ((j * 2 + 1) * band) / (2 * n)).min(y1 - 1);
             // 扫描线 k 对应源行 y：-Y 自上而下，+Y 自下而上。
@@ -371,11 +381,23 @@ fn add_row(
         return;
     }
     let base = ty * tuw;
+    let et = exp_table();
     for i in 0..wu {
         let x = if flip_x { wu - 1 - i } else { i };
         let tx = (x * tuw / wu).min(tuw - 1);
         let o = i * 4;
-        let (cr, cg, cb) = rgbe(&row[o..o + 4]);
+        let e = row[o + 3] as usize;
+        // RGBE → 线性 RGB。指数 0 表示黑色；倍数查表，别在像素循环里调 powi。
+        let (cr, cg, cb) = if e == 0 {
+            (0.0f32, 0.0f32, 0.0f32)
+        } else {
+            let f = et[e];
+            (
+                row[o] as f32 * f,
+                row[o + 1] as f32 * f,
+                row[o + 2] as f32 * f,
+            )
+        };
         let d = (base + tx) * 3;
         let (vr, vg, vb) = (cr * exposure, cg * exposure, cb * exposure);
         acc[d] += vr;
@@ -578,12 +600,15 @@ fn read_scanline(data: &[u8], p: &mut usize, w: usize, row: &mut [u8], want: boo
     Some(want)
 }
 
-/// RGBE → 线性 RGB。指数 0 表示黑色。
-fn rgbe(p: &[u8]) -> (f32, f32, f32) {
-    let e = p[3] as i32;
-    if e == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let f = (2.0f32).powi(e - 136);
-    (p[0] as f32 * f, p[1] as f32 * f, p[2] as f32 * f)
+/// RGBE 的指数 → 线性倍数（2^(e-136)）。全解大幅面图时每像素调一次 powi 太贵，
+/// 预先摊成 256 项的表；值与 `2.0f32.powi(e - 136)` 逐位一致。
+fn exp_table() -> &'static [f32; 256] {
+    static T: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut a = [0f32; 256];
+        for (i, v) in a.iter_mut().enumerate() {
+            *v = (2.0f32).powi(i as i32 - 136);
+        }
+        a
+    })
 }

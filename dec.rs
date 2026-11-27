@@ -1139,6 +1139,21 @@ fn scale_bgra_prof(
     mode: WICBitmapInterpolationMode,
     prof: Option<&[u8]>,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    let buf = scale_copy_bgra(factory, src, tw, th, mode, prof, true)?;
+    Ok((tw, th, buf))
+}
+
+/// 单级缩放：WIC 缩放 -> 32bppBGRA。`color` 为真时顺带做一次色域转换（要在全链
+/// 只做一次，多级时只在首级开）。
+fn scale_copy_bgra(
+    factory: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+    tw: u32,
+    th: u32,
+    mode: WICBitmapInterpolationMode,
+    prof: Option<&[u8]>,
+    color: bool,
+) -> Result<Vec<u8>> {
     let stride = tw * 4;
     let mut buf = vec![0u8; stride as usize * th as usize];
     unsafe {
@@ -1155,7 +1170,11 @@ fn scale_bgra_prof(
         let conv = factory.CreateFormatConverter()?;
         // 有色要转就先转：转换器接的是那条色彩变换链，本身只当一次通道拷贝
         let base: &IWICBitmapSource = if same { src } else { &scaler };
-        let m = managed_prof(factory, src, base, prof);
+        let m = if color {
+            managed_prof(factory, src, base, prof)
+        } else {
+            None
+        };
         let srcfmt: &IWICBitmapSource = match &m {
             Some(ct) => ct,
             None => base,
@@ -1171,8 +1190,90 @@ fn scale_bgra_prof(
         let s: &IWICBitmapSource = &conv;
         s.CopyPixels(std::ptr::null(), stride, &mut buf)?;
     }
-    Ok((tw, th, buf))
+    Ok(buf)
 }
+
+/// 多级缩小的中间位图上限。第一级中间图就要几百 MB 的档不为这一帧硬扛，
+/// 退回 Fant 一次性面积平均（慢一点，但不走样）。
+const HQ_STAGE_MAX_BYTES: u64 = 192 << 20;
+
+/// 查看档的高质量缩放：内接目标框；缩小倍率大时逐级减半再落到目标。
+///
+/// WIC 的线性档一次只采 2×2，把几千像素直接缩到屏幕档会丢高频——纹理被采成
+/// 噪点、边缘发硬，观感就是"锐化过头"。每级恰好 2:1 时双线性正好是 2×2 面积
+/// 平均，级联起来与帐篷核同量级；中间位图只有上一级的一半，内存可控。
+/// 超大档退回 Fant（面积平均，内存低），宁可慢也不留下走样。
+pub fn source_to_box_bgra_hq(
+    factory: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+    bw: u32,
+    bh: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let (mut nw, mut nh) = (0u32, 0u32);
+        src.GetSize(&mut nw, &mut nh)?;
+        let (tw, th) = fit(nw, nh, bw, bh);
+        let down = (nw as f64 / tw as f64).max(nh as f64 / th as f64);
+        // 缩小不到 2 倍：单级的 2×2 采样窗已覆盖面积，常规口径即可。
+        if down <= 2.0 {
+            return scale_bgra(factory, src, tw, th, pick_mode(tw, th));
+        }
+        // 级尺寸：每次减半，直到两轴都落进目标的 2 倍以内，最后一级到目标。
+        let mut stages: Vec<(u32, u32)> = Vec::new();
+        let (mut cw, mut ch) = (nw.max(1), nh.max(1));
+        loop {
+            let nw2 = ((cw as u64 + 1) / 2).max(1) as u32;
+            let nh2 = ((ch as u64 + 1) / 2).max(1) as u32;
+            if nw2 <= tw.saturating_mul(2) && nh2 <= th.saturating_mul(2) {
+                stages.push((tw, th));
+                break;
+            }
+            stages.push((nw2, nh2));
+            cw = nw2;
+            ch = nh2;
+            // 防御坏尺寸：级数正常不会超过 24 级。
+            if stages.len() > 24 {
+                stages.clear();
+                stages.push((tw, th));
+                break;
+            }
+        }
+        if (stages[0].0 as u64) * (stages[0].1 as u64) * 4 > HQ_STAGE_MAX_BYTES {
+            return scale_bgra(factory, src, tw, th, WICBitmapInterpolationModeFant);
+        }
+        let mut cur: Option<IWICBitmapSource> = None;
+        for (i, &(sw2, sh2)) in stages.iter().enumerate() {
+            let from: &IWICBitmapSource = match &cur {
+                Some(b) => b,
+                None => src,
+            };
+            // 色域转换只在首级做一次；后面都是 sRGB 数值，重复转会偏色。
+            let buf = scale_copy_bgra(
+                factory,
+                from,
+                sw2,
+                sh2,
+                WICBitmapInterpolationModeLinear,
+                None,
+                i == 0,
+            )?;
+            if i + 1 == stages.len() {
+                return Ok((sw2, sh2, buf));
+            }
+            let bmp = factory.CreateBitmapFromMemory(
+                sw2,
+                sh2,
+                &GUID_WICPixelFormat32bppBGRA,
+                sw2 * 4,
+                &buf,
+            )?;
+            cur = Some(bmp.cast::<IWICBitmapSource>()?);
+        }
+        // 走不到这里（stages 至少一级）；留个稳妥的收尾。
+        scale_bgra(factory, src, tw, th, pick_mode(tw, th))
+    }
+}
+
 
 /// 只解一块区域，1:1 不缩放。超大图放大时补清晰层用的。
 /// 实测 276 MP 的 JPEG：整张原尺寸 1.06 GB / 1.6 秒，裁 3072x1728 一块

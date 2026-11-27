@@ -1,6 +1,4 @@
-use std::sync::OnceLock;
-
-use crossbeam_channel::{Receiver, Sender, bounded};
+use std::sync::{Condvar, Mutex, OnceLock};
 use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{
@@ -445,8 +443,23 @@ fn grow_to_full(path: &str, buf: &mut Vec<u8>) -> bool {
     if f.seek(SeekFrom::Start(buf.len() as u64)).is_err() {
         return false;
     }
-    buf.reserve(len as usize - buf.len());
-    f.read_to_end(buf).is_ok() && buf.len() as u64 == len
+    // 同 `read_all_max`：补容量也要能失败。补不动就交回按文件名解，不 abort。
+    if buf.try_reserve(len as usize - buf.len()).is_err() {
+        return false;
+    }
+    // 一截截补，文件比预期大时不越界、也不再涨容量。
+    let mut chunk = [0u8; 256 * 1024];
+    while (buf.len() as u64) < len {
+        let n = match f.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        let room = (len as usize).saturating_sub(buf.len());
+        let take = n.min(room);
+        buf.extend_from_slice(&chunk[..take]);
+    }
+    buf.len() as u64 == len
 }
 
 /// 尺寸：先按档头嗅（jpg/png/gif/bmp/psd/tiff 都认得），嗅不出来让 WIC 从内存流
@@ -831,16 +844,37 @@ fn placeholder(bw: u32, bh: u32) -> Thumb {
     }
 }
 
-struct Permit(Sender<()>);
+struct Permit;
+
+/// 大图令牌闸：`live` 是正在解的张数，上限**每次取令牌时现算**。
+struct BigGate {
+    live: Mutex<usize>,
+    cv: Condvar,
+}
+
+fn big_gate() -> &'static BigGate {
+    static G: OnceLock<BigGate> = OnceLock::new();
+    G.get_or_init(|| BigGate {
+        live: Mutex::new(0),
+        cv: Condvar::new(),
+    })
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        let g = big_gate();
+        let mut n = g.live.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        drop(n);
+        g.cv.notify_one();
     }
 }
 
-/// 大图槽数：按当前可用物理内存定，空得多就多放几张一起解。
-/// 每张大图全幅位图约 200–400 MB，槽数只在启动后第一次取，之后不再变。
+/// 大图槽数：按**当前**可用物理内存定，空得多就多放几张一起解。
+/// 每张大图全幅位图约 200–400 MB，而整份读盘的上限已经到 512 MB——
+/// 这个数必须现算：开软件时内存宽裕、后来被别的程序吃掉（三维/渲染软件）时，
+/// 槽数要跟着收。定死第一次那个数，机器一紧张就会把一屏大图顶成十几个 GB，
+/// 再大的 `Vec` 分配失败在 Rust 里是直接 abort（没有 panic 日志，进程瞬退）。
 fn big_slots() -> usize {
     unsafe {
         let mut m = windows::Win32::System::SystemInformation::MEMORYSTATUSEX {
@@ -857,24 +891,27 @@ fn big_slots() -> usize {
             if gb >= 8 {
                 return 4;
             }
+            if gb >= 4 {
+                return 2;
+            }
+            return 1;
         }
     }
     2
 }
 
-/// 大图令牌通道：同时最多 `big_slots()` 张大图在解，多出来的 worker 在这儿停着等，
-/// 不占 CPU——机器内存紧张时自动退回两槽，不把一屏图顶成几个 GB。
+/// 大图令牌：同时最多 `big_slots()` 张大图在解，多出来的 worker 在这儿停着等，
+/// 不占 CPU。可用内存一少，上限当场收，不把一屏图顶成几个 GB。
 fn big_permit() -> Option<Permit> {
-    static SLOT: OnceLock<(Sender<()>, Receiver<()>)> = OnceLock::new();
-    let (tx, rx) = SLOT.get_or_init(|| {
-        let n = big_slots();
-        let (tx, rx) = bounded::<()>(n);
-        for _ in 0..n {
-            let _ = tx.send(());
+    let g = big_gate();
+    let mut n = g.live.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if *n < big_slots() {
+            *n += 1;
+            return Some(Permit);
         }
-        (tx, rx)
-    });
-    rx.recv().ok().map(|_| Permit(tx.clone()))
+        n = g.cv.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// 整份读进内存的上限。超过的（全尺寸 TIF 那种几百 MB 起的）还是让 WIC 直读。
@@ -897,8 +934,30 @@ fn read_all_max(path: &str, max: u64) -> Option<Vec<u8>> {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
-    let mut v = Vec::with_capacity(len as usize);
-    std::io::Read::read_to_end(&mut f, &mut v).ok()?;
+    // 预留要能失败：几百 MB 这一笔在内存吃紧时（同时六路大图）是会分配不出来的，
+    // `Vec::with_capacity` 失败直接 abort，进程当场没、连 panic 日志都没有。
+    // 预留失败就当"这条整份读不进来"，让调用方回落按文件名解——慢一点，但不崩。
+    let mut v = Vec::new();
+    if v.try_reserve(len as usize).is_err() {
+        return None;
+    }
+    // 不交给 `read_to_end`：文件在读到一半变大时它还要再涨容量，涨不动一样 abort。
+    // 按上限一截截往里读，涨容量走 `try_reserve`。
+    use std::io::Read;
+    let mut chunk = [0u8; 256 * 1024];
+    loop {
+        let n = f.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        if v.len() + n > max as usize {
+            return None;
+        }
+        if v.try_reserve(n).is_err() {
+            return None;
+        }
+        v.extend_from_slice(&chunk[..n]);
+    }
     Some(v)
 }
 
@@ -1149,10 +1208,14 @@ fn psd_scaled(path: &str, bw: u32, bh: u32) -> Option<(u32, u32, u32, u32, Vec<u
     // 后面 WIC 只负责缩放，不再带源档。
     let bgra = psd_to_bgra(sw, sh, psd.mode, psd.px, psd.icc.as_deref())?;
     let (bw, bh) = if bw == 0 || bh == 0 { (sw, sh) } else { (bw, bh) };
-    if crate::dec::fit(sw, sh, bw, bh) == (sw, sh) {
+    let (w, h) = crate::dec::fit(sw, sh, bw, bh);
+    if (w, h) == (sw, sh) {
         return Some((sw, sh, sw, sh, bgra));
     }
-    let (w, h, px) = wic_scale_bgra(sw, sh, bgra, bw, bh)?;
+    // 缩到屏幕档走帐篷核，和 RAW / 缩略图同一条口径。PSD 的合成图动辄几千像素，
+    // WIC 的线性档只采 2×2，大倍率缩小会把高频纹理采成噪点、边缘发硬，
+    // 观感就是"锐化过头"；三次档在 ≤512 档还会过冲起边，同样不能用于这里。
+    let px = bgra_resize(sw, sh, bgra, w, h)?;
     Some((sw, sh, w, h, px))
 }
 
@@ -1165,25 +1228,6 @@ fn psd_to_bgra(sw: u32, sh: u32, mode: u16, raw: Vec<u8>, icc: Option<&[u8]>) ->
             Some(p) => crate::dec::rgb_to_srgb(sw, sh, &raw, p),
             None => Some(raw),
         }
-    }
-}
-
-/// 已转 sRGB 的整幅 BGRA 交给 WIC 缩到目标框。位图建好后原缓冲先释放，
-/// 别让两份全幅同时活着（50MP = 每份 200MB）。
-fn wic_scale_bgra(
-    sw: u32,
-    sh: u32,
-    bgra: Vec<u8>,
-    bw: u32,
-    bh: u32,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let factory = FACTORY.with(|f| f.clone());
-    unsafe {
-        let bmp = factory
-            .CreateBitmapFromMemory(sw, sh, &GUID_WICPixelFormat32bppBGRA, sw * 4, &bgra)
-            .ok()?;
-        drop(bgra);
-        crate::dec::source_to_box_bgra(&factory, &bmp, bw, bh).ok()
     }
 }
 
@@ -1964,11 +2008,15 @@ unsafe fn wic_view(
         // 同上：WIC 在存储方向里 fit，竖拍档先把盒子换回存储方向。
         let o = preview::orientation(path);
         let (cbw, cbh) = if o >= 5 && bw > 0 && bh > 0 { (bh, bw) } else { (bw, bh) };
-        // 插值档回项目既定口径：mode=None 时由 pick_mode 决定（大图 Linear）。
-        // 曾针对大缩比强塞 Fant 抗杂点，实测在这张 16bit 大 PNG 上比 Linear 慢 650ms，
-        // 是负优化，已撤。杂点问题另用缓存/抖动处理，不在这里改插值。
-        let (mut w, mut h, mut px) =
-            crate::dec::source_to_box_bgra_mode(&factory, &frame, cbw, cbh, mode)?;
+        // 插值档回项目既定口径：mode=None 走高质量缩放（大倍率逐级减半，
+        // 等价面积平均，屏幕档不留走样）；显式给了 mode 才按老路钉死插值档
+        // 做对比测量。
+        let (mut w, mut h, mut px) = match mode {
+            Some(m) => {
+                crate::dec::source_to_box_bgra_mode(&factory, &frame, cbw, cbh, Some(m))?
+            }
+            None => crate::dec::source_to_box_bgra_hq(&factory, &frame, cbw, cbh)?,
+        };
         crate::dec::orient(&mut px, &mut w, &mut h, o);
         let (nw, nh) = if o >= 5 { (nh, nw) } else { (nw, nh) };
         Ok(View { w, h, nw, nh, px })

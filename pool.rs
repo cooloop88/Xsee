@@ -195,11 +195,17 @@ impl Pool {
                         while guard.is_empty() && !q.closed.load(Ordering::Acquire) {
                             guard = q.cv.wait(guard).unwrap();
                         }
-                        let idx = match guard.pop_front() {
-                            Some(i) => i,
-                            None => break,
+                        let Some(idx) = guard.pop_front() else {
+                            break;
                         };
                         drop(guard);
+                        // 取到这一张之后、还没开始读之前又换了目录：这一张已经是
+                        // 上一个目录的了，别再开一趟。`shutdown` 只清队列，已经取走
+                        // 的出图线程本来会照旧解完——切目录那一刻正好卡在读盘闸/大图
+                        // 令牌上的那几张，会跟新目录的活儿叠着抢内存和磁头。
+                        if q.closed.load(Ordering::Acquire) {
+                            break;
+                        }
                         // 读盘令牌整趟都拿着：这一趟从头读到尾，中间放手就等于让别人插进来抢磁头。
                         // 详细资料档那一趟只开文件头几十字节，不占令牌。
                         // 令牌按「这一趟实际读哪块盘」算：命中缩略图档读的是缓存盘，

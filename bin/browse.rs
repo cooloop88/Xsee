@@ -30229,7 +30229,8 @@ unsafe fn wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
             g.org_scroll = (g.org_scroll - (d as i32 / 120) * g.th.row.max(1) * 3).clamp(0, maxs);
         }
     } else if over(&z.tree, pt.x, pt.y) {
-        g.tscroll = (g.tscroll - (d as i32 / 120) * g.th.row * 3).max(0);
+        // 目录树每格滚 6 行（原来 3 行）：树行矮、条目多，3 行一格滚起来太慢。
+        g.tscroll = (g.tscroll - (d as i32 / 120) * g.th.row * 6).max(0);
     } else {
         // 滚轮只给冲量，真正的位移交给 16 毫秒的帧节拍去积分。
         // 连滚时冲量叠加成惯性，松手后再滑一段。
