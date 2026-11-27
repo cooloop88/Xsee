@@ -244,7 +244,7 @@ fn boxblur_resamp(
 // ===========================================================================
 // HLRecovery_blend —— rawimagesource.cc:4394-4541（融合模式，逐像素）
 // ===========================================================================
-fn blend(r: &mut [f32], g: &mut [f32], b: &mut [f32], w: usize, h: usize) {
+fn blend(r: &mut [f32], g: &mut [f32], b: &mut [f32], w: usize, _h: usize) {
     const TRANS: [[f32; 3]; 3] = [
         [1.0, 1.0, 1.0],
         [1.7320508, -1.7320508, 0.0],
@@ -1155,7 +1155,6 @@ fn opposed(r: &mut [f32], g: &mut [f32], b: &mut [f32], w: usize, h: usize) {
     let clips = [0.987 * CLIP, 0.987 * CLIP, 0.987 * CLIP];
     let clipdark = [0.03 * clips[0], 0.125 * clips[1], 0.03 * clips[2]]; // :1575
 
-    let n = w * h;
     // 裁剪包围盒（:1585-1610）
     let mut x1 = w;
     let mut y1 = h;

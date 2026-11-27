@@ -2095,9 +2095,14 @@ unsafe fn shadow_clip(hdc: HDC, r: &RECT, w: i32, h: i32, rad: i32, lift: i32, h
             Some(b) => {
                 SHADOWS.with(|m| {
                     let mut t = m.borrow_mut();
+                    // 左栏摊开那几十帧每帧一个新宽度，影缓存会被这些一次性尺寸灌满。
+                    // 溢出一条只丢**一条**：以前整表清空，别的栏下一帧全部重烘，
+                    // 正好落在动效中段，看着就是"卡一下"。
                     if t.len() > 24 {
-                        for (_, v) in t.drain() {
-                            let _ = DeleteObject(HGDIOBJ(v.0));
+                        if let Some(k) = t.keys().next().copied() {
+                            if let Some(v) = t.remove(&k) {
+                                let _ = DeleteObject(HGDIOBJ(v.0));
+                            }
                         }
                     }
                     t.insert(key, b);

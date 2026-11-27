@@ -22,7 +22,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::str::FromStr;
 
 // ===========================================================================
@@ -1300,7 +1300,7 @@ pub fn log_encoding_cpu_ref(ws: &mut [f32], w: usize, h: usize, gain: f32, black
 }
 
 /// STAGE_3 / `[Saturation]`。
-pub fn saturation_vibrance(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
+pub fn saturation_vibrance(arp: &Arp, ws: &mut [f32], _w: usize, _h: usize) {
     let Some(sec) = arp.section("Saturation") else { return };
     if !sec_enabled(Some(sec)) {
         return;
@@ -1327,7 +1327,7 @@ pub fn saturation_cpu_ref(ws: &mut [f32], w: usize, h: usize, saturation: f32, v
 }
 
 /// STAGE_3 / `[RGB Curves]`。
-pub fn rgb_curves(arp: &Arp, ws: &mut [f32], w: usize, h: usize) {
+pub fn rgb_curves(arp: &Arp, ws: &mut [f32], _w: usize, _h: usize) {
     let Some(sec) = arp.section("RGB Curves") else { return };
     if !sec_enabled(Some(sec)) {
         return;

@@ -326,6 +326,8 @@ const D_CLOSE: usize = 434;
 /// 对话框底部那颗「关闭」。不能与右上角 ✕ 共用 `D_CLOSE`：命中表按 id 去重，
 /// 同 id 再登记会把 ✕ 那条命中记录顶掉，✕ 就只剩标题条命中（变成拖窗）。
 const D_SHUT: usize = 435;
+/// 幻灯播放设置：是否循环。
+const D_SLIDE_LOOP: usize = 436;
 const D_DELSRC: usize = 491;
 const D_QUAL: usize = 492;
 const D_FMTSET: usize = 493;
@@ -1384,6 +1386,8 @@ enum DlgKind {
     /// 某种目标格式的详细选项（截图里的 JPEG 对话框）
     FmtOpt,
     Search,
+    /// 全屏幻灯播放：间隔与循环。
+    Slide,
     /// 批量重命名：模板 + 编号 + 大小写 + 预览表
     BatchRename,
     NewCat,
@@ -1441,6 +1445,9 @@ struct Dlg {
     arm_del: bool,
     /// 五组键那一页的纵向滚动量（设备像素）。换组、收窗都归零。
     vis_scroll: i32,
+    /// 幻灯播放设置草稿：秒数与是否循环。
+    slide_secs: u32,
+    slide_loop: bool,
 }
 
 #[derive(Clone)]
@@ -1775,6 +1782,10 @@ struct App {
     /// 三处过渡动画的进度（0=收起，1=全开）：左栏变宽、卡片上浮。
     /// 每帧由 anim_tick 往目标推一格，画的时候再套一次 easeOutCubic。
     rail_t: f64,
+    /// `base` 成品底图抄下来那一刻的 `rail_t`。栏开合落定后 base 还停在旧宽度，
+    /// 悬停快路若照它整块贴回，会把栏贴回展开前/收起后的宽度（看着就是"回缩一下"）。
+    /// 悬停快路要求它等于当前 `rail_t`，否则这一帧退回按实际矩形画。
+    base_rail_t: f64,
     /// 左栏标签自己的拍（.rk em .18 ease）：稿子里标签和栏宽就不是同一条曲线。
     rail_em_t: f64,
     card_t: f64,
@@ -3065,6 +3076,7 @@ fn app() -> &'static Mutex<App> {
             tree_seen: false,
             tree_hot: usize::MAX,
             rail_t: 0.0,
+            base_rail_t: 0.0,
             rail_em_t: 0.0,
             card_t: 0.0,
             card_off: usize::MAX,
@@ -5868,6 +5880,14 @@ unsafe fn unclip(hdc: HDC, keep: i32) {
     }
 }
 
+/// 从当前裁剪区里挖掉一块（其余照旧）。左栏摊开中栏面是不透明的烘糊，
+/// 栏身盖住的那一块底下这一帧就不用再画卡片——挖掉它省掉整条带子的缩略图重画。
+unsafe fn clip_hole(hdc: HDC, r: &RECT) -> i32 {
+    let keep = SaveDC(hdc);
+    let _ = ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
+    keep
+}
+
 /// 字一律走透明底：底下是什么就混什么。给实心底（SetBkColor + OPAQUE）那条路
 /// 实测过，一帧省不下半毫秒 —— GDI 该起的临时面照样起，只是拿它去垫色而不是去混色。
 /// 既然没赚到，就不在字后面多盖一块底。
@@ -7940,14 +7960,18 @@ unsafe fn rail_frost_drop() {
 /// 取（必要时先烘）左栏展开到底那一档的糊影。`hdc` 是这一帧的后备位图，
 /// 调用点必须排在这一帧的格子画完之后、左栏落笔之前——那时它底下摆着的
 /// 正是这一帧真实的内容（墙 + 被栏子盖住的那几列卡片）。
-unsafe fn rail_frost(hdc: HDC, a: &App, z: &Zones, s: &Theme, blur: i32) -> Option<glass::Frost> {
-    // 对拍用：XSEE_FROST=0 退回"每帧现算模糊"，两边同一段动效量出来的差就是收益。
+/// 对拍用：XSEE_FROST=0 退回"每帧现算模糊"，两边同一段动效量出来的差就是收益。
+fn rail_frost_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| {
+    *ON.get_or_init(|| {
         std::env::var("XSEE_FROST")
             .map(|v| v != "0")
             .unwrap_or(true)
-    }) {
+    })
+}
+
+unsafe fn rail_frost(hdc: HDC, a: &App, z: &Zones, s: &Theme, blur: i32) -> Option<glass::Frost> {
+    if !rail_frost_on() {
         return None;
     }
     let k = s.scale;
@@ -7979,6 +8003,38 @@ unsafe fn rail_frost(hdc: HDC, a: &App, z: &Zones, s: &Theme, blur: i32) -> Opti
         let _ = DeleteObject(HGDIOBJ(old.bmp.0));
     }
     Some(f)
+}
+
+/// 这一帧左栏面贴的是不是**已经烘好的那张糊影**（判据与 `rail_frost` 逐项相同，
+/// 只是不做烘这一步）。成立时栏面是一条 SRCCOPY 的不透明成品：栏身盖住的那一大块
+/// 底下这一帧不必再重画卡片（见 `render_into` 里挖洞那一段）。
+/// 第一帧一定不成立——那时糊影还没烘，而那一帧画在栏下的卡片正是烘糊影的源。
+unsafe fn rail_frost_ready(a: &App, z: &Zones, s: &Theme, blur: i32) -> bool {
+    if !rail_frost_on() || blur <= 0 {
+        return false;
+    }
+    let k = s.scale;
+    let want = RECT {
+        left: z.rail.left,
+        top: z.rail.top,
+        right: z.rail.left + rail_open_w(a.rail_lab_w, k),
+        bottom: z.rail.bottom,
+    };
+    let (scroll, thumbs) = (a.scroll, a.thumbs.len());
+    let ep = WALL_EPOCH.with(|e| e.get());
+    match RAIL_FROST.with(|c| c.get()) {
+        Some((_, r, bl, sc, e2, th)) => {
+            r.left == want.left
+                && r.top == want.top
+                && r.right == want.right
+                && r.bottom == want.bottom
+                && bl == blur
+                && sc == scroll
+                && e2 == ep
+                && th == thumbs
+        }
+        None => false,
+    }
 }
 
 unsafe fn wall_bmp(hdc: HDC, w: i32, h: i32, s: &Theme) -> Option<HBITMAP> {
@@ -12755,7 +12811,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             a.conv_overwrite == *val,
         );
     }
-    y += rh + gap;
     }
     // 卡 0 收口：底色已在卡头前铺好，这里只描一圈 hairline 圆角。
     // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
@@ -13019,7 +13074,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         bottom: y + (14.0 * k) as i32,
     };
     conv_slider(hdc, a, s, sr, C_SHARP, a.conv_sharp as i32, 0, 30);
-    y += sr.bottom - sr.top + gap;
     }
     // 卡 1 收口：底色已在卡头前铺好，这里只描边。
     // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
@@ -13183,7 +13237,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         bottom: y + (14.0 * k) as i32,
     };
     conv_slider(hdc, a, s, sr, C_WM_OPAC, a.conv_wm_opac as i32, 0, 100);
-    y += sr.bottom - sr.top + gap;
     }
     // 卡 2 收口：底色已在卡头前铺好，这里只描边。
     // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
@@ -13323,7 +13376,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         "+",
         false,
     );
-    y += rh + gap;
     }
     // 卡 3 收口（页脚在滚动区外，最后一张卡的框也画在裁剪里，滚出部分自然裁掉）：
     // 底色已在卡头前铺好，这里只描边。
@@ -15896,7 +15948,7 @@ unsafe fn paint_grid(
             // 文件夹格和文件格都铺一整块纯色，卡面不做渐变。
             let flat = is_dir;
             let paint_plate = |h: HDC, r: &RECT, c: u32| {
-                if plate_a >= 255 {
+                if plate_a == 255 {
                     fill(h, r, c);
                 } else {
                     glass::blend(h, r, c, plate_a);
@@ -17991,6 +18043,7 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
         DlgKind::Convert => (640.0, 540.0),
         DlgKind::FmtOpt => (560.0, 480.0),
         DlgKind::Search => (460.0, 250.0),
+        DlgKind::Slide => (420.0, 210.0),
         DlgKind::BatchRename => (660.0, 500.0),
         DlgKind::NewCat => (420.0, 170.0),
         DlgKind::RenameCat => (420.0, 170.0),
@@ -18035,6 +18088,7 @@ fn dlg_title(kind: DlgKind, ask: &str) -> &str {
         DlgKind::Convert => "格式转换",
         DlgKind::FmtOpt => "格式设置",
         DlgKind::Search => "查找图像",
+        DlgKind::Slide => "幻灯显示",
         DlgKind::BatchRename => "批量重命名",
         DlgKind::NewCat => "新建类别",
         DlgKind::RenameCat => "编辑类别",
@@ -18072,6 +18126,7 @@ fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
         DlgKind::Convert => (338.0, theme::visual().ctrl_h() as f64, 162.0),
         DlgKind::BatchRename => (64.0, 28.0, 16.0),
         DlgKind::Search => (72.0, 28.0, 16.0),
+        DlgKind::Slide => (72.0, 28.0, 16.0),
         DlgKind::NewCat => (72.0, 28.0, 16.0),
         DlgKind::RenameCat => (72.0, 28.0, 16.0),
         // 皮肤设置窗已在上面单独处理（输入框走正页那条基线）。
@@ -19138,7 +19193,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
     a.dlg_ui.clear();
     a.dlg_row_ui.clear();
     let Some(d) = a.dlg.as_ref() else { return };
-    let (kind, rect, fmt, opt, scope_db, combo_open, ask_title, ask_body, ask_yes) = (
+    let (kind, rect, fmt, opt, scope_db, combo_open, ask_title, ask_body, ask_yes, slide_loop) = (
         d.kind,
         d.rect,
         d.fmt,
@@ -19148,6 +19203,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
         d.ask_title.clone(),
         d.ask_body.clone(),
         d.ask_yes,
+        d.slide_loop,
     );
     let k = s.scale;
     // 浮层的壳（落地影 + 磨砂或实底）只在 `ui::dialog::shell_back` 一处判：
@@ -20297,11 +20353,15 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 true,
             );
         }
-        DlgKind::NewCat | DlgKind::RenameCat => {
+        DlgKind::NewCat | DlgKind::RenameCat | DlgKind::Slide => {
             txt(
                 hdc,
                 &lab(44.0),
-                "类别名称(&N):",
+                if kind == DlgKind::Slide {
+                    "播放间隔（秒）"
+                } else {
+                    "类别名称(&N):"
+                },
                 s.skin.ink,
                 a.font,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -20313,6 +20373,22 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     &s.skin,
                     &e,
                     &ui::control::State::default(),
+                );
+            }
+            if kind == DlgKind::Slide {
+                dlg_check(
+                    hdc,
+                    a,
+                    s,
+                    RECT {
+                        left: lx,
+                        top: rect.top + (114.0 * k) as i32,
+                        right: lx + (200.0 * k) as i32,
+                        bottom: rect.top + (134.0 * k) as i32,
+                    },
+                    D_SLIDE_LOOP,
+                    "循环播放",
+                    slide_loop,
                 );
             }
             let bh = Tokens::new(k).ctrl_h();
@@ -23416,6 +23492,7 @@ unsafe fn create_dlg_edit(hwnd: HWND, kind: DlgKind) {
         let text = match kind {
             DlgKind::Convert => g.conv_out.clone(),
             DlgKind::Search => g.search_kw.clone(),
+            DlgKind::Slide => d.slide_secs.to_string(),
             DlgKind::BatchRename => rn_default_tpl(&g),
             DlgKind::RenameCat => g
                 .cat
@@ -23431,8 +23508,8 @@ unsafe fn create_dlg_edit(hwnd: HWND, kind: DlgKind) {
     let spec = ui::field::FieldSpec {
         id: E_DLG,
         text: text.as_str(),
-        numeric: false,
-        max_len: 0,
+        numeric: kind == DlgKind::Slide,
+        max_len: if kind == DlgKind::Slide { 4 } else { 0 },
         center: false,
     };
     // 建框与摆位只有 `field::open` 一处：它按圆弧内缩并给左内距，
@@ -23806,6 +23883,8 @@ unsafe fn open_dlg(hwnd: HWND, kind: DlgKind) {
             save_as: false,
             arm_del: false,
             vis_scroll: 0,
+            slide_secs: 3,
+            slide_loop: true,
         });
     }
     if !matches!(kind, DlgKind::Skin | DlgKind::SimSearch) {
@@ -23854,6 +23933,8 @@ unsafe fn open_rule_dlg(hwnd: HWND) {
             save_as: false,
             arm_del: false,
             vis_scroll: 0,
+            slide_secs: 3,
+            slide_loop: true,
         });
     }
     create_rule_edits(hwnd);
@@ -24054,6 +24135,8 @@ unsafe fn open_fmtopt(hwnd: HWND) {
         save_as: false,
         arm_del: false,
         vis_scroll: 0,
+        slide_secs: 3,
+        slide_loop: true,
     });
     // 先在锁内把句柄摘下来，放锁之后再销毁：这个框此刻多半还攥着焦点，
     // DestroyWindow 会同步触发 EN_KILLFOCUS 回到 WM_COMMAND，那里还要拿这把锁。
@@ -24091,6 +24174,8 @@ unsafe fn back_to_conv(hwnd: HWND) {
         save_as: false,
         arm_del: false,
         vis_scroll: 0,
+        slide_secs: 3,
+        slide_loop: true,
     });
     drop(g);
     create_dlg_edit(hwnd, DlgKind::Convert);
@@ -24145,6 +24230,8 @@ unsafe fn open_ask(hwnd: HWND, title: &str, body: &str, yes: bool, cmd: usize) {
             save_as: false,
             arm_del: false,
             vis_scroll: 0,
+            slide_secs: 3,
+            slide_loop: true,
         });
     }
     if let Some(ed) = dlg_ed {
@@ -24192,6 +24279,8 @@ unsafe fn open_pick(hwnd: HWND, p: pick::Pick, hooks: pick::Hooks) {
             save_as: false,
             arm_del: false,
             vis_scroll: 0,
+            slide_secs: 3,
+            slide_loop: true,
         });
     }
     if let Some(ed) = dlg_ed {
@@ -24241,6 +24330,23 @@ unsafe fn pick_do(hwnd: HWND, f: impl FnOnce(&mut pick::Pick, RECT, i32, f64) ->
         }
     }
     pick_after(hwnd, act);
+}
+
+/// 把当前颜色状态写回色码输入框。
+/// 拖动色块/色相走的是 `drag_move`/`drag_end`，绕开了 `pick_do` 那条“收字 → 动作 → 写回框”的链；
+/// 不补这一笔，框里留着打开时的旧色码，点确定时 `sync_from_edits` 会拿它把拖出来的颜色覆盖掉。
+unsafe fn pick_sync_hex() {
+    let (ed, text) = {
+        let g = app_lock();
+        let Some(p) = g.pick.as_ref() else { return };
+        match p.edits.get(&pick::E_HEX).copied() {
+            Some(ed) => (ed, p.edit_text(pick::E_HEX)),
+            None => return,
+        }
+    };
+    if edit_text(ed) != text {
+        set_edit_text(ed, &text);
+    }
 }
 
 /// 选择器一次动作之后的收尾：确定/取消关窗，实时值交给宿主，焦点/捕获照办。
@@ -24502,7 +24608,7 @@ unsafe fn ask_delete(hwnd: HWND, id: usize) {
         if id == M_DEL {
             (
                 "删除到回收站",
-                format!("把选中的 {n} 个文件放进回收站？\n\n以后还能从回收站还原。"),
+                format!("把选中的 {n} 个文件放进回收站？"),
             )
         } else {
             (
@@ -27106,7 +27212,7 @@ unsafe fn start_conv(
 }
 
 unsafe fn dlg_ok(hwnd: HWND) {
-    let (kind, fmt, opt, scope_db, ed, ask_cmd) = {
+    let (kind, fmt, opt, scope_db, ed, ask_cmd, slide_secs, slide_loop) = {
         let g = app_lock();
         let Some(d) = g.dlg.as_ref() else { return };
         (
@@ -27116,6 +27222,8 @@ unsafe fn dlg_ok(hwnd: HWND) {
             d.scope_db,
             g.dlg_edit,
             d.ask_cmd,
+            d.slide_secs,
+            d.slide_loop,
         )
     };
     match kind {
@@ -27264,6 +27372,22 @@ unsafe fn dlg_ok(hwnd: HWND) {
             app_lock().search_kw = kw.clone();
             close_dlg(hwnd);
             start_search(hwnd, kw, scope_db);
+        }
+        DlgKind::Slide => {
+            let secs = match ed {
+                Some(e) => edit_text(e).trim().parse::<u32>().ok(),
+                None => Some(slide_secs),
+            };
+            let Some(secs) = secs.filter(|v| (1..=3600).contains(v)) else {
+                app_lock().msg = "播放间隔请输入 1–3600 秒".to_string();
+                refresh(hwnd);
+                return;
+            };
+            close_dlg(hwnd);
+            if !FULL.load(Ordering::SeqCst) {
+                toggle_full(hwnd);
+            }
+            xsee_host::viewer::slide_start(secs, slide_loop);
         }
         // 关联页回车等同按「应用」：勾完直接回车是最顺的一条路。
         DlgKind::Assoc => assoc_apply(hwnd),
@@ -28554,19 +28678,32 @@ unsafe fn paint_now(hwnd: HWND) {
 unsafe fn paint_panel_shadows(hdc: HDC, a: &App, z: &Zones, s: &Theme, rc: &RECT) {
     let k = s.scale;
     let tk = Tokens::new(k);
+    // 左栏/目录树正在摊开收起时，这两块的面每帧都在换宽度，落地影的缓存键每帧都变
+    // ——等于每帧重新烘一张高斯影（实测 5~7ms/帧）。动效这几帧先不画它们的影，
+    // 脏区（含影外扩 m）会把上一帧的影一并擦掉；落定那一拍 rail_t 到 0/1，
+    // 影照旧一次画好，静态观感不变。
+    let rail_moving = a.rail_t > 0.0 && a.rail_t < 1.0;
     if s.layout.top.float() {
         let (r, _) = title_geometry(hdc, a, s, rc);
         let rad = s.layout.top.radius_px(k, r.bottom - r.top, tk.radius_of());
         glass::drop_shadow_ring(hdc, &r, rad, k);
     }
-    if s.layout.left.float() && z.rail.right > z.rail.left && z.rail.bottom > z.rail.top {
+    if s.layout.left.float()
+        && !rail_moving
+        && z.rail.right > z.rail.left
+        && z.rail.bottom > z.rail.top
+    {
         let rad = s
             .layout
             .left
             .radius_px(k, z.rail.bottom - z.rail.top, tk.radius_of());
         glass::drop_shadow_ring(hdc, &z.rail, rad, k);
     }
-    if s.layout.left.float() && z.tree.right > z.tree.left && z.tree.bottom > z.tree.top {
+    if s.layout.left.float()
+        && !rail_moving
+        && z.tree.right > z.tree.left
+        && z.tree.bottom > z.tree.top
+    {
         let r = RECT {
             top: z.tree.top - a.pop_dy_tree,
             ..z.tree
@@ -29058,7 +29195,47 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         && (g.rail_em_t == 0.0 || g.rail_em_t == 1.0)
         && g.pop_dy == 0
         && g.pop_dy_tree == 0
+        // 成品底图必须是按当前栏宽抄下来的：栏刚开合完、base 还停在旧宽度时，
+        // 照它整块贴回会把栏贴回收起/展开前的宽度（看着就是"回缩一下"）。
+        // 这里退一帧，让下一帧整窗重画把 base 换成当前宽度。
+        && g.base_rail_t == g.rail_t
         && g.zoom.tail();
+    // 左栏摊开中：栏面这一帧贴的是烘好的那张糊影（`frost_blit` 是 SRCCOPY，
+    // 栏身范围内不透明），所以栏身盖住的那一大块底下不用再重画卡片——
+    // 一帧的成本从"整条带子的缩略图"降到"栏子两侧各一列圆角"。
+    // 第一帧糊影还没烘（`rail_frost_ready` 不成立），照旧整带重画：那一帧画在
+    // 栏下的卡片正是烘糊影的源；左右各留 `rad` 宽不挖，圆角弧上的半透明覆盖率
+    // 才有卡片可透。
+    let rail_hole = {
+        let p = glass::of(&s.skin, s.scale);
+        let rad = s
+            .layout
+            .left
+            .radius_px(s.scale, z.rail.bottom - z.rail.top, Tokens::new(s.scale).radius_of())
+            .max(1);
+        let opaque = p.alpha == 255 || rail_frost_ready(&g, &z, &s, p.blur);
+        if rail_anim
+            && !rail_push
+            && !full
+            && !only_grid
+            && !dlg_back
+            && opaque
+            && z.rail.right - z.rail.left > rad * 2
+        {
+            Some(RECT {
+                left: z.rail.left + rad,
+                top: z.rail.top,
+                right: z.rail.right - rad,
+                bottom: z.rail.bottom,
+            })
+        } else {
+            None
+        }
+    };
+    let hole = match &rail_hole {
+        Some(r) => clip_hole(mem, r),
+        None => 0,
+    };
     // 条带帧的地面由补缝逐条贴回（paint_grid 里），这里不再整块重贴。
     // 但 ScrollDC 的搬运范围只有 z.grid，更新矩形比它大的那几条边（右侧那条滚动槽、
     // 滑块贴着框线的那一条）没人搬、也没人补：旧滑块会原地留着，看着就是滑块
@@ -29225,6 +29402,10 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         &new_cells,
         &force,
     );
+    // 挖洞只作用于地面与卡片这一段；栏面/图标/标签照旧整块画。
+    if hole != 0 {
+        let _ = RestoreDC(mem, hole);
+    }
     // 没走条带、而且更新区盖住整张网格 = 缝里那截墙这一帧全画过了，跳缝的账清零。
     if band.is_none() && covers {
         g.seam_dirty = false;
@@ -29702,6 +29883,8 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             SelectObject(bdc, ob);
             let _ = DeleteDC(bdc);
         }
+        // 记下这张成品底图抄下来时的栏宽档：悬停快路只在与当前一致时才贴回。
+        g.base_rail_t = g.rail_t;
     }
     // 名字气泡是整窗**真正的最后一笔**：四栏、页签、正文、网格（含卡片底、选中纱）、
     // 弹层、对话框、过纱、窗口实边全部落完之后才画。
@@ -30126,6 +30309,57 @@ thread_local! {
     static LAST_TICK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
+/// 左栏展开/收起帧耗时探针：`XSEE_PERF=1` 时每段动画结束打一行汇总，默认不输出。
+fn perf_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XSEE_PERF").is_some())
+}
+
+thread_local! {
+    static RAIL_FRAME_MS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RAIL_TICK_MS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RAIL_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RAIL_REPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RAIL_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 一帧 WM_PAINT 走完：左栏动画期间登记这一帧的耗时。
+fn perf_paint(spent: std::time::Duration) {
+    if perf_on() && RAIL_WATCH.with(|w| w.get()) {
+        RAIL_FRAME_MS.with(|v| v.borrow_mut().push(spent.as_secs_f64() * 1000.0));
+    }
+}
+
+fn perf_rail_report() {
+    let mut f = RAIL_FRAME_MS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let t = RAIL_TICK_MS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let open = RAIL_DIR.with(|d| d.get());
+    if f.is_empty() {
+        return;
+    }
+    f.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = f.len();
+    let avg = f.iter().sum::<f64>() / n as f64;
+    let p95 = f[((n as f64 * 0.95) as usize).min(n - 1)];
+    let over = f.iter().filter(|x| **x > 16.7).count();
+    let tavg = if t.is_empty() {
+        0.0
+    } else {
+        t.iter().sum::<f64>() / t.len() as f64
+    };
+    eprintln!(
+        "XSEE PERF rail {}: paints={} paint avg={:.1}ms p95={:.1}ms max={:.1}ms over16.7ms={} tick avg={:.1}ms span={:.2}s",
+        if open { "展开" } else { "收起" },
+        n,
+        avg,
+        p95,
+        f[n - 1],
+        over,
+        tavg,
+        t.iter().sum::<f64>() / 1000.0
+    );
+}
+
 /// 挂上（或保持）滚动帧节拍。重复 SetTimer 会重置节拍，所以只挂一次。
 unsafe fn start_anim(hwnd: HWND) {
     if !ANIM_ON.swap(true, Ordering::Relaxed) {
@@ -30158,6 +30392,14 @@ unsafe fn anim_tick(hwnd: HWND) {
         c.set(Some(now));
         d.clamp(0.004, 0.05)
     });
+    if perf_on() {
+        // 上一段动画的最后一帧（落定那一拍）已经画完，这一拍开头再汇总，
+        // 否则汇总会把落定帧漏掉。
+        if RAIL_REPORT.with(|r| r.replace(false)) {
+            RAIL_WATCH.with(|w| w.set(false));
+            perf_rail_report();
+        }
+    }
     let (z, _) = layout(hwnd);
     let mut g = app_lock();
     // 滚动中后台落下来的图，这一拍就收：条带帧只画新露出来的那条带，
@@ -30215,6 +30457,18 @@ unsafe fn anim_tick(hwnd: HWND) {
     // 这一帧正好也算 done（没别的在动），必须把栏扫过的那一整条补一次，
     // 不然屏幕上留着一条半宽不宽的旧玻璃——看着就是"收回去的宽度不对"。
     let rail_settle = rail_moving && (g.rail_t == 0.0 || g.rail_t == 1.0);
+    if perf_on() && rail_moving {
+        if !RAIL_WATCH.with(|w| w.get()) {
+            RAIL_WATCH.with(|w| w.set(true));
+            RAIL_DIR.with(|d| d.set(g.rail_hot));
+            RAIL_TICK_MS.with(|v| v.borrow_mut().clear());
+            RAIL_FRAME_MS.with(|v| v.borrow_mut().clear());
+        }
+        RAIL_TICK_MS.with(|v| v.borrow_mut().push(dt * 1000.0));
+        if rail_settle {
+            RAIL_REPORT.with(|r| r.set(true));
+        }
+    }
     g.rail_em_t = step_t(g.rail_em_t, g.rail_hot, dt, MOTION);
     // 全窗所有图标的悬停放大：进度、命中区、脏区带都在这一枚 Sheet 里，画的时候逐枚问它。
     // 帧节拍（`zoom.begin`）放在下面 `dirty_band` 读完带子以后——`begin` 会把上一笔画的
@@ -30536,6 +30790,10 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
                 None => false,
             };
             drop(g);
+            // 拉色块/色相走的是 `drag_move`，没经过 `pick_do`：色码框得在这儿跟着状态走。
+            // 不然点确定时 `sync_from_edits` 会把框里那个**旧的**色码当成用户最后输入，
+            // 把刚拖出来的颜色又按回去（保存的颜色不是选的那个）。
+            pick_sync_hex();
             if redraw {
                 refresh(hwnd);
             }
@@ -30600,7 +30858,21 @@ unsafe fn mouse_move(hwnd: HWND, lparam: LPARAM, keys: usize) {
         right: z.tree.left,
         bottom: z.tree.bottom,
     };
-    let hot = over(&z.rail, x, y) || over(&z.tree, x, y) || over(&bridge, x, y);
+    // 滞回：栏宽在动画中逐帧变，命中判据若只认"当前帧宽"，指针落在"本帧还没长到"
+    // 的那条缝里会被判成已离开 → 栏回缩 → 下一帧又被盖住 → 再展开，看着就是来回抽缩。
+    // 已展开时按"摊开到底"的稳定矩形 + 6px 余量判断是否还停着；还没展开时仍只认
+    // 收起态栏本体，不放大触发区。
+    let pad = (6.0 * g.th.scale).round() as i32;
+    let open_r = rail_open_w(g.rail_lab_w, g.th.scale).max((118.0 * g.th.scale).round() as i32);
+    let stay = RECT {
+        right: z.rail.left + open_r + pad,
+        ..z.rail
+    };
+    let hot = if g.rail_hot {
+        over(&stay, x, y) || over(&z.tree, x, y) || over(&bridge, x, y)
+    } else {
+        over(&z.rail, x, y) || over(&z.tree, x, y) || over(&bridge, x, y)
+    };
     if g.rail_hot != hot {
         g.rail_hot = hot;
         start_anim(hwnd);
@@ -31483,6 +31755,12 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             D_SAVEDEF => {
                 if let Some(d) = app_lock().dlg.as_mut() {
                     d.scope_db = !d.scope_db;
+                }
+                refresh(hwnd);
+            }
+            D_SLIDE_LOOP => {
+                if let Some(d) = app_lock().dlg.as_mut() {
+                    d.slide_loop = !d.slide_loop;
                 }
                 refresh(hwnd);
             }
@@ -33077,13 +33355,16 @@ unsafe fn key(hwnd: HWND, vk: u32) {
     let mut want: Option<Mode> = None;
     let kctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
     let step = |g: &mut App, d: i32| g.move_sel(d, z.grid, shift, kctrl);
+    // 上/下走一整行，不是相邻一项：网格和多列列表都按当前列数算；
+    // 明细表列数为 1，自然退回逐行。左/右仍是同一行内挪一项（到头跨行，和资源管理器一致）。
+    let cols = g.cols_n(z.grid.right - z.grid.left).max(1) as i32;
     match vk {
         0x28 => {
-            step(&mut g, 1);
+            step(&mut g, cols);
             changed = true;
         }
         0x26 => {
-            step(&mut g, -1);
+            step(&mut g, -cols);
             changed = true;
         }
         0x27 => {
@@ -33438,6 +33719,16 @@ unsafe fn refresh_ctx_pop_backdrop(owner: HWND) {
                 0,
                 SRCCOPY,
             );
+        }
+        // 主窗底已经换成新皮肤/新布局：面用的糊影跟着重烘，别让菜单壳是新脸、
+        // 磨砂底还是旧色（和快照同一条理由）。
+        let blur = glass::of(&p.th.skin, p.th.scale).blur;
+        ctx_frost_drop(&mut p.frost);
+        p.frost = ctx_frost(p.owner, &p.main_win, &p.main_win, blur);
+        ctx_frost_drop(&mut p.sub_frost);
+        if p.sub_panel.right > p.sub_panel.left && p.sub_win.right > p.sub_win.left {
+            let sr = ctx_screen_rect(&p.sub_win, &p.sub_panel);
+            p.sub_frost = ctx_frost(p.owner, &sr, &p.sub_win, blur);
         }
     });
     let _ = ReleaseDC(Some(owner), src);
@@ -35800,11 +36091,17 @@ struct CtxPop {
     snap: HDC,
     snap_bmp: HBITMAP,
     snap_org: POINT,
+    /// 主层面那张**预烘糊影**：打开那一刻按主窗表面、连同面板外那圈邻居一起糊，
+    /// 面板画的时候只按当前矩形裁着贴。和左栏展开、对话框浮层完全同一支，
+    /// 浓淡/磨砂观感不再因为"这扇窗的缓冲只有面板大"而变成一块死板的色。
+    frost: Option<glass::Frost>,
     /// 子层自己的磨砂源：子面板矩形那一刻的屏幕像素。子面板在主面板之外，
     /// 主层那张快照覆盖不到——展开子层时按子面板矩形重抓一张。
     sub_snap: HDC,
     sub_snap_bmp: HBITMAP,
     sub_snap_org: POINT,
+    /// 子层自己的预烘糊影（口径同 `frost`）。
+    sub_frost: Option<glass::Frost>,
     /// 可放面板的工作区（主窗客户区内缩影余量，屏幕坐标）。
     rc: RECT,
     /// 主层整帧缓冲：合成完一整块再一次性 BitBlt 上屏。
@@ -35985,6 +36282,56 @@ unsafe fn ctx_snapshot(owner: HWND, mon: &RECT) -> (HDC, HBITMAP) {
     }
     let _ = ReleaseDC(Some(owner), src);
     (mem, bmp)
+}
+
+/// 按**主窗表面**给一块面板位置烘一张糊影（含面板外一圈邻居）。
+///
+/// 独立浮层窗自己的缓冲只有面板那么大：直接在里面调 `panel_face` 时，`blur`
+/// 会按主窗客户区算外扩量，再去自己的缓冲里取面板外面那圈像素——取到的是
+/// 界外（没画过的黑）。菜单因此比左栏暗一档、糊得也不对。这里改在打开那一刻
+/// 从主窗表面连同邻居一起糊，再把基线挪到面板左上角：浮层里按面板坐标取，
+/// 拿到的就是和左栏、对话框浮层同一张糊影。
+unsafe fn ctx_frost(owner: HWND, panel_s: &RECT, win_s: &RECT, blur: i32) -> Option<glass::Frost> {
+    if blur < 2 || panel_s.right <= panel_s.left || panel_s.bottom <= panel_s.top {
+        return None;
+    }
+    let src = GetDC(Some(owner));
+    if src.is_invalid() {
+        return None;
+    }
+    // 模糊外扩的边界就是主窗客户区（和 `paint_now` 报给 glass 的那一份一致）。
+    glass::set_bounds(client(owner));
+    let mut org = POINT {
+        x: panel_s.left,
+        y: panel_s.top,
+    };
+    let _ = ScreenToClient(owner, &mut org);
+    let r = RECT {
+        left: org.x,
+        top: org.y,
+        right: org.x + (panel_s.right - panel_s.left),
+        bottom: org.y + (panel_s.bottom - panel_s.top),
+    };
+    let mut f = glass::frost_bake(src, &r, blur);
+    let _ = ReleaseDC(Some(owner), src);
+    // 烘出来的坐标是主窗客户区；浮层窗以**窗口左上**为原点（子层窗比面板大一圈影
+    // 余量），把基线挪到窗口原点，`frost_blit` 用浮层坐标取到的就是同一块。
+    let mut wo = POINT {
+        x: win_s.left,
+        y: win_s.top,
+    };
+    let _ = ScreenToClient(owner, &mut wo);
+    if let Some(fr) = f.as_mut() {
+        fr.x -= wo.x;
+        fr.y -= wo.y;
+    }
+    f
+}
+
+unsafe fn ctx_frost_drop(f: &mut Option<glass::Frost>) {
+    if let Some(old) = f.take() {
+        let _ = DeleteObject(HGDIOBJ(old.bmp.0));
+    }
 }
 
 /// 摆位/量宽只认这几个字段，文字借自模型本身——静态表借 `&'static str`，
@@ -36272,6 +36619,8 @@ unsafe fn ctx_pop_show(owner: HWND, model: PopModel, cfg: PopCfg) {
         y: panel_s.top,
     };
     let (snap, snap_bmp) = ctx_snapshot(owner, &panel_s);
+    // 菜单面用的糊影：和左栏展开同一支（主窗表面 + 一圈邻居），见 ctx_frost。
+    let frost = ctx_frost(owner, &panel_s, &panel_s, glass::of(&th.skin, k).blur);
     let _ = DeleteDC(probe);
     // 菜单窗 = 面板本体（他 2026-11-11 拍板"只绘制菜单框内的"）：影由主窗投，
     // 窗口不再外扩影余量，快照余量圈那层冻结物整个不存在。
@@ -36280,6 +36629,9 @@ unsafe fn ctx_pop_show(owner: HWND, model: PopModel, cfg: PopCfg) {
     if main.is_invalid() {
         let _ = DeleteDC(snap);
         let _ = DeleteObject(HGDIOBJ(snap_bmp.0));
+        if let Some(f) = &frost {
+            let _ = DeleteObject(HGDIOBJ(f.bmp.0));
+        }
         return;
     }
     let panel = RECT {
@@ -36338,9 +36690,11 @@ unsafe fn ctx_pop_show(owner: HWND, model: PopModel, cfg: PopCfg) {
             snap,
             snap_bmp,
             snap_org,
+            frost,
             sub_snap: HDC::default(),
             sub_snap_bmp: HBITMAP::default(),
             sub_snap_org: POINT::default(),
+            sub_frost: None,
             rc,
             frame: None,
             sub_frame: None,
@@ -36449,7 +36803,7 @@ unsafe fn ctx_pop_close(notify: bool) {
     // 先把状态取出来（置空），再拆窗：`DestroyWindow` 会回调进来，
     // 这时再看到 Some 就会重复拆。
     let p = CTX_POP.with(|c| c.borrow_mut().take());
-    let Some(p) = p else { return };
+    let Some(mut p) = p else { return };
     // 影清单同步清空：后面的重画里 render 不再画影。
     CTX_PANELS.with(|c| c.borrow_mut().clear());
     let _ = ReleaseCapture();
@@ -36485,6 +36839,8 @@ unsafe fn ctx_pop_close(notify: bool) {
     if !p.sub_snap_bmp.is_invalid() {
         let _ = DeleteObject(HGDIOBJ(p.sub_snap_bmp.0));
     }
+    ctx_frost_drop(&mut p.frost);
+    ctx_frost_drop(&mut p.sub_frost);
     // ▾ 菜单是「悬停即预览」：只要这趟还挂着预览（没有点中那一条），关掉就把皮肤退回原样。
     // 点中预览项的那一次由 `ctx_click` 先把 `preview` 摘掉，命令落地后由主窗收尾。
     if p.preview && IsWindow(Some(p.owner)).as_bool() {
@@ -36520,6 +36876,7 @@ unsafe fn ctx_close_sub(p: &mut CtxPop) {
     }
     p.sub_snap = HDC::default();
     p.sub_snap_bmp = HBITMAP::default();
+    ctx_frost_drop(&mut p.sub_frost);
     p.sub_model = PopModel::Stat(&[]);
     p.sub_meta.clear();
     p.sub_rows.clear();
@@ -36647,8 +37004,12 @@ unsafe fn ctx_open_sub(p: &mut CtxPop, idx: usize) {
         x: win.left,
         y: win.top,
     };
+    // 子层面同样用预烘糊影（口径同主层）：按子面板矩形从主窗表面烘一张。
+    ctx_frost_drop(&mut p.sub_frost);
+    p.sub_frost = ctx_frost(p.owner, &rect, &win, glass::of(&p.th.skin, p.th.scale).blur);
     let hw = ctx_make_window(ctx_hinst(), p.owner, win);
     if hw.is_invalid() {
+        ctx_frost_drop(&mut p.sub_frost);
         return;
     }
     p.sub = hw;
@@ -36791,10 +37152,19 @@ unsafe fn ctx_draw(p: &CtxPop, hwnd: HWND, hdc: HDC) {
         );
         let _ = RestoreDC(hdc, save);
     };
-    if is_sub {
-        ui::dialog::shell_face_shadow(hdc, &tk, &th.skin, panel, body);
+    // 面走打开那一刻烘好的糊影（与左栏同一支）；没有烘出来才退回现场抓底。
+    let frost = if is_sub {
+        p.sub_frost.as_ref()
     } else {
-        ui::dialog::shell_face(hdc, &tk, &th.skin, panel, body);
+        p.frost.as_ref()
+    };
+    match (is_sub, frost) {
+        (true, Some(f)) => {
+            ui::dialog::shell_face_frost_shadow(hdc, &tk, &th.skin, panel, f, body)
+        }
+        (true, None) => ui::dialog::shell_face_shadow(hdc, &tk, &th.skin, panel, body),
+        (false, Some(f)) => ui::dialog::shell_face_frost(hdc, &tk, &th.skin, panel, f, body),
+        (false, None) => ui::dialog::shell_face(hdc, &tk, &th.skin, panel, body),
     }
 }
 
@@ -37597,6 +37967,7 @@ fn cmd_of(c: xsee_host::viewer::Cmd) -> (usize, bool) {
         Explore => (M_EXPL, true),
         // [EDIT-OFF] 编辑模式移除（2026-11-26）：viewer::Cmd::Edit 变体已删，映射同步删除。
         Delete => (M_DEL, true),
+        DeletePerm => (M_DEL_PERM, true),
         Prop => (M_PROP, false),
         Up => (M_UP, true),
         Look => (M_LOOK, true),
@@ -37812,6 +38183,10 @@ unsafe fn view_act(hwnd: HWND, a: xsee_host::viewer::Act) {
             leave_viewer(hwnd);
         }
         A::Full => toggle_full(hwnd),
+        A::CtxMenu => {
+            let (x, y) = xsee_host::viewer::ctx_anchor();
+            open_view_ctx(hwnd, x, y);
+        }
         A::Do(c) => {
             // 大图里的命令作用于眼前这一张：翻过几张之后旧选区还停在当初双击那张上，
             // 不先把选区挪过来，编辑/删除会动错文件。
@@ -37825,7 +38200,7 @@ unsafe fn view_act(hwnd: HWND, a: xsee_host::viewer::Act) {
             if id != 0 {
                 command(hwnd, id);
             } else if c == xsee_host::viewer::Cmd::Slide {
-                app_lock().msg = "幻灯显示还没做".to_string();
+                open_dlg(hwnd, DlgKind::Slide);
             }
             refresh(hwnd);
         }
@@ -37859,6 +38234,10 @@ unsafe fn view_input(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
         }
         return Some(LRESULT(0));
     }
+    if msg == WM_TIMER && wparam.0 == v::TMR_SLIDE {
+        v::slide_tick();
+        return Some(LRESULT(0));
+    }
     if !v::is_open() {
         return None;
     }
@@ -37867,7 +38246,7 @@ unsafe fn view_input(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
     if app_lock()
         .dlg
         .as_ref()
-        .is_some_and(|d| d.kind == DlgKind::Pick)
+        .is_some_and(|d| matches!(d.kind, DlgKind::Pick | DlgKind::Slide))
     {
         return None;
     }
@@ -37924,6 +38303,10 @@ unsafe fn view_input(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             let a = v::mouse(msg, wparam, x, y);
             view_act(hwnd, a);
             Some(LRESULT(0))
+        }
+        WM_SYSKEYDOWN if wparam.0 == 0x79 && GetKeyState(VK_SHIFT.0 as i32) < 0 => {
+            view_act(hwnd, xsee_host::viewer::Act::CtxMenu);
+            Some(LRESULT(1))
         }
         WM_KEYDOWN => {
             view_act(hwnd, v::key(wparam.0 as u32));
@@ -38052,7 +38435,9 @@ fn dirty_band(z: &Zones, g: &mut App, rail_settle: bool, pill_settle: bool) -> O
         // 栏子最宽就到 118 设计像素（收起 56 → 摊开 118），带子按这个上界收边。
         // 以前这里写死 212 / 311，等于每帧把右边三列卡片也一起圈进来重画——那三列
         // 根本不在栏子底下，一帧白花四五毫秒。
-        let rail_max = z.rail.left + (118.0 * k).round() as i32 + m;
+        let rail_max = z.rail.left
+            + rail_open_w(g.rail_lab_w, k).max((118.0 * k).round() as i32)
+            + m;
         union_rect(
             &mut d,
             RECT {
@@ -38062,7 +38447,10 @@ fn dirty_band(z: &Zones, g: &mut App, rail_settle: bool, pill_settle: bool) -> O
         );
         // 非浮栏布局：栏宽一变整个网格平移（render_into 里 ScrollDC 承担平移
         // 本身），失效区带上整个网格，平移后的格子才有帧来画。
-        if z.grid.left > z.rail.right - 2 {
+        // 判据必须看"网格真的动了没有"，不能看 `grid.left > rail.right - 2`：
+        // 浮栏皮肤里网格左缘正好压在栏右缘上时这条也成立，于是每帧把整屏格子
+        // 圈进脏区，展开/收起退化成整窗重画（实测一帧 50~70ms）。
+        if z.grid.left != g.grid_prev_left {
             union_rect(&mut d, z.grid);
         }
         // 目录树浮着的时候，它现在锚在栏右缘 + `POP_GAP`，栏宽一动树就跟着左右挪：
@@ -38211,6 +38599,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_PAINT => {
+            let perf_t0 = if perf_on() { Some(Instant::now()) } else { None };
             paint(hwnd);
             // 改名框是挂在格子上的一件真控件：这一帧画完就把它挪到名字现在待的位置。
             place_rename(hwnd);
@@ -38218,6 +38607,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // （open_pick / create_dlg_edit 藏建时置的位，见 EDITS_ARMED 注释）。
             if EDITS_ARMED.swap(false, Ordering::Relaxed) {
                 place_edit(hwnd);
+            }
+            if let Some(t0) = perf_t0 {
+                perf_paint(t0.elapsed());
             }
             LRESULT(0)
         }
@@ -39032,6 +39424,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             };
             if pick_drag {
+                // 松手这一下同样把最终颜色写回色码框（拖动路径不经过 `pick_do`）。
+                pick_sync_hex();
                 let _ = ReleaseCapture();
                 refresh(hwnd);
                 return LRESULT(0);
@@ -39757,6 +40151,24 @@ fn main() {
                 .is_some_and(|d| d.kind != DlgKind::SimSearch);
             // 只喂按下事件：松手也交给加速键表会让同一条命令跑两遍
             let down = matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // 大图打开时，Ctrl+C/X/E、Ctrl+Shift+C/O 这几条加速键照旧在这里被翻译，
+            // 但查看器没有自己的窗口句柄可接——不先把选区钉到眼前这张，复制/剪切/转换
+            // 会落到进大图之前选中的那几张上（和查看器里 Del 不接线是同一类问题）。
+            if mine && down && !dlg_open && xsee_host::viewer::is_open() {
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                let k = m.wParam.0 as u32;
+                // Alt 组合走 WM_SYSKEYDOWN，直接落进主窗口 key()，同样不经过查看器的选区同步。
+                let file_op = (ctrl
+                    && (matches!(k, 0x43 | 0x58 | 0x45) || (shift && matches!(k, 0x4F | 0x43))))
+                    || (alt && matches!(k, 0x0D | 0x43 | 0x4D));
+                if file_op {
+                    if let Some(p) = xsee_host::viewer::shown() {
+                        sync_sel_to_shown(&mut app_lock(), &p);
+                    }
+                }
+            }
             let acc = mine
                 && down
                 && !dlg_open

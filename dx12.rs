@@ -234,7 +234,7 @@ impl Device {
                     pShaderBytecode: blob.GetBufferPointer(),
                     BytecodeLength: blob.GetBufferSize(),
                 };
-                let mut desc: D3D12_COMPUTE_PIPELINE_STATE_DESC = zeroed();
+                let mut desc: D3D12_COMPUTE_PIPELINE_STATE_DESC = unsafe { zeroed() };
                 desc.pRootSignature = ManuallyDrop::new(Some(rs.clone()));
                 desc.CS = bc;
                 // ManuallyDrop 避免 desc 析构时 Release 我们还要复用的 rs
@@ -252,7 +252,7 @@ impl Device {
         // param 0: 36 个 32-bit root constants → b0
         // param 1..: root UAV → u0,u1,...
         let mut params: Vec<D3D12_ROOT_PARAMETER> = Vec::with_capacity(1 + uav_count as usize);
-        let mut c: D3D12_ROOT_PARAMETER = zeroed();
+        let mut c: D3D12_ROOT_PARAMETER = unsafe { zeroed() };
         c.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         c.Anonymous.Constants = D3D12_ROOT_CONSTANTS {
             ShaderRegister: 0,
@@ -262,7 +262,7 @@ impl Device {
         c.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params.push(c);
         for u in 0..uav_count {
-            let mut p: D3D12_ROOT_PARAMETER = zeroed();
+            let mut p: D3D12_ROOT_PARAMETER = unsafe { zeroed() };
             p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
             p.Anonymous.Descriptor = D3D12_ROOT_DESCRIPTOR {
                 ShaderRegister: u,

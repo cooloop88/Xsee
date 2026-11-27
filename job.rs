@@ -839,22 +839,48 @@ impl Drop for Permit {
     }
 }
 
-/// 两槽令牌通道：同时最多两张大图在解，第四第五个 worker 在这儿停着等，
-/// 不占 CPU。宁可慢一点，也不要一屏把 800MB 顶上去。
+/// 大图槽数：按当前可用物理内存定，空得多就多放几张一起解。
+/// 每张大图全幅位图约 200–400 MB，槽数只在启动后第一次取，之后不再变。
+fn big_slots() -> usize {
+    unsafe {
+        let mut m = windows::Win32::System::SystemInformation::MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<
+                windows::Win32::System::SystemInformation::MEMORYSTATUSEX,
+            >() as u32,
+            ..Default::default()
+        };
+        if windows::Win32::System::SystemInformation::GlobalMemoryStatusEx(&mut m).is_ok() {
+            let gb = m.ullAvailPhys / (1024 * 1024 * 1024);
+            if gb >= 16 {
+                return 6;
+            }
+            if gb >= 8 {
+                return 4;
+            }
+        }
+    }
+    2
+}
+
+/// 大图令牌通道：同时最多 `big_slots()` 张大图在解，多出来的 worker 在这儿停着等，
+/// 不占 CPU——机器内存紧张时自动退回两槽，不把一屏图顶成几个 GB。
 fn big_permit() -> Option<Permit> {
     static SLOT: OnceLock<(Sender<()>, Receiver<()>)> = OnceLock::new();
     let (tx, rx) = SLOT.get_or_init(|| {
-        let (tx, rx) = bounded::<()>(2);
-        let _ = tx.send(());
-        let _ = tx.send(());
+        let n = big_slots();
+        let (tx, rx) = bounded::<()>(n);
+        for _ in 0..n {
+            let _ = tx.send(());
+        }
         (tx, rx)
     });
     rx.recv().ok().map(|_| Permit(tx.clone()))
 }
 
-/// 整份读进内存的上限。超过的（全尺寸 TIF 那种几百 MB 起的）还是让 WIC 直读，
-/// 宁可慢也不把整档塞进内存。
-const MEM_DECODE_MAX: u64 = 160 * 1024 * 1024;
+/// 整份读进内存的上限。超过的（全尺寸 TIF 那种几百 MB 起的）还是让 WIC 直读。
+/// 512 MB：WIC 按文件名是 4 KB 小缓冲读盘，机械盘上 233 MB 的 PNG 光读就要十几秒，
+/// 顺序大块读只要一两秒；峰值内存由 `big_permit` 的槽数兜住。
+const MEM_DECODE_MAX: u64 = 512 * 1024 * 1024;
 
 fn read_all(path: &str) -> Option<Vec<u8>> {
     read_all_max(path, MEM_DECODE_MAX)

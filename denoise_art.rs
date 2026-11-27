@@ -1166,7 +1166,7 @@ fn noise_c_curve() -> Vec<f32> {
     // CtrlPoints_set：两点曲线拆成两段二次 Bezier（startLinear/endLinear 均否）
     let p0 = (0.05f64, 0.50f64);
     let p3 = (0.35f64, 0.05f64);
-    let (l0, r0, l1, r1) = (0.35f64, 0.35f64, 0.35f64, 0.35f64);
+    let (_, r0, l1, _) = (0.35f64, 0.35f64, 0.35f64, 0.35f64);
     let xp1 = (p3.0 - p0.0) * r0 + p0.0;
     let xp3 = (p0.0 - p3.0) * l1 + p3.0;
     let xp2 = (xp1 + xp3) / 2.0;

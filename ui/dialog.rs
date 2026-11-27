@@ -232,7 +232,7 @@ pub unsafe fn shell_ex<F: FnOnce(HDC)>(
 /// （`render_into` 浮层段），影随主窗当下状态走，不再有"打开那一刻的桌面
 /// 快照"这层冻结物。菜单窗自己的壳照旧要面和边，只是影这一步不在了。
 pub unsafe fn shell_face<F: FnOnce(HDC)>(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, draw: F) {
-    shell_face_ex(hdc, tk, skin, rect, false, draw);
+    shell_face_ex(hdc, tk, skin, rect, false, None, draw);
 }
 
 /// [`shell_face`] 的**带影版**：面 → 影 → 内容 → 边，和 [`shell`] 同序。
@@ -245,7 +245,34 @@ pub unsafe fn shell_face_shadow<F: FnOnce(HDC)>(
     rect: RECT,
     draw: F,
 ) {
-    shell_face_ex(hdc, tk, skin, rect, true, draw);
+    shell_face_ex(hdc, tk, skin, rect, true, None, draw);
+}
+
+/// [`shell_face`] 的**预烘糊影版**：面从打开那一刻按主窗表面烘好的那张糊影里取。
+/// 独立浮层窗（右键/▾/下拉菜单）自己的缓冲只有面板那么大，按目标面现抓底
+/// 抓不到面板外面那圈邻居；烘的时候在主窗表面连同邻居一起糊，取的地方就
+/// 与左栏展开、对话框浮层完全同一支，浓淡一像素不差。
+pub unsafe fn shell_face_frost<F: FnOnce(HDC)>(
+    hdc: HDC,
+    tk: &Tokens,
+    skin: &Skin,
+    rect: RECT,
+    frost: &glass::Frost,
+    draw: F,
+) {
+    shell_face_ex(hdc, tk, skin, rect, false, Some(frost), draw);
+}
+
+/// [`shell_face_shadow`] 的**预烘糊影版**（子层菜单：影与面同一扇窗首帧）。
+pub unsafe fn shell_face_frost_shadow<F: FnOnce(HDC)>(
+    hdc: HDC,
+    tk: &Tokens,
+    skin: &Skin,
+    rect: RECT,
+    frost: &glass::Frost,
+    draw: F,
+) {
+    shell_face_ex(hdc, tk, skin, rect, true, Some(frost), draw);
 }
 
 unsafe fn shell_face_ex<F: FnOnce(HDC)>(
@@ -254,6 +281,7 @@ unsafe fn shell_face_ex<F: FnOnce(HDC)>(
     skin: &Skin,
     rect: RECT,
     shadow: bool,
+    frost: Option<&glass::Frost>,
     draw: F,
 ) {
     let p = shell_pane(skin, tk.k);
@@ -265,7 +293,10 @@ unsafe fn shell_face_ex<F: FnOnce(HDC)>(
     }
     let mut face = p;
     face.radius = rad;
-    glass::panel_face(hdc, &rect, &face);
+    match frost {
+        Some(f) => glass::panel_face_frost(hdc, &rect, &face, f),
+        None => glass::panel_face(hdc, &rect, &face),
+    }
     // 面先铺、影后投：`panel_face` 从目标面抄底再糊，影先投会把面压暗一档
     // （见 `glass::pane` 的注释）。子层窗带影时就走这一档。
     if shadow {

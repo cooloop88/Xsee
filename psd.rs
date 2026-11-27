@@ -87,7 +87,7 @@ fn emit(
     mode: usize,
     channels: usize,
     depth: usize,
-    sample: usize,
+    _sample: usize,
     chans: &[Vec<u8>],
     o: usize,
     dst: &mut [u8],

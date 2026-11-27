@@ -656,7 +656,7 @@ pub fn tone_eq_gpu(rgb: &[f32], w: usize, h: usize, bands: &[i32; 5], regulariza
 /// LogEncoding（regularization=0，逐像素）的 GPU 实现。
 /// 标量参数在 Rust 侧算好（照搬 stage_ops.cpp:2717-2747），逐像素 apply 在 GPU。
 pub fn log_encoding_gpu(rgb: &[f32], w: usize, h: usize, gain: f32, black_ev: f32, white_ev: f32,
-                        target_gray: f32, satcontrol: i32, hlcompr: i32) -> Result<Vec<f32>, String> {
+                        target_gray: f32, _satcontrol: i32, hlcompr: i32) -> Result<Vec<f32>, String> {
     let npix = w * h;
     let n3 = rgb.len();
     // stage_ops.cpp:2717-2731
@@ -664,7 +664,6 @@ pub fn log_encoding_gpu(rgb: &[f32], w: usize, h: usize, gain: f32, black_ev: f3
     let shadows_range = black_ev;
     let dynamic_range = (white_ev - black_ev).max(0.5);
     let noise = 2.0f32.powf(-16.0);
-    let log2 = |x: f32| x.ln() / 2.0f32.ln();
     let base = if target_gray > 1.0 && target_gray < 100.0 && dynamic_range > 0.0 {
         find_gray((black_ev.abs()) / dynamic_range, target_gray / 100.0)
     } else { 0.0 };
@@ -1000,7 +999,7 @@ pub fn record_tone_curve(chain: &mut Chain, w: usize, h: usize, curve: &[f64]) -
 
 /// LogEncoding（regularization=0，逐像素）显存接力版：标量参数在 CPU 算好，逐像素在 GPU。
 pub fn record_log_encoding(chain: &mut Chain, w: usize, h: usize, gain: f32, black_ev: f32, white_ev: f32,
-                           target_gray: f32, satcontrol: i32, hlcompr: i32) -> Result<(), String> {
+                           target_gray: f32, _satcontrol: i32, hlcompr: i32) -> Result<(), String> {
     let npix = w * h;
     let (gray, shadows, dr, linbase, has_hl, has_lb, compr_t, compr_s, compr_p, hlf, noise) =
         log_enc_params(gain, black_ev, white_ev, target_gray, hlcompr);

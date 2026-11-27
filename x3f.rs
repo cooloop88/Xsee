@@ -560,31 +560,36 @@ pub fn intermediate(path: &str) -> Option<Intermediate> {
     ];
     let mat = cam.mat;
     let wb = white_gain(&cam);
-    let mut out: Vec<[f32; 3]> = Vec::with_capacity(cw * ch);
-    // SAFETY: [f32;3] 没有 Drop，下面 par_chunks_exact_mut 覆盖全部元素。
-    unsafe { out.set_len(cw * ch) };
-    out.par_chunks_exact_mut(cw).enumerate().for_each(|(y, line)| {
-        let sy = y0 + y;
-        for (x, o) in line.iter_mut().enumerate() {
-            let i = (sy * w + x0 + x) * 3;
-            let c = [
-                ((px[i] as f32 - mn) * inv[0]).max(0.0) * wb[0],
-                ((px[i + 1] as f32 - mn) * inv[1]).max(0.0) * wb[1],
-                ((px[i + 2] as f32 - mn) * inv[2]).max(0.0) * wb[2],
-            ];
-            *o = match mat {
-                Some(m) => {
-                    let xyz = [
-                        m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2],
-                        m[1][0] * c[0] + m[1][1] * c[1] + m[1][2] * c[2],
-                        m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
-                    ];
-                    xyz_to_srgb(xyz)
-                }
-                None => c,
-            };
-        }
-    });
+    let n = cw * ch;
+    let mut out: Vec<[f32; 3]> = Vec::with_capacity(n);
+    out.spare_capacity_mut()[..n]
+        .par_chunks_exact_mut(cw)
+        .enumerate()
+        .for_each(|(y, line)| {
+            let sy = y0 + y;
+            for (x, o) in line.iter_mut().enumerate() {
+                let i = (sy * w + x0 + x) * 3;
+                let c = [
+                    ((px[i] as f32 - mn) * inv[0]).max(0.0) * wb[0],
+                    ((px[i + 1] as f32 - mn) * inv[1]).max(0.0) * wb[1],
+                    ((px[i + 2] as f32 - mn) * inv[2]).max(0.0) * wb[2],
+                ];
+                o.write(match mat {
+                    Some(m) => {
+                        let xyz = [
+                            m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2],
+                            m[1][0] * c[0] + m[1][1] * c[1] + m[1][2] * c[2],
+                            m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
+                        ];
+                        xyz_to_srgb(xyz)
+                    }
+                    None => c,
+                });
+            }
+        });
+    // SAFETY: n = cw * ch，上面的精确分块已把 n 个元素全部 write；
+    // 若闭包 panic 则不会走到这里，Vec 长度仍为 0，不会析构未初始化元素。
+    unsafe { out.set_len(n) };
 
     Some(Intermediate { width: cw, height: ch, data: out })
 }

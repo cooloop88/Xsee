@@ -19,13 +19,15 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, 
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR};
 
 /// 后台解码好了往宿主窗口发这两条。
 pub const WM_VCLEAR: u32 = WM_APP + 21;
 pub const WM_VQUICK: u32 = WM_APP + 22;
+/// 全屏幻灯播放的 UI 线程定时器。
+pub const TMR_SLIDE: usize = 4;
 
 /// 查看器做不了、要宿主去做的事。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +36,7 @@ pub enum Cmd {
     Explore,
     // [EDIT-OFF] 编辑模式移除（2026-11-26）：Edit 变体删除，宿主 cmd_of 映射同步删除。
     Delete,
+    DeletePerm,
     Prop,
     Up,
     Look,
@@ -82,6 +85,8 @@ pub enum Act {
     Do(Cmd),
     /// 直接派一条宿主菜单命令号（大图底坞把右键菜单搬上来的那几枚用这一支）。
     DoCtx(usize),
+    /// 键盘调起当前大图的右键菜单。
+    CtxMenu,
 }
 
 /// 工具条按钮的动作种类。能自己办的自己办，办不了的变成 Cmd。
@@ -113,7 +118,7 @@ use K::C as KC;
 
 /// 第一行是查看器主工具条，第二行是"上一级 + 视图方式 + 工具"。
 /// 大图底坞只留文件操作与缩放这类单张能干的事（他 2026-11-09 定）：
-/// 浏览/打开/幻灯显示/大图/属性撤掉，右键菜单里的功能搬上来，已有的项不重复。
+/// 浏览/打开/大图/属性撤掉，右键菜单里的功能搬上来，已有的项不重复。
 const BTNS: &[Btn] = &[
     Btn {
         label: "上一个",
@@ -128,6 +133,13 @@ const BTNS: &[Btn] = &[
         k: K::Next,
         sep: false,
         icon: Icon::Next,
+    },
+    Btn {
+        label: "幻灯显示",
+        row: 0,
+        k: KC(C::Slide),
+        sep: false,
+        icon: Icon::Slide,
     },
     Btn {
         label: "缩小",
@@ -281,6 +293,9 @@ struct Cur {
     /// 手上这张全尺寸 view 当初是按哪个盒子解的。同图同盒再次 show() 时
     /// 解码线程直接跳过，缩放键/F↔1/改窗口尺寸不再每次都重解一张大图。
     full_box: (u32, u32),
+    /// 全屏幻灯播放状态与是否循环。
+    slide: bool,
+    slide_loop: bool,
     /// 缩放锁定：翻到下一张时保持现在这档倍率，不退回"整张铺满"。
     zoom_lock: bool,
     /// 锁定着翻页时挂的待办：新图尺寸到了再把平移摆回画布正中。
@@ -1073,6 +1088,16 @@ fn cur_zoom(c: &Cur, aw: f64, ah: f64) -> f64 {
     }
 }
 
+/// 键盘调起右键菜单时的锚点：取当前大图所在的画布中心，不沿用网格旧坐标。
+pub fn ctx_anchor() -> (i32, i32) {
+    let g = app_lock();
+    let Some(c) = g.as_ref() else {
+        return (0, 0);
+    };
+    let z = zones(c.rc);
+    ((z.area.left + z.area.right) / 2, (z.area.top + z.area.bottom) / 2)
+}
+
 fn zones(rc: RECT) -> Zones {
     // 全屏只留图：工具条的矩形收成零宽，所有命中测试自然落空。
     if fullscreen() {
@@ -1264,6 +1289,7 @@ pub fn enter_full() {
 /// 退全屏：还回进全屏前那一档倍率。位置不还——查看永远居中，
 /// 按回来的画布重新摆正中（全屏里翻过图的话，旧偏移本来也不属于这张）。
 pub fn exit_full() {
+    slide_stop();
     {
         let mut g = app_lock();
         let Some(c) = g.as_mut() else { return };
@@ -1461,6 +1487,60 @@ fn show(idx: usize) {
     quick_follow();
     follow();
     tier_follow();
+}
+
+/// 开始全屏幻灯播放。解码仍走 show() 现有的后台缓存与预取链路。
+pub fn slide_start(secs: u32, cycle: bool) {
+    slide_stop();
+    let Some(h) = host() else { return };
+    let start = {
+        let mut g = app_lock();
+        let Some(c) = g.as_mut() else { return };
+        c.slide = c.files.len() > 1;
+        c.slide_loop = cycle;
+        c.slide
+    };
+    if start {
+        unsafe {
+            let _ = SetTimer(Some(h), TMR_SLIDE, secs.clamp(1, 3600) * 1000, None);
+        }
+    }
+}
+
+fn slide_stop() {
+    if let Some(c) = app_lock().as_mut() {
+        c.slide = false;
+    }
+    if let Some(h) = host() {
+        unsafe {
+            let _ = KillTimer(Some(h), TMR_SLIDE);
+        }
+    }
+}
+
+/// 定时器只负责切索引；非循环播到最后一张就停在当前画面。
+pub fn slide_tick() {
+    let next = {
+        let mut g = app_lock();
+        let Some(c) = g.as_mut() else { return };
+        if !c.slide {
+            return;
+        }
+        let n = c.files.len();
+        if c.idx + 1 < n {
+            Some(c.idx + 1)
+        } else if c.slide_loop && n > 1 {
+            Some(0)
+        } else {
+            c.slide = false;
+            None
+        }
+    };
+    if let Some(i) = next {
+        show(i);
+    } else {
+        slide_stop();
+    }
 }
 
 fn client_of(h: HWND) -> RECT {
@@ -3561,13 +3641,15 @@ pub fn key(vk: u32) -> Act {
     {
         return Act::Nothing;
     }
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
     match vk {
         0x1B | 0x51 | 0x0D => Act::Leave,
-        0x25 | 0x21 => {
+        // 上下方向键和左右一样翻页：很多人习惯上/下（他 2026-11-27 提的同一类缺失）。
+        0x25 | 0x26 | 0x21 => {
             step(-1);
             Act::Nothing
         }
-        0x27 | 0x22 | 0x20 => {
+        0x27 | 0x28 | 0x22 | 0x20 => {
             step(1);
             Act::Nothing
         }
@@ -3582,9 +3664,19 @@ pub fn key(vk: u32) -> Act {
         }
         0x46 => run(K::Fit),
         0x31 => run(K::Actual),
+        // F5：和工具条那枚「刷新」同一把——重解眼前这张。
+        0x74 => run(K::Refresh),
+        0x79 if shift => Act::CtxMenu,
+        0x5D => Act::CtxMenu,
         0xBB => run(K::ZoomIn),
         0x6B | 0x4C => run(K::ZoomIn),
         0xBD | 0x6D | 0x4D => run(K::ZoomOut),
+        // Del：和工具条那枚「删除」同一个动作 —— 先把选区钉到眼前这张，退回浏览态，
+        // 再走宿主原有的确认框（回收站删除）。查看器自己不动文件。
+        0x2E => {
+            // Shift+Del 与主窗口同义：走永久删除确认；普通 Del 仍进回收站。
+            Act::Do(if shift { Cmd::DeletePerm } else { Cmd::Delete })
+        }
         _ => Act::Nothing,
     }
 }
@@ -3648,7 +3740,8 @@ pub fn open_with(path: &str, files: Option<Vec<String>>, from: Option<RECT>) -> 
     // 锁定开着就接着上次那档倍率进来（位置等新帧到了再摆正中）。
     let lock = LOCK_PREF.load(Ordering::SeqCst);
     let (keep_actual, keep_scale) = *LOCK_KEEP.lock().unwrap();
-    // 重开一扇大图时上一轮那张快照先还掉，别把 GDI 位图漏在那儿。
+    // 重开一扇大图时停掉上一轮播放，快照也先还掉，别把 GDI 位图漏在那儿。
+    slide_stop();
     if let Some(mut old) = app_lock().take() {
         drop_snapshot(&mut old);
     }
@@ -3687,6 +3780,8 @@ pub fn open_with(path: &str, files: Option<Vec<String>>, from: Option<RECT>) -> 
         nav_show: false,
         src_full: false,
         full_box: (0, 0),
+        slide: false,
+        slide_loop: true,
         zoom_lock: lock,
         // 按上次那档倍率进来时，画布位置等这张的帧到了再摆正中
         recenter: lock && keep_actual,
@@ -3720,6 +3815,7 @@ pub fn open_with(path: &str, files: Option<Vec<String>>, from: Option<RECT>) -> 
 
 /// 退出大图态：把后台两条线叫停，状态清空。
 pub fn close() {
+    slide_stop();
     // 记下这一档：锁定开着的话，下次进大图接着按它摆。
     if let Some(c) = app_lock().as_ref() {
         *LOCK_KEEP.lock().unwrap() = (c.mode == Mode::Actual, c.scale);
@@ -3745,6 +3841,7 @@ fn drop_snapshot(c: &mut Cur) {
 }
 
 fn finish_close() {
+    slide_stop();
     if let Some(c) = app_lock().as_ref() {
         *LOCK_KEEP.lock().unwrap() = (c.mode == Mode::Actual, c.scale);
     }
@@ -3763,6 +3860,7 @@ fn finish_close() {
 /// 带退场动效的关闭：图先飞回 `to`（卡片矩形），旧界面同时淡回来；
 /// 0.22 秒后由节拍线程真正收尾。返回 false = 根本不在大图态。
 pub fn begin_leave(to: RECT) -> bool {
+    slide_stop();
     let mut ok = false;
     {
         let mut g = app_lock();
@@ -3784,6 +3882,7 @@ pub fn begin_leave(to: RECT) -> bool {
 
 /// 已经在大图态里换一张（拖进来、外部再次双击同一程序时用）。
 pub fn switch_to(path: &str, files: Option<Vec<String>>) {
+    slide_stop();
     if !is_open() {
         let _ = open(path, files);
         return;
@@ -3868,6 +3967,10 @@ mod shell {
                 if quick_msg(wp.0 as usize) {
                     kick();
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TMR_SLIDE => {
+                slide_tick();
                 LRESULT(0)
             }
             WM_KEYDOWN => match key(wp.0 as u32) {
