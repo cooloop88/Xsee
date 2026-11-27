@@ -41,7 +41,7 @@ const VERB_NAME: &str = "用 Xsee 打开";
 /// `scan::is_image` 过滤一遍，真正以它为准。
 const EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "png", "bmp", "gif", "tif", "tiff", "ico", "jfif", "webp", "heic", "psd",
-    "psb", "nef", "cr2", "cr3", "arw", "rw2", "dng", "orf", "raf", "pef", "srw", "x3f", "3fr",
+    "psb", "svg", "nef", "cr2", "cr3", "arw", "rw2", "dng", "orf", "raf", "pef", "srw", "x3f", "3fr",
     "fff", "iiq",
     // image 库默认解码器段的格式，is_image 认了这边跟着列。
     "avif", "tga", "dds", "qoi", "exr", "hdr", "ff", "pbm", "pgm", "ppm", "pnm", "pam",

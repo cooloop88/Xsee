@@ -16,7 +16,7 @@ face=Segoe UI
 font_std=13
 font_title=14
 
-# 几何：.top 52 / .rail 58 / .insp 360 / .dock 44 / 页签 44 / 棋盘内衬 20·24、缝 20
+# 几何：.top 52 / .rail 58 / .insp 360 / .dock 44 / 页签条 30 / 棋盘内衬 20·24、缝 20
 # 圆角：版式 B 的卡片/按钮/页签统一 6px，全软件唯一圆角值取 6。
 # 面板级 radius 仍设 0（贴边后圆角看不到），控件/卡片/菜单都用 g.radius 6。
 g.radius=6
@@ -26,7 +26,7 @@ g.ctrl_h=34
 g.bar_h=52
 g.path_h=25
 g.path_h_loose=30
-g.tab_pad=6
+g.tab_pad=4
 g.tab_gap=2
 g.check=18
 g.sb_w=8
@@ -76,8 +76,8 @@ sf.blank_mode=0
 sf.hair=0x000000
 # 选中态那层底：1 = 主题色实底（保持现有观感）；0 = 不画，2 = 与栏同色。
 sf.sel_bg_mode=1
-# 右栏页签样式：0 = 现状、1 = 实底、2 = 浮卡。样板皮肤要写全键表，补上默认档。
-sf.tab_style=4
+# 右栏页签样式：0 = 现状、1 = 实底、2 = 浮卡。样板皮肤要写全键表，取 1（实底）。
+sf.tab_style=1
 
 # 悬停/按下：CSS 的 --segOn #e9edf1 压到 #f4f5f7 上约 6%，按下再浅一档
 st.hover_mix=0.06
@@ -134,7 +134,7 @@ b.inv=0xffffff
 # ---- 版式参数：参数组 B（相接 / 直角）----
 # 数值按 design/两版式_含动效.html 的 CSS px 原值：.top 52、.rail 58、.insp 360、
 # .dock 44；壳子全贴窗（edge 0），板与板首尾相接（gap 0），圆角全 0（直角）。
-# .tabs 高 44 且与正文齐平（页内衬 0、页缝 0）。
+# .tabs 高按统一口径 30，与正文齐平（页内衬 0、页缝 0）。
 # 顶条、底坞都吃满窗口（`w` 大于窗口即被夹到可用宽）；顶条另把窗钮预留设为 0，
 # 所以 1280 宽下顶条是完整 1280，不再缩到 1120。
 L.top.w=4096
@@ -159,7 +159,7 @@ L.right.inner=0
 L.right.radius=0
 L.right.stroke=1
 L.right.float=0
-L.right.tabs_h=44
+L.right.tabs_h=30
 L.right.page_gap=0
 L.bottom.w=4096
 L.bottom.h=44
@@ -217,14 +217,13 @@ L.slots.top.item.zoom.gap=9
 L.slots.top.item.zoom.icon=12
 L.slots.right.item.insp.bottom=44
 L.slots.right.pad_r=20
-L.slots.right.item.tabs.x=0
-L.slots.right.item.tabs.y=0
-L.slots.right.item.tabs.w=360
-L.slots.right.item.tabs.h=44
-# 页签条左右内衬 18、相邻 14（稿子 .tabs）；等分的最小宽 56（两字 + ✕ 槽）。
-L.slots.right.item.tabs.pad=18
-L.slots.right.item.tabs.gap=14
-L.slots.right.item.tabs.min_w=56
+# 页签条左右内衬 4、相邻 2（与其它皮肤统一口径）；等分的最小宽 40。
+L.slots.right.item.tabs.pad=4
+L.slots.right.item.tabs.gap=2
+L.slots.right.item.tabs.min_w=40
+L.slots.right.item.tabs.block_h=28
+L.slots.right.item.tabs.air=4
+L.slots.right.item.tabs.side=23
 # 每枚页签右侧固定 ✕ 槽：槽宽 12、右内距 2、上下内距 6、叉的半对角 3.2；
 # 选中态只在底缘压一条 2px 主题色（`bar`），不铺实心色块。
 L.slots.right.item.tabs.close=12
@@ -239,7 +238,7 @@ L.slots.bottom.item.icon.cell=34
 L.slots.bottom.item.icon.h=32
 L.slots.bottom.item.icon.radius=7
 L.slots.right.item.body.x=20
-L.slots.right.item.body.y=62
+L.slots.right.item.body.y=48
 L.slots.right.item.body.align=stretch
 L.slots.right.item.body.bottom=18
 

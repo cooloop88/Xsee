@@ -844,6 +844,14 @@ pub unsafe fn accordion_header(
         let fog = skin.state_bg(StateRole::Hover, skin.surface(Surface::Field));
         let cr = tk.radius(r.bottom - r.top);
         glass::fill_round(hdc, &r, cr, cr, fog, 255);
+    } else {
+        // 收起态也铺一档很轻的掺色：整页没有卡框之后（他 2026-11-27 撤掉描边），
+        // 卡头不铺底就和页面底同色，四个标题浮在空里、看不出是一张卡
+        // （他 2026-11-27 报「卡头收起来的时候颜色和背景同色了，要掺点颜色」）。
+        // 走皮肤唯一那一支掺色基准的 6%（深底掺白、浅底掺黑），换皮肤自动跟；
+        // 悬停雾是 `hover_mix`（22%），比这一档重得多，悬停反馈不会被吃掉。
+        let rr = tk.radius(r.bottom - r.top);
+        glass::fill_round(hdc, &r, rr, rr, skin.tint_on(on, 0.06), 255);
     }
     let pad = tk.px(10.0);
     // 图标尺寸统一走皮肤图标档（g.icon），不再写死 15；标题起点按**静态**这一档排，

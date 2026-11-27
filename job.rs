@@ -177,7 +177,8 @@ pub fn open_long(path: &str, long: u32) -> Result<Thumb> {
     // 按摆正口径算会被 WIC 再收一次 fit，长边短一截，摘下来的悬浮图追着取档就
     // 卡在原地白解。补丁撤进 `decode_buf` 之后，两边都按屏幕方向说话。
     let (nw, nh) = open_size(path).unwrap_or((long, long));
-    let (tw, th) = crate::dec::fit(nw, nh, long, long);
+    // SVG 是矢量：24×24 viewBox 的图标也按长边 `long` 栅格化，放大看才不糊。
+    let (tw, th) = crate::svg::fit_in(path, nw, nh, long, long);
     decode_to(path, tw, th)
 }
 
@@ -185,9 +186,8 @@ pub fn open_long(path: &str, long: u32) -> Result<Thumb> {
 /// 不设上限**，整张完整显示、不裁。同样只读不写主缩略图库。
 pub fn open_width(path: &str, w: u32) -> Result<Thumb> {
     let (nw, nh) = open_size(path).unwrap_or((w, w));
-    let s = (w as f64 / nw.max(1) as f64).min(1.0);
-    let tw = (nw as f64 * s).round().max(1.0) as u32;
-    let th = (nh as f64 * s).round().max(1.0) as u32;
+    // 位图小图不放大；SVG 是矢量，按窗宽栅格化才清楚（见 `svg::fit_width`）。
+    let (tw, th) = crate::svg::fit_width(path, nw, nh, w);
     decode_to(path, tw, th)
 }
 
@@ -297,7 +297,8 @@ pub fn decode(path: &str, bw: u32, bh: u32) -> Result<Thumb> {
     // 「预览够不够用」现场定。读不到（超大档、打开失败）就退回老路。
     if let Some((buf, full)) = small_head(path) {
         let (tw, th) = match size_from_bytes(&buf, path) {
-            Some((nw, nh)) => crate::dec::fit_cover(nw, nh, bw, bh),
+            // SVG 走矢量口径：小 viewBox 也按缩略图框放大栅格化（见 `svg::fit_box`）。
+            Some((nw, nh)) => crate::svg::fit_box(path, nw, nh, bw, bh),
             None => (bw, bh),
         };
         return decode_buf(path, tw, th, Some(buf), full);
@@ -306,7 +307,7 @@ pub fn decode(path: &str, bw: u32, bh: u32) -> Result<Thumb> {
     // CR3 / RW2 是 WIC 不认的，`open_size` 直接失败，必须再给一级机内预览尺寸，
     // 否则 3:2 的档被硬塞进 226×156。
     let (tw, th) = match open_size(path).ok().or_else(|| raw_size(path)) {
-        Some((nw, nh)) => crate::dec::fit_cover(nw, nh, bw, bh),
+        Some((nw, nh)) => crate::svg::fit_box(path, nw, nh, bw, bh),
         None => (bw, bh),
     };
     decode_to(path, tw, th)
@@ -364,6 +365,10 @@ fn decode_buf(
     } else if let Some(r) = from_psd(path, ptw, pth) {
         // PSD 没有 WIC 解码器，档内预览不存在（或解不出像素）时自己解合成图。
         (r, po)
+    } else if let Some(t) = crate::svg::thumb(path, ptw, pth) {
+        // SVG：WIC 没有位图解码器，按缩略图口径直接栅格化（见 svg.rs）。
+        // 目标尺寸已经是 `svg::fit_box` 算好的矢量口径，不再走后面的缩放。
+        (Ok(t), po)
     } else {
         // 档内预览撑不满、非得整幅解码：这时候才把剩下的字节补进来（同一份缓冲，
         // 头那截不再重读）。补不动就让下面的 `make_wic` 按文件名去读，跟以前一样。
@@ -1613,6 +1618,12 @@ pub fn open_meta(path: &str) -> Option<(u32, u32, u32)> {
 /// 原图宽高，摆正之后的口径：查看器拿它算盒子，所以必须是屏幕上那个方向。
 /// 先读文件头嗅，认不出再开解码器。
 pub fn open_size(path: &str) -> Result<(u32, u32)> {
+    // SVG：嗅探和 WIC 都不认，尺寸只能从 width/height/viewBox 读。放在最前面，
+    // 免得为一张矢量图去开三次文件、问一遍 WIC 组件。
+    if crate::svg::is_svg(path) {
+        return crate::svg::size(path)
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+    }
     let (sniffed, o) = preview::sniff_orient(path);
     // RAW 口径只认 rawler：头里嗅到的、WIC 能打开的，都可能只是内嵌缩略图
     // （Phase One IIQ 头里/WIC 给 340×255，真显影是 4090×5450；Canon CR2 的
@@ -1922,6 +1933,11 @@ pub fn decode_view_mode_emit(
         }
     }
     if let Some(v) = psd_view(path, bw, bh) {
+        return Ok(v);
+    }
+    // SVG：WIC 没有解码器，按画布盒子直接栅格化（见 svg.rs）。矢量图不参与
+    // "预览顶替/缓存档"那几条位图规则——要多大就画多大，放大也清楚。
+    if let Some(v) = crate::svg::view(path, bw, bh) {
         return Ok(v);
     }
     // EXR：WIC 没有解码器，CreateDecoderFromFilename 找组件本身要 90~240ms。

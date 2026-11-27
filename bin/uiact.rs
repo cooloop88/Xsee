@@ -6,7 +6,7 @@
 //! 用法：
 //!   uiact list <pid>                       列出该进程的可见窗口（类名/标题/客户区）
 //!   uiact edit <pid>                       给主窗发 M_EDITOR（= 点「编辑」）
-//!   uiact cmd  <pid> <id>                  给主窗发 WM_COMMAND id
+//!   uiact cmd  <pid> <id> [cls]            发 WM_COMMAND id；cls 缺省取第一个可见窗口
 //!   uiact click <pid> <cls> <x> <y>        往指定类名的窗口客户区点一下
 //!   uiact drag  <pid> <cls> <x1> <y1> <x2> <y2> [steps]
 //!                                          按下 → 分步移动 → 抬起（拖滑杆）
@@ -115,12 +115,24 @@ fn main() {
         }
         "cmd" => {
             let id: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let cls = a.get(3).map(|s| s.as_str()).unwrap_or("");
             let l = scan(pid, "");
-            if let Some((h, _, _)) = l.first() {
-                unsafe {
-                    let _ = PostMessageW(Some(*h), WM_COMMAND, WPARAM(id), LPARAM(0));
+            // 不给类名还按老口径取第一个可见窗口；给了就只认这一类。对比窗、参考窗、
+            // 浮窗排在前面时，"第一个可见窗口"往往不是主窗，命令会发错对象。
+            let hit = if cls.is_empty() {
+                l.first()
+            } else {
+                l.iter().find(|(_, c, _)| c == cls)
+            };
+            match hit {
+                Some((h, c, t)) => {
+                    unsafe {
+                        let _ = PostMessageW(Some(*h), WM_COMMAND, WPARAM(id), LPARAM(0));
+                    }
+                    println!("sent WM_COMMAND {id} to hwnd={:?} class={c} title={t}", h.0);
                 }
-                println!("sent WM_COMMAND {id} to {:?}", h.0);
+                None if cls.is_empty() => eprintln!("没找到可见窗口"),
+                None => eprintln!("没找到窗口类 {cls}"),
             }
         }
         "click" => {

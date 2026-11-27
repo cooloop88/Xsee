@@ -55,6 +55,7 @@ pub mod scan;
 pub mod screen;
 pub mod shot;
 pub mod sim;
+pub mod svg;
 pub mod sysicon;
 pub mod theme;
 pub mod ui;

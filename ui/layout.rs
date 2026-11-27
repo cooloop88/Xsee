@@ -139,6 +139,14 @@ pub struct Item {
     pub icon: Option<f64>,
     /// 页签等分时的最小宽。`None` = 现状（10 设计像素下限）。
     pub min_w: Option<f64>,
+    /// 右栏页签底色块的高（设计像素）。写了它就由皮肤说了算，不再跟按钮同高；
+    /// `None` = 旧口径（`Tokens::ctrl_h() + 2×inset`）。
+    pub block_h: Option<f64>,
+    /// 页签底色块顶到栏顶、块底到分隔线的留空（两边等距，设计像素）。
+    /// `None` = 旧公式（由内衬与条高反推）。
+    pub air: Option<f64>,
+    /// 页签条左右内衬（设计像素）。`None` = 跟随右栏内衬 `L.right.inner`。
+    pub side: Option<f64>,
     /// 页签右侧 ✕ 的槽宽。`None` = 现状（12 设计像素）。
     pub close: Option<f64>,
     /// 页签 ✕ 槽的上下内距。`None` = 现状（干净版式 6 / 老版式 2）。
@@ -226,6 +234,9 @@ impl SlotCfg {
                 ("track", item.track),
                 ("icon", item.icon),
                 ("min_w", item.min_w),
+                ("block_h", item.block_h),
+                ("air", item.air),
+                ("side", item.side),
                 ("close", item.close),
                 ("close_pad", item.close_pad),
                 ("bar", item.bar),
@@ -887,7 +898,39 @@ impl Layout {
 
         // 页签条高只从 `tabs_h_px` 出，页内容上边界跟着同一支走，不会和页签重叠或拉缝。
         let tabs_h = self.tabs_h_px(k);
-        let page_top = insp.top + in_r + tabs_h + px(self.page_gap.unwrap_or(6.0));
+        // 页签**底线**到栏顶的高度：皮肤给了页签块高（`tabs.block_h`）就按
+        // 「上留白 + 块高 + 下留白 + 线」算，与绘制侧 `tab_geo` 同一支；
+        // 没给仍是老口径（栏内衬 + 条高）。页内容从这条线往下排，页签换了高度
+        // 也不会和内容叠在一起（`L.right.inner=0` 的贴边皮肤以前就叠）。
+        let tab_line = match self.slots.right.item("tabs") {
+            Some(it) if it.block_h.is_some() => {
+                let bh = (it.block_h.unwrap_or(0.0) * k).round() as i32;
+                let air = it
+                    .air
+                    .map(|v| (v * k).round() as i32)
+                    .unwrap_or((1.0 * k) as i32);
+                let lh = crate::glass::rule_lw(k);
+                2 * air + bh + lh
+            }
+            _ => in_r + tabs_h,
+        };
+        // 页内容第一个元素到页签底线的距离：**按页签文字量，不按底色块量**。
+        // 他 2026-11-28 给的目视口径是「文字到分隔线的距离 = 分隔线到下面内容的距离」：
+        // 文字在块里上下居中，块底到墨迹底还留着 `(块高 − 墨迹高) / 2` 这一截，
+        // 页内容若只从「线 + air」起，就比文字那一边近了一整截（深色皮肤实测
+        // 文字到线 13px、线到预览框 5px，所以他一眼看出不等距）。
+        // 墨迹高按页签字号估（中文墨迹高≈字号，误差不超过 1px）；
+        // 没给 `tabs.block_h` 的老皮肤仍走 `page_gap`，一个像素不变。
+        let page_air = match self.slots.right.item("tabs") {
+            Some(it) if it.block_h.is_some() => {
+                let bh = it.block_h.unwrap_or(0.0);
+                let air = it.air.unwrap_or(1.0);
+                let ink = crate::theme::tab_ink_h() as f64;
+                px(air + ((bh - ink) * 0.5).max(0.0))
+            }
+            _ => px(self.page_gap.unwrap_or(6.0)),
+        };
+        let page_top = insp.top + tab_line + page_air;
         let page = if i.any_page {
             RECT {
                 left: insp.left + in_r,
@@ -1233,6 +1276,9 @@ fn set_item(it: &mut Item, field: &str, v: &str) -> bool {
         "track" => it.track = num(v),
         "icon" => it.icon = num(v),
         "min_w" => it.min_w = num(v),
+        "block_h" => it.block_h = num(v),
+        "air" => it.air = num(v),
+        "side" => it.side = num(v),
         "close" => it.close = num(v),
         "close_pad" => it.close_pad = num(v),
         "bar" => it.bar = num(v),

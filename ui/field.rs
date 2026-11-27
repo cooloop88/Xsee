@@ -41,6 +41,13 @@ use crate::ui::tokens::{FIELD_H, Space, Tokens};
 /// 输入框 / 目录框 / 数字框同高（设计像素，落笔前乘缩放）。
 pub const H: i32 = FIELD_H;
 
+/// 输入框底色：深色字段底掺一点灰（`ink_dim`），从卡片底里浮出一点（他 2026-11-27：
+/// 目录框的颜色和背景融一起了）。原生 EDIT 的 `WM_CTLCOLOREDIT` 与自绘外框共用这一支，
+/// 内外才不会有色差。灰取皮肤的次文档，随皮肤走；0.12 是「一点点」的量，要更明显调这里。
+fn field_face(skin: &Skin) -> u32 {
+    theme::mix(skin.surface(Surface::Field), skin.ink_dim, 0.12)
+}
+
 /// 一格子窗要的输入参数。`text` 只在创建时用一次，之后内容归原生框自己。
 #[derive(Clone, Copy, Debug)]
 pub struct FieldSpec<'a> {
@@ -200,6 +207,24 @@ pub unsafe fn place(ed: HWND, rect: RECT, k: f64) {
     set_line_band(ed, k);
 }
 
+/// 摆在卡片名字带上的那一档：带子本身只有一行字高，上下各缩一整份圆弧内距
+/// 会把字行压扁。名字带的顶边是直的（圆的只有卡片下缘两个角），所以只缩左右
+/// 和底边——底角缩进圆弧以内，顶边贴着带走，行高也留得住。
+pub unsafe fn place_band(ed: HWND, rect: RECT, k: f64) {
+    let d = inset_for(k, rect.bottom - rect.top);
+    set_pos(
+        ed,
+        RECT {
+            left: rect.left + d,
+            top: rect.top,
+            right: rect.right - d,
+            bottom: rect.bottom - d,
+        },
+    );
+    set_text_margin(ed, k);
+    set_line_band(ed, k);
+}
+
 /// 摆到已经算好的内框上。
 unsafe fn set_pos(ed: HWND, r: RECT) {
     let _ = SetWindowPos(
@@ -306,6 +331,8 @@ pub unsafe fn paint(hdc: HDC, tk: &Tokens, skin: &Skin, rect: &RECT, st: &State)
     if !st.hover && !st.pressed && !st.disabled && !st.focus {
         spec.border = Some((skin.border(BorderRole::Control), 1));
     }
+    // 底用掺了一点灰的字段底，和原生 EDIT 的 `WM_CTLCOLOREDIT` 同一支（见 field_face）。
+    spec.bg = Some(field_face(skin));
     paint_gdi::paint(
         hdc,
         rect,
@@ -323,6 +350,12 @@ pub unsafe fn ctlcolor(hdc: HDC, skin: &Skin) -> isize {
     ctlcolor_cached(hdc)
 }
 
+/// 宿主指定底色/字色的那一支：改名框直接坐在卡片名字带上时，底色必须等于那条
+/// 带的主题色实底、字走「主题色上的字」，不能退回输入框那一档。
+pub unsafe fn ctlcolor_with(hdc: HDC, bg: u32, fg: u32) -> isize {
+    paint_ctlcolor(hdc, bg, fg)
+}
+
 /// 把这一帧的输入框配色记下来。
 ///
 /// 原生框在 `ShowWindow` 里会**同步**回发 `WM_CTLCOLOREDIT`，而那一刻宿主正攥着
@@ -330,7 +363,7 @@ pub unsafe fn ctlcolor(hdc: HDC, skin: &Skin) -> isize {
 /// 非可重入的 Mutex，就是同一线程自己等自己，界面线程永久钉死。
 /// 绘制路径先 `remember`，重入那一记只读这份原子缓存，不回宿主取皮肤。
 pub fn remember(skin: &Skin) {
-    FIELD_BG.store(skin.surface(Surface::Field), Ordering::Relaxed);
+    FIELD_BG.store(field_face(skin), Ordering::Relaxed);
     FIELD_FG.store(
         skin.text(crate::ui::palette::TextRole::Primary),
         Ordering::Relaxed,

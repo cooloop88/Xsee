@@ -50,6 +50,7 @@ sf.bg=1
 sf.bg_angle=180
 sf.bg_from=0x05080f
 sf.bg_to=0x05080f
+sf.tab_style=1
 
 st.hover_mix=0.1
 st.press_mix=0.18
@@ -166,6 +167,9 @@ L.slots.top.item.zoom.icon=12
 L.slots.right.item.tabs.pad=4
 L.slots.right.item.tabs.gap=2
 L.slots.right.item.tabs.min_w=40
+L.slots.right.item.tabs.block_h=28
+L.slots.right.item.tabs.air=4
+L.slots.right.item.tabs.side=16
 L.slots.right.item.tabs.close=12
 L.slots.right.item.tabs.in_r=2
 L.slots.right.item.tabs.close_pad=6

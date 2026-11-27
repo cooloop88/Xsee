@@ -1670,8 +1670,9 @@ unsafe fn paint_intro(hdc: HDC, s: &mut State, px: *mut u32, w: i32, h: i32) {
         };
         crate::ui::paint_gdi::text(hdc, &hr, head, face.ink, f, DT_LEFT | DT_SINGLELINE);
         y += hh + k(3);
-        // 正文比小标题淡一档，段落之间才有层次
-        let body_col = th::mix(face.ink, face.bg, 0.12);
+        // 正文比小标题淡一档，段落之间才有层次：取皮肤的次级字（四支笔里那支灰），
+        // 不再就地往底色掺一档——那等于给这扇窗另配一支字色。
+        let body_col = face.dim;
         let br = RECT {
             left: panel.left + padx,
             top: y,

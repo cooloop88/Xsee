@@ -457,7 +457,9 @@ const D_SIM_ALGO: usize = 714;
 const D_SIM_ALGO_ITEM: usize = 715;
 const D_SIM_ROT: usize = 719;
 const D_SIM_FLIP: usize = 720;
-const D_SIM_GO: usize = 721;
+// 721 曾是「开始查找」按钮（`D_SIM_GO`）。右栏搜图页与旧 `DlgKind::Search`
+// 对话框都按「挑图即查、改勾选/滑条即重查」自动跑，这个按钮没有存在意义，
+// 2026-11-28 连同常量、绘制、命令分支一起删掉。721 不复用，免得旧配置误命中。
 const D_SIM_ROW: usize = 722;
 /// 结果表一次最多画这么多行，再多就滚。命中 240 张，行号不会超过 id 区间。
 const SIM_ROWS: usize = 24;
@@ -1082,34 +1084,34 @@ struct BMenu {
 // Ctrl+Shift+F / Ctrl+Shift+E；`M_TB_*` 五条现在只留命令本身，菜单里不再露出
 // ——「隐藏工具栏」也就没有界面入口了，要用得另给一处。
 const THUMB_VIEWS: &[MenuItem] = &[
-    mick("缩略图(T)", "F8", M_VGRID, true),
-    mi("图标(M)", "F9", M_VSMALL),
-    mi("列表(L)", "F10", M_VLIST),
-    mi("详细资料(D)", "F11", M_VDETAIL),
+    mick("缩略图", "F8", M_VGRID, true),
+    mi("图标", "F9", M_VSMALL),
+    mi("列表", "F10", M_VLIST),
+    mi("详细资料", "F11", M_VDETAIL),
 ];
 const WALLPAPER: &[MenuItem] = &[
-    mi("居中(C)", "", M_WALL),
-    mi("平铺(T)", "", M_WALL + 1),
-    mi("还原(R)", "", M_WALL + 2),
+    mi("居中", "", M_WALL),
+    mi("平铺", "", M_WALL + 1),
+    mi("还原", "", M_WALL + 2),
 ];
 
 // 「文件」「编辑」「查看」三条顶层连同各自的表整块撤掉（2026-11-14 他定）：
 // 这些活右键菜单和左栏、工具条都有入口，命令号本身全保留，只是主菜单不再露出。
 const TOOL_MENU: &[MenuItem] = &[
-    mi("文件关联(F)...", "", M_ASSOC),
+    mi("文件关联...", "", M_ASSOC),
     msep(),
-    mi("以外部程序打开(P)...", "", M_EXTAPP),
+    mi("以外部程序打开...", "", M_EXTAPP),
     msep(),
-    msub("壁纸(W)", WALLPAPER),
+    msub("壁纸", WALLPAPER),
 ];
 /// 中间列表的过滤，挂在缩略图右键菜单里。分类时把已经分过的、非图片和文件夹先藏掉，
 /// 眼前只剩没干的活。勾选状态不写死在这里，由绘制那侧按 App 上的开关现算。
 const FILTER_MENU: &[MenuItem] = &[
-    mi("显示全部(A)", "", M_FILT_ALL),
+    mi("显示全部", "", M_FILT_ALL),
     msep(),
-    mick("隐藏文件夹(D)", "", M_FILT_DIRS, false),
-    mick("隐藏非图片文件(N)", "", M_FILT_NONIMG, false),
-    mick("隐藏已分类图片(C)", "", M_FILT_CAT, false),
+    mick("隐藏文件夹", "", M_FILT_DIRS, false),
+    mick("隐藏非图片文件", "", M_FILT_NONIMG, false),
+    mick("隐藏已分类图片", "", M_FILT_CAT, false),
 ];
 /// 库并成一份 catalog.tsv 之后，这几条的口径：导出=把这一份连上一版打包，
 /// 导入=整份覆盖（确认框里写明白，不是合并），维护页管统计/检查/缩略图/位置。
@@ -1121,10 +1123,10 @@ const DB_MENU: &[MenuItem] = &[
     // 放在数据库菜单里让人以为是重建数据库。刷新入口保留在右键和 F5，命令本身不动。
     msep(),
     mi("导出数据库备份...", "", M_DBBACKUP),
-    mi("导入备份(覆盖当前)...", "", M_DBIMPORT),
+    mi("导入备份...", "", M_DBIMPORT),
 ];
 const HELP_MENU: &[MenuItem] = &[
-    mi("帮助(H)", "F1", M_HELP),
+    mi("帮助", "F1", M_HELP),
     msep(),
     mi("关于 Xsee", "", M_ABOUT),
 ];
@@ -1132,9 +1134,9 @@ const HELP_MENU: &[MenuItem] = &[
 /// 左栏「主菜单」那扇浮层的主层：三条顶层，各自带子层。和右键菜单一样是
 /// 一张 `MenuItem` 表，直接喂给 `ctx_pop_show`，不再在主窗缓冲里另画一份。
 const TOP_MENU: &[MenuItem] = &[
-    msub("工具(T)", TOOL_MENU),
-    msub("数据库(D)", DB_MENU),
-    msub("帮助(H)", HELP_MENU),
+    msub("工具", TOOL_MENU),
+    msub("数据库", DB_MENU),
+    msub("帮助", HELP_MENU),
 ];
 
 // 缩略图右键菜单照逆向的 #20111 排，文案和顺序与原来一致，只是改走自绘弹层。
@@ -1151,13 +1153,13 @@ const CTX_ARRANGE: &[MenuItem] = &[
 ];
 /// 整理面板的类别右键菜单。原版 # 项里只留这几样，其余按用户要求裁掉。
 const CAT_CTX: &[MenuItem] = &[
-    mi("新建类别(&N)", "", M_CAT_NEW),
+    mi("新建类别", "", M_CAT_NEW),
     msep(),
-    mi("复制(&C)", "", M_CAT_COPY),
-    mi("粘贴(&P)", "", M_CAT_PASTE),
+    mi("复制", "", M_CAT_COPY),
+    mi("粘贴", "", M_CAT_PASTE),
     msep(),
-    mi("删除(&D)", "", M_CAT_DEL),
-    mi("编辑名称(&R)", "", M_CAT_RENAME),
+    mi("删除", "", M_CAT_DEL),
+    mi("编辑名称", "", M_CAT_RENAME),
 ];
 /// 图片对比的子菜单：主页格子右键、大图右键、左栏「查看(V)」共用这一张。
 /// A 只暂存路径（后台顺手解码），B 一落地立刻全屏开比；选区里正好两张图
@@ -1168,45 +1170,45 @@ const CMP_MENU: &[MenuItem] = &[
     mi("添加图片 B", "", M_CMP_B),
 ];
 const CTX_MENU: &[MenuItem] = &[
-    msub("查看(&V)", THUMB_VIEWS),
-    msub("排列图标(&I)", CTX_ARRANGE),
-    msub("过滤(&F)", FILTER_MENU),
+    msub("查看", THUMB_VIEWS),
+    msub("排列图标", CTX_ARRANGE),
+    msub("过滤", FILTER_MENU),
     msep(),
-    mi("剪切(&T)", "Ctrl+X", M_CUT),
-    mi("复制(&C)", "Ctrl+C", M_COPYF),
-    mi("复制到文件夹(&O)...", "Alt+C", M_COPY),
-    mi("移到文件夹(&M)...", "Alt+M", M_MOVE),
-    mi("粘贴(&P)", "Ctrl+V", M_PASTE),
-    mi("删除(&D)", "Del", M_DEL),
-    mi("重命名(&R)", "F2", M_RENAME),
-    mi("批量重命名(&N)...", "", M_BATCH),
+    mi("剪切", "Ctrl+X", M_CUT),
+    mi("复制", "Ctrl+C", M_COPYF),
+    mi("复制到文件夹...", "Alt+C", M_COPY),
+    mi("移到文件夹...", "Alt+M", M_MOVE),
+    mi("粘贴", "Ctrl+V", M_PASTE),
+    mi("删除", "Del", M_DEL),
+    mi("重命名", "F2", M_RENAME),
+    mi("批量重命名...", "", M_BATCH),
     msep(),
-    mi("截屏(&S)", "", M_SHOT),
+    mi("截屏", "", M_SHOT),
     // 「画布模式」这条从右键里撤了（他 2026-11-03 定）：那根线由内容管——挂上去就开，
     // 最后一张被拖走就自己关掉。开关留在工具栏和左栏那枚「参考图」。
-    mi("参考图(&K)", "", M_HANG),
+    mi("参考图", "", M_HANG),
     // 「预览」这一条从右键里撤了：它开关的是右栏那一页，和左栏那几枚同一类，
     // 以后只从左栏进（他 2026-11-02 定）。Ctrl+Shift+E 照旧有效。
-    mi("以图搜图(&S)", "", M_FINDSIM),
-    msub("图片对比(&P)", CMP_MENU),
+    mi("以图搜图", "", M_FINDSIM),
+    msub("图片对比", CMP_MENU),
     // [EDIT-OFF] 编辑模式移除（2026-11-26）：右键「编辑图像」删除，见 git 快照 30369ddb。
-    mi("格式转换(&E)...", "Ctrl+E", M_CONV),
+    mi("格式转换...", "Ctrl+E", M_CONV),
     msep(),
-    mi("选取全部文件(&L)", "Ctrl+A", M_ALL),
+    mi("选取全部文件", "Ctrl+A", M_ALL),
     mi("新建文件夹", "", M_NEWDIR),
     msep(),
-    mi("复制路径(&C)", "", M_COPYPATH),
+    mi("复制路径", "", M_COPYPATH),
     mi("转到文件", "", M_EXPL),
-    mi("刷新(&F)", "F5", M_RESCAN),
-    mi("属性(&P)", "", M_PROP),
+    mi("刷新", "F5", M_RESCAN),
+    mi("属性", "", M_PROP),
 ];
 
 /// 大图/全屏右键菜单开头的缩放五项。列表右键不要这五项：鼠标点更方便。
 const CTX_ZOOM: &[MenuItem] = &[
-    mi("放大(&I)", "", M_V_ZOOM_IN),
-    mi("缩小(&O)", "", M_V_ZOOM_OUT),
-    mi("实际大小(&A)", "", M_V_ACTUAL),
-    mi("适应窗口(&F)", "", M_V_FIT),
+    mi("放大", "", M_V_ZOOM_IN),
+    mi("缩小", "", M_V_ZOOM_OUT),
+    mi("实际大小", "", M_V_ACTUAL),
+    mi("适应窗口", "", M_V_FIT),
     mick("锁定缩放", "", M_V_ZOOMLOCK, true),
     msep(),
 ];
@@ -1263,18 +1265,18 @@ fn ctx_items(a: &App) -> &'static [MenuItem] {
 /// 目录树右键：只做文件夹本身的操作。查看/排列/过滤属于中间列表，
 /// 画布/找相似/编辑/格式转换/批量改名属于图片文件，都不在这张菜单上。
 const TREE_CTX: &[MenuItem] = &[
-    mi("新建文件夹(&N)", "Ctrl+Shift+N", M_NEWDIR),
-    mi("粘贴(&P)", "Ctrl+V", M_PASTE),
+    mi("新建文件夹", "Ctrl+Shift+N", M_NEWDIR),
+    mi("粘贴", "Ctrl+V", M_PASTE),
     msep(),
-    mi("剪切(&T)", "Ctrl+X", M_CUT),
-    mi("复制(&C)", "Ctrl+C", M_COPYF),
-    mi("删除(&D)", "Del", M_DEL),
-    mi("重命名(&R)", "F2", M_RENAME),
-    mi("复制路径(&C)", "", M_COPYPATH),
-    mi("属性(&P)", "", M_PROP),
+    mi("剪切", "Ctrl+X", M_CUT),
+    mi("复制", "Ctrl+C", M_COPYF),
+    mi("删除", "Del", M_DEL),
+    mi("重命名", "F2", M_RENAME),
+    mi("复制路径", "", M_COPYPATH),
+    mi("属性", "", M_PROP),
     mi("转到文件", "", M_EXPL),
     msep(),
-    mi("刷新(&F)", "", M_TREE_REFRESH),
+    mi("刷新", "", M_TREE_REFRESH),
 ];
 
 /// 目录树右键那张菜单里哪些条目该画灰：盘符、主目录不能剪、删、改名；
@@ -2712,14 +2714,16 @@ fn ui_items(a: &App) -> Vec<(&'static str, u32)> {
         ("sort", a.sort as u32),
         ("sort_desc", b(a.sort_desc)),
         ("pane_tree", b(a.pane_tree)),
-        ("pane_pv", b(a.pane_pv)),
         ("bar_main", b(a.bar_main)),
         ("bar_path", b(a.bar_path)),
         ("bar_status", b(a.bar_status)),
         ("tb_text", b(a.tb_text)),
         ("tb_below", b(a.tb_below)),
+        // 右栏四页的开关一起存：关窗时开着哪几页，重开就还原哪几页。
         ("org_open", b(a.org_open)),
         ("conv_open", b(a.conv_open)),
+        ("pane_pv", b(a.pane_pv)),
+        ("search_open", b(a.search_open)),
         ("sim_intro", b(a.sim_intro)),
         ("dock_tab", a.dock_tab as u32),
         (
@@ -3092,7 +3096,7 @@ fn app() -> &'static Mutex<App> {
             cat_flags: (0usize, std::time::Instant::now(), Vec::new()),
             pv_stat: (String::new(), None, std::time::Instant::now()),
             pv_exif: (String::new(), Vec::new()),
-            search_open: false,
+            search_open: ui_flag("search_open", false),
             sim_algo_rc: RECT::default(),
             pop_kind: 0,
             pop_t: 1.0,
@@ -3561,6 +3565,7 @@ fn type_label(ext: &str) -> String {
         "ff" => Some("Farbfeld 图像"),
         "pbm" | "pgm" | "ppm" | "pnm" | "pam" => Some("Netpbm 图像"),
         "wdp" | "hdp" | "jxr" => Some("JPEG XR 图像"),
+        "svg" => Some("SVG 矢量图"),
         _ => None,
     };
     match named {
@@ -4822,15 +4827,28 @@ impl App {
         // 再决定「下留白」和最终字号。条高优先认皮肤槽 `tabs.h`（那里写死 44 之类时，
         // 字号也该跟着放大），没写才回落到 `tabs_h_px`，与绘制侧
         // `slots.right.rect("tabs", …)` 取的是同一份高度。
-        let tab_bar = self
-            .th
-            .layout
-            .slots
-            .right
-            .item("tabs")
+        let tab_rp = self.th.layout.right.inner_px(
+            self.scale,
+            self
+                .th
+                .layout
+                .right
+                .gap_px(self.scale, (12.0 * self.scale).round() as i32),
+        );
+        // 条高与绘制侧同走 `tab_geo`（皮肤写了 `tabs.block_h/air/side` 就按皮肤的，
+        // 没写回旧口径）。槽里显式写了 `tabs.h` 的仍以它为准——那是版式稿钉死的条高。
+        // 但**字号**要照着字的落点算：写了 `block_h` 的皮肤，字在底色块里上下居中，
+        // 能用的净高就是块高，不是「栏顶到线」（那一支还含栏内衬，`rp` 越大字号越小）。
+        let tabs_item = self.th.layout.slots.right.item("tabs");
+        let tab_bar = tabs_item
             .and_then(|i| i.h)
             .map(|v| (v * self.scale).round() as i32)
-            .unwrap_or_else(|| self.th.layout.tabs_h_px(self.scale));
+            .or_else(|| {
+                tabs_item
+                    .and_then(|i| i.block_h)
+                    .map(|v| (v * self.scale).round() as i32)
+            })
+            .unwrap_or_else(|| tab_geo(&self.th, tab_rp).0);
         // 两档字重各一个开关：改一处，全软件该档的字一起变粗/变细。
         let std_bold = self.look.std_bold;
         let title_bold = self.look.title_bold;
@@ -9612,7 +9630,7 @@ unsafe fn paint_bar(hdc: HDC, a: &mut App, s: &Theme) {
         // 图标块在格子里居中，标签挂在图标块右侧：整组「图标 + 文字」也是居中的。
         let cl = r.left + (slot_w - wb - wl) / 2;
         // 回归探针：冒烟脚本拿这行取按钮的真实矩形。单独一枚开关（XSEE_HITS=1），
-        // 不再挂在 XSEE_FRAMES 上——它在这个循环里，十二个按钮就是十二次开文件写盘，
+        // 不再挂在 XSEE_FRAMES 上——它在这个循环里，十九个按钮就是十九次开文件写盘，
         // 一帧白花十几到几十毫秒，量出来的"底坞展开很慢"有一大半是它自己。
         if probe_hits() {
             probe_line(&format!(
@@ -10840,7 +10858,16 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     };
     // ▾ 的墨迹宽：它在 arrow_w 的盒里居中，盒比字宽出一截，按盒右缘取中线就偏右。
     let vink_w = text_w(hdc, "▾", a.font_bc);
+    // 缩放两枚钮的「盒 → 图形」那一截：图形在钮盒里居中，看得见的边比盒边往里让这一档。
+    // 视图组早就算过同一档（`v_in`），缩放组以前拿槽左缘代墨迹，结果皮肤 `zoom.w`
+    // 比内容宽时左边余出来的那截全算成了"看不见的留白"，线就贴到右边去
+    // （他 2026-11-28 报的「上栏这道线到两侧不等距」：左 8、右 22）。
+    let z_ink = (zbtn - zvis).max(0) / 2;
     let vis_l = |id: &str| {
+        if id == "zoom" {
+            // 从右往左倒排的第一枚（−）的图形左缘。用它两侧才等距，四套版式同一支。
+            return mr.left + z_ink;
+        }
         let i = slot_ix(id);
         slot_rect(id).left + labels[i] + specs[i].in_l
     };
@@ -10850,6 +10877,9 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
             // 不是 place_row 排出来的那个"吃掉剩余宽"的槽右缘——后者早就不等于查找框
             // 实际左缘，按它取中会把线画进没有控件的空白里，这道缝以前整条都没画出来。
             ar.right - (arrow_w - vink_w) / 2
+        } else if id == "zoom" {
+            // 同上：最右那枚（+）的图形右缘，不拿槽右缘。
+            pr.right - z_ink
         } else {
             let i = slot_ix(id);
             slot_rect(id).right - specs[i].in_r
@@ -11290,11 +11320,12 @@ unsafe fn paint_org(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             right: a.org_up.left - px(6.0),
             bottom: sec.bottom,
         };
+        // 小节标题是信息，走主墨；灰档只留给「正在读取…」那类临时提示。
         txt_sp(
             hdc,
             &gl,
             "类别",
-            s.skin.bar(theme::B_RIGHT),
+            p.ink,
             a.font_tiny_b,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER,
             px(1.2),
@@ -11462,7 +11493,7 @@ unsafe fn paint_org(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             } else if hot {
                 s.skin.accent(AccentRole::Base)
             } else {
-                s.skin.bar(theme::B_RIGHT)
+                p.ink
             },
             a.font_num11,
             DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
@@ -11770,6 +11801,49 @@ unsafe fn probe_tab_ink(font: HFONT) -> (i32, i32) {
     if bot < top { (0, 0) } else { (top, bot) }
 }
 
+/// 右栏页签区的几何口径，绘制与字号两处共用同一份，免得条高和字脱节。
+///
+/// 三支皮肤键（`tabs.block_h` / `tabs.air` / `tabs.side`）写了就以皮肤为准：
+/// 块高固定，块顶到栏顶、块底到分隔线各留 `air`（两边等距），页签条左右各收 `side`。
+/// 没写就仍是旧口径（块高跟 `Tokens::ctrl_h()` 同高、上留白由内衬反推），
+/// 老皮肤一个像素都不动。返回 `(条高, 条带高, 上留白, 左右内衬)`。
+fn tab_geo(s: &Theme, rp: i32) -> (i32, i32, i32, i32) {
+    let k = s.scale;
+    let inset = if theme::visual().tab_style() == 3 {
+        0
+    } else {
+        (1.0 * k) as i32
+    };
+    let lh = glass::rule_lw(k);
+    let tsl = s.layout.slots.right.item("tabs");
+    if let Some(bh) = tsl.and_then(|i| i.block_h) {
+        let block_h = (bh * k).round() as i32;
+        let air = tsl
+            .and_then(|i| i.air)
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(inset);
+        let side = tsl
+            .and_then(|i| i.side)
+            .map(|v| (v * k).round() as i32)
+            .unwrap_or(rp);
+        // 条带（页签条自身高度）= 上留白 + 块高 + 下留白 + 分隔线。
+        let band = air + block_h + lh + inset;
+        // 栏顶到线 = 上留白 + 块高 + 下留白 + 线；扣掉栏内衬就是条高。
+        // 这里**不许**再拿 `air + block_h` 兜底：`rp` 比「上留白 + 线」大时
+        // （深色皮肤 `L.right.gap=16` 就大），兜底会把整条页签带往下推
+        // `air+block_h-rp`，底线跟着下移，而布局侧 `tab_line` 只认
+        // `block_h/air` 一支不认 `rp` —— 两边差出一截，页内容就从底线
+        // 上面冒出来压在按钮上（他 2026-11-28 报的「搞错了吧」）。
+        // 条高必须只由「线在哪」反推，`rp` 只决定条带在栏内衬里的起点。
+        let tab_h = (2 * air + block_h + lh - rp).max(1);
+        return (tab_h, band, air, side);
+    }
+    let band = Tokens::new(k).ctrl_h() + 2 * inset;
+    let tab_h = s.layout.tabs_h_px(k).max(band - rp);
+    let air = (rp + tab_h - band + inset).max(inset);
+    (tab_h, band, air, rp)
+}
+
 /// 页签字号 + 文字带的留白，一次算清。返回 `(字号, 墨迹上下行, 墨迹底到线的留白)`，
 /// 三者都以物理像素计，绘制侧 `tab_lbl_center` 直接用后两项摆字，不再各处估。
 ///
@@ -11853,9 +11927,10 @@ fn tab_lbl_rect(cell: &RECT, ink: (i32, i32)) -> RECT {
 }
 
 /// 页签条下缘那条通长横线：四档都画，落在页签条最后一排像素上，正文第一像素不占。
-/// 高度按 DPI 至少 1 物理像素；宽度横贯整条（含左右内衬），无断口。
+/// 线宽固定 2 设计像素（他 2026-11-28 定，和上下栏的竖分隔线同一档），
+/// 宽度横贯整条（含左右内衬），无断口。
 unsafe fn paint_tab_rule(hdc: HDC, s: &Theme, head: &RECT) {
-    let lh = ((1.0 * s.scale).round() as i32).max(1);
+    let lh = glass::rule_lw(s.scale);
     fill(
         hdc,
         &RECT {
@@ -12077,6 +12152,8 @@ unsafe fn paint_dock_tabs_styled(
                 line,
             );
         }
+        // 页签常态文字统一走主墨（和左栏/其它栏正文同一支），由皮肤主墨键控制；
+        // 悬停仍转主题色、选中仍按底取反色，选中/悬停的反馈不变。
         let ink = if style == 1 {
             if on {
                 let bg = if press {
@@ -12088,7 +12165,7 @@ unsafe fn paint_dock_tabs_styled(
             } else if hot || press {
                 s.skin.accent(AccentRole::Base)
             } else {
-                s.skin.text(TextRole::Secondary)
+                s.skin.text(TextRole::Primary)
             }
         } else if style == 2 {
             if on {
@@ -12096,12 +12173,12 @@ unsafe fn paint_dock_tabs_styled(
             } else if hot || press {
                 s.skin.accent(AccentRole::Base)
             } else {
-                s.skin.text(TextRole::Secondary)
+                s.skin.text(TextRole::Primary)
             }
         } else if on || hot || press {
             s.skin.accent(AccentRole::Base)
         } else {
-            s.skin.text(TextRole::Faint)
+            s.skin.text(TextRole::Primary)
         };
         // 页签字号：四档一律读 `font_tab` 这一支（缺键回落标题字号，与 0 档逐像素同源）。
         // 选中与否不换字号、不换字重，强调只落在颜色与底/线上。
@@ -12324,9 +12401,20 @@ unsafe fn conv_slider(
     hi: i32,
 ) {
     // 与对话框 `dlg_slider`、编辑窗同一套：轨道 6、胶囊头、主题色走过段，全在 `ui::kit::slider`。
+    // 轨道左右各让 10 设计像素：卡框贴着卡内缘，滑块头走到两端会压在框线上
+    // （他 2026-11-27 报「压倒滑动条了」）。先让 5 他觉得还不够、又加了 5；
+    // 命中矩形与视觉用同一个 r，mouse_down / mouse_move 仍按它换算，不会两套口径。
+    let tk = Tokens::new(s.scale);
+    let pad = tk.px(10.0);
+    let r = RECT {
+        left: r.left + pad,
+        top: r.top,
+        right: (r.right - pad).max(r.left + pad + 1),
+        bottom: r.bottom,
+    };
     ui::kit::slider(
         hdc,
-        &Tokens::new(s.scale),
+        &tk,
         &s.skin,
         r,
         v as f64,
@@ -12340,6 +12428,14 @@ unsafe fn conv_slider(
         r,
         ui::control::State::default(),
     );
+}
+
+/// 这一档的改名框是否直接坐在卡片名字带上：细作卡片的格子档名字本来就带那条
+/// 实色带，改名时再套一层输入框外形，整格的分量和形状就全变了（他 2026-11-27
+/// 报的「改名的时候图框形态和不改名形态区别太大了」）。这几档不画输入框外框，
+/// 底色和字色也照名字带走，只把框摆进那条带里。
+fn card_band_mode(a: &App) -> bool {
+    matches!(a.mode, Mode::Grid | Mode::Small) && a.th.style.is_fine()
 }
 
 /// 原地改名框的外框：在名字那一格上下居中扩到输入框标准高，宽至少容得下一行字。
@@ -12405,36 +12501,24 @@ fn conv_card_bot(
 }
 
 /// 横向分隔线唯一的取色口：批量转换页的分组线、右栏页签条底边共用这一支。
-/// 干净版式（`sf.frame=0`）取皮肤结构线 `line`，老版式取玻璃调色板 `ink2`——
-/// 原来两处各算一次，现在只在这里选一次，页签那条线不可能再和转换页的灰分家。
-/// 可见度兜底同理只写在这一次：细线与右栏栏面的对比不到 1.5 时，按同一套步长
-/// 往正文字色 `ink` 靠，29 套皮肤走同一条路，不逐套改数值、不另造颜色。
+/// 颜色只取字体那一支灰（`TextRole::Faint` = 四支笔里的 `four[2]`）——
+/// 和上下栏的竖分隔线（`glass::vsep`）同一支色，线宽也统一 2 设计像素
+/// （他 2026-11-28：「颜色都按字体颜色的灰色来统一」）。以前按版式分
+/// 「皮肤 `line` / 玻璃调色板 `ink2`」两支，还要按对比度往正文墨色靠，
+/// 结果同一条界面上几种灰；现在一条路，深浅皮肤都由四支笔归一。
 fn rule_ink(s: &Theme) -> u32 {
-    let p = glass::pal(&s.skin);
-    let base = if xsee_host::frame::style().is_none() {
-        s.skin.line
-    } else {
-        p.ink2
-    };
-    // 线落在右栏那层玻璃面上：底就是"面按当前浓淡压到地面"的那一支
-    // （`glass::surf_flat`，唯一接口：`sf.tint` × `sf.opacity`）。以前这里
-    // 自己 mix 了一遍，浓淡的回落档和 `glass::of_solid` 不是同一支。
-    let bg = glass::surf_flat(&s.skin, true);
-    const MIN: f64 = 1.5;
-    if theme::contrast(base, bg) >= MIN {
-        return base;
-    }
-    let ink = s.skin.ink;
-    (1..=12)
-        .map(|n| theme::mix(base, ink, n as f64 / 12.0))
-        .find(|c| theme::contrast(*c, bg) >= MIN)
-        .unwrap_or(ink)
+    s.skin.text(TextRole::Faint)
 }
 
 /// 分组之间那条横向分隔线。批量转换页和以图搜图页共用同一支取色/落笔，
 /// 两页的分组缝不会再出现两种灰；页签条底边也取同一支（见 `rule_ink`）。
+/// 线宽和页签底线、上下栏竖分隔线同一档：2 设计像素，线顶仍落在调用方给的 `y`，
+/// 多出来的那一行往下长，按单线推进的间距最多差 1px。
 unsafe fn conv_rule(hdc: HDC, s: &Theme, r: &RECT, y: i32) {
-    hline(hdc, r.left, r.right, y, rule_ink(s));
+    let lh = glass::rule_lw(s.scale);
+    for i in 0..lh {
+        hline(hdc, r.left, r.right, y + i, rule_ink(s));
+    }
 }
 
 /// 分组条（稿子 .sec）：一行放大的粗字，组与组之间压一条分割线。
@@ -12625,16 +12709,19 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let in_top = tkc.px(6.0);
     let head_h = tkc.px(38.0).max(ctrl_h);
     let card_gap = tkc.px(8.0);
-    let pc = glass::pal(&s.skin);
     let rh = ctrl_h;
     let cap_h = s.row.max(16);
     let eh = ctrl_h;
     let slh = (14.0 * k) as i32; // 滑杆轨道高，各卡滑杆都取这一档
-    let tail = tkc.px(6.0); // 卡体底部内衬
+    // 卡体底部内衬：原 6，他 2026-11-27 说四张展开栏的下边都再往下 5，故 11。
+    // 4 张卡的收口 y 全由这一支算出（`conv_card_bot` 的 tail），改这里一起动。
+    let tail = tkc.px(11.0);
     let c3 = (cw - gap * 2) / 3;
     let c4 = (cw - gap * 3) / 4;
     let c5 = (cw - gap * 4) / 5;
-    let top0 = body.top + gap;
+    // 首卡顶就在页内容起点上（= 页签底线 + `tabs.air`），与信息/分类/搜图三页同一个数；
+    // 原来这里再加一截 `gap`，卡头离那条线比页签块远（他 2026-11-28）。
+    let top0 = body.top;
     let mut y = top0 - a.conv_scroll;
     a.conv_edit_rects = [RECT::default(); E_N];
     // 这一页从这里起推进命中表的矩形，到页脚前一段好整条挑出来裁（见下面 split_off）
@@ -12646,7 +12733,9 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     // 右边 xr 已让出 pad+sbw，外扩 10k 后被 sbw 吸收，始终落在 body 内；
     // 左边 x0 只让出 pad(9k) < in_x(10k)，不钳就会越过 body.left 被裁掉
     // （卡头左边框/圆角显示不全）。左右都钳一次，外扩只在余量允许的范围内生效。
-    let card_l = (x0 - in_x).max(body.left);
+    // 左边再留 2px：卡头圆角的抗锯齿要落在裁剪区内，贴边会被右栏那条边线
+    // 压掉一截（他 2026-11-27「卡头左边好像被裁掉了一截」）。
+    let card_l = (x0 - in_x).max(body.left + tkc.px(2.0));
     let card_r = (xr + in_x).min(body.right);
     let c0_top = y;
     let hdr0 = RECT {
@@ -12660,8 +12749,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let c0_bot = conv_card_bot(hdr0.bottom, fold0, 0, cap_h, rh, eh, gap, in_top, slh, tail);
     if !fold0 {
         let bh = c0_bot - hdr0.bottom;
-        let top_r = tkc.px(6.0).min((bh / 2).max(1));
-        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        // 上下两角同走皮肤弧度：展开栏上边要和下边、卡头同一档（他 2026-11-27），
+        // 不再用自定义 6px；皮肤 g.radius 改多少，这三处一起跟。
+        let top_r = tkc.radius(head_h).min((bh / 2).max(1));
+        let bot_r = top_r;
         glass::fill_round(
             hdc,
             &RECT { left: card_l, top: hdr0.bottom, right: card_r, bottom: c0_bot },
@@ -12812,20 +12903,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         );
     }
     }
-    // 卡 0 收口：底色已在卡头前铺好，这里只描一圈 hairline 圆角。
-    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
-    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
-    glass::ring(
-        hdc,
-        &RECT {
-            left: card_l,
-            top: c0_top,
-            right: card_r,
-            bottom: c0_bot,
-        },
-        tkc.radius(head_h),
-        pc.edge,
-    );
     y = c0_bot + card_gap;
     probe_line(&format!("CV0 bot={} y={}", c0_bot, y));
 
@@ -12841,8 +12918,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let c1_bot = conv_card_bot(hdr1.bottom, fold1, 1, cap_h, rh, eh, gap, in_top, slh, tail);
     if !fold1 {
         let bh = c1_bot - hdr1.bottom;
-        let top_r = tkc.px(6.0).min((bh / 2).max(1));
-        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        // 上下两角同走皮肤弧度：展开栏上边要和下边、卡头同一档（他 2026-11-27），
+        // 不再用自定义 6px；皮肤 g.radius 改多少，这三处一起跟。
+        let top_r = tkc.radius(head_h).min((bh / 2).max(1));
+        let bot_r = top_r;
         glass::fill_round(
             hdc,
             &RECT { left: card_l, top: hdr1.bottom, right: card_r, bottom: c1_bot },
@@ -13075,20 +13154,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     };
     conv_slider(hdc, a, s, sr, C_SHARP, a.conv_sharp as i32, 0, 30);
     }
-    // 卡 1 收口：底色已在卡头前铺好，这里只描边。
-    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
-    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
-    glass::ring(
-        hdc,
-        &RECT {
-            left: card_l,
-            top: c1_top,
-            right: card_r,
-            bottom: c1_bot,
-        },
-        tkc.radius(head_h),
-        pc.edge,
-    );
     y = c1_bot + card_gap;
 
     // —— 卡 2：水印 ——
@@ -13103,8 +13168,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let c2_bot = conv_card_bot(hdr2.bottom, fold2, 2, cap_h, rh, eh, gap, in_top, slh, tail);
     if !fold2 {
         let bh = c2_bot - hdr2.bottom;
-        let top_r = tkc.px(6.0).min((bh / 2).max(1));
-        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        // 上下两角同走皮肤弧度：展开栏上边要和下边、卡头同一档（他 2026-11-27），
+        // 不再用自定义 6px；皮肤 g.radius 改多少，这三处一起跟。
+        let top_r = tkc.radius(head_h).min((bh / 2).max(1));
+        let bot_r = top_r;
         glass::fill_round(
             hdc,
             &RECT { left: card_l, top: hdr2.bottom, right: card_r, bottom: c2_bot },
@@ -13238,20 +13305,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     };
     conv_slider(hdc, a, s, sr, C_WM_OPAC, a.conv_wm_opac as i32, 0, 100);
     }
-    // 卡 2 收口：底色已在卡头前铺好，这里只描边。
-    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
-    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
-    glass::ring(
-        hdc,
-        &RECT {
-            left: card_l,
-            top: c2_top,
-            right: card_r,
-            bottom: c2_bot,
-        },
-        tkc.radius(head_h),
-        pc.edge,
-    );
     y = c2_bot + card_gap;
 
     // —— 卡 3：重命名 ——
@@ -13266,8 +13319,10 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let c3_bot = conv_card_bot(hdr3.bottom, fold3, 3, cap_h, rh, eh, gap, in_top, slh, tail);
     if !fold3 {
         let bh = c3_bot - hdr3.bottom;
-        let top_r = tkc.px(6.0).min((bh / 2).max(1));
-        let bot_r = tkc.radius(head_h).min((bh / 2).max(1));
+        // 上下两角同走皮肤弧度：展开栏上边要和下边、卡头同一档（他 2026-11-27），
+        // 不再用自定义 6px；皮肤 g.radius 改多少，这三处一起跟。
+        let top_r = tkc.radius(head_h).min((bh / 2).max(1));
+        let bot_r = top_r;
         glass::fill_round(
             hdc,
             &RECT { left: card_l, top: hdr3.bottom, right: card_r, bottom: c3_bot },
@@ -13377,21 +13432,6 @@ unsafe fn paint_conv(_hwnd: HWND, hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         false,
     );
     }
-    // 卡 3 收口（页脚在滚动区外，最后一张卡的框也画在裁剪里，滚出部分自然裁掉）：
-    // 底色已在卡头前铺好，这里只描边。
-    // 只描边不填充：glass::card 的 tint 参数会整卡填充，画在内容之后就把
-    // 刚画好的控件全盖掉了（他 2026-11-21 报「批量转换页面没有显示文件和选项」）。
-    glass::ring(
-        hdc,
-        &RECT {
-            left: card_l,
-            top: c3_top,
-            right: card_r,
-            bottom: c3_bot,
-        },
-        tkc.radius(head_h),
-        pc.edge,
-    );
     y = c3_bot + card_gap;
 
     let content_h = (y + a.conv_scroll - top0 + pad).max(1);
@@ -13696,11 +13736,11 @@ unsafe fn set_dock_tab(hwnd: HWND, tab: u8) {
             }
             _ => {
                 g.search_open = true;
-                // 搜图页也是四列控件并排，栏太窄同样摆不开。
-                let wide = (310.0 * g.scale).round() as i32;
-                if g.org_w < wide {
-                    g.org_w = wide;
-                }
+                // 搜图页不再像转换页那样按"四列控件摆得开"自动撑宽（原来这里会把
+                // `org_w` 抬到 310 设计像素）：栏宽是用户拖出来的，四页共用同一份，
+                // 切到这一页就把栏撑宽、切回去也不还原，看着就是"搜图页宽度是固定的、
+                // 别的页调窄了它反而变宽"（他 2026-11-28）。页内控件本来就按
+                // `rect.right - rect.left` 现算，窄了跟着收。
                 g.dock_tab = 3;
             }
         }
@@ -13729,7 +13769,8 @@ unsafe fn open_conv_panel(hwnd: HWND) {
         }
         g.dock_tab = 1;
         g.conv_scroll = 0;
-        g.pane_pv = true;
+        // 打开批量转换只翻转换这一页；信息页是独立开关，不跟着一起开
+        // （他 2026-11-27 报的「打开批量转换会自动同时打开信息窗口」）。
         if g.conv_out.is_empty() {
             g.conv_out = g.dir.display().to_string();
         }
@@ -14848,17 +14889,19 @@ unsafe fn paint_rail(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             fill(hdc, &hg, c);
             unround(hdc, keep);
         }
-        // 当前页那枚：图标与文字一起提亮一档灰，不掺绿——能认出"正看着哪一页"，
-        // 但不像选中框；指针压着的那一枚两头一起转主题色。
-        let col = if hov {
+        // 左栏文字和其余三栏的正文一样走主墨（TextRole::Primary，深色皮肤即近白），
+        // 统一受皮肤设置控制。原先读 bar(B_LEFT)，经 snap4 落到灰档 ink_dim，
+        // 于是左栏标签比其它栏文字暗一截。图标仍按栏那一支取色，不在这一刀里动。
+        // 悬停仍然转主题色；选中实底上按底色取可读的反色。
+        let text_col = if hov {
             s.skin.accent(AccentRole::Base)
-        } else if clean && *on {
-            on_ink
         } else if *on {
-            s.skin.bar_on(theme::B_LEFT)
+            // 选中实底上按底色取可读反色，和图标同一支。
+            on_ink
         } else {
-            s.skin.bar(theme::B_LEFT)
+            s.skin.text(TextRole::Primary)
         };
+        // 图标色：当前页提亮一档，常态走栏那一支（见下面 `icol`）。
         // 图标的透明边按它真正压着的那层底色混：悬停不再垫底，仍按栏面。
         let ibg = if *on {
             sface.unwrap_or(pane.tint)
@@ -14932,7 +14975,7 @@ unsafe fn paint_rail(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
                 right: g.right - rail_ink(k),
                 bottom: r.bottom,
             };
-            // 标签与图标同色（col 就是那枚图标的颜色）；展开进度只做底→色的过渡。
+            // 标签走主墨色（text_col），和其它栏正文同一支；展开进度只做底→色的过渡。
             // 排版用终点宽度、落笔前夹到当前栏宽：栏长多宽就露多宽，最后一字不会先被
             // 省略号换掉、等补间结束才恢复（他 2026-11-06 报的「约 1 秒才刷出来」）。
             let keep = clip(hdc, &g);
@@ -14940,7 +14983,7 @@ unsafe fn paint_rail(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
                 hdc,
                 &lr,
                 lab,
-                mix(face, col, te),
+                mix(face, text_col, te),
                 a.font,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
             );
@@ -17105,7 +17148,15 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     // 浮片过渡的 220ms 里每帧都在搬它，动画就被拖慢了。
     let pv_guard = pv().lock().unwrap();
     let hit = pv_guard.as_ref().filter(|t| t.0 == a.stamp);
-    let pw = (g.right - g.left).max(1);
+    // 预览图 + 信息行整块坐在一张卡上，形式与批量转换页的展开栏卡体同一套
+    // （`paint_conv` 卡 0）：皮肤 `Surface::Field` 圆角底、上/下两角走皮肤弧度、
+    // 图与信息之间压一条 `BorderRole::Hair` 缝，内容左右内衬 `in_x`。
+    // 尺寸全部沿用那边的令牌，不另造一套（他 2026-11-28）。
+    let tkc = Tokens::new(k);
+    let in_x = tkc.px(10.0);
+    let card_l = g.left;
+    let card_r = g.right;
+    let pw = (card_r - card_l - in_x * 2).max(1);
     // 还没解回来时先给 150 高的占位；解回来了就照这张图的宽高比定高，
     // 竖图自然更长、宽图自然更矮，都不裁。
     let pic_h = hit
@@ -17115,21 +17166,46 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
                 .max(1.0) as i32
         })
         .unwrap_or(px(150.0));
-    // 内容总高 = 整张图 + 图下那道 10 + 信息行（8 行，带 EXIF 的图多几行）× 24 + 底部 8 的呼吸位。
+    // 内容总高 = 卡顶上衬 + 整张图 + 图下那道 10 + 信息行（8 行，带 EXIF 的图多几行）× 24
+    // + 卡尾内衬。上衬与左右同档（图到卡四边等距，他 2026-11-28），尾巴与下面
+    // `card_bot` 同一档（转换页的 `tail`），滚到底时卡底正好落在视口底。
     // 几何只在这一处量：滚轮按 `pv_max_scroll` 夹，不许另抄一份算式。
-    let content_h = pic_h + px(10.0) + px(24.0) * n_rows + px(8.0);
+    let content_h = in_x + pic_h + px(10.0) + px(24.0) * n_rows + tkc.px(11.0);
     let maxs = (content_h - view_h).max(0);
     a.pv_max_scroll = maxs;
     a.pv_scroll = a.pv_scroll.clamp(0, maxs);
     let off = a.pv_scroll;
+    let card_top = g.top - off;
     let big = RECT {
-        left: g.left,
-        top: g.top - off,
-        right: g.right,
-        bottom: g.top - off + pic_h,
+        left: card_l + in_x,
+        top: card_top + in_x,
+        right: card_r - in_x,
+        bottom: card_top + in_x + pic_h,
     };
     a.pv_w = big.right - big.left;
+    // 卡体收口 y：图片 + 图下那道 10 + 信息行 + 底部与卡尾同一档内衬（转换页 `tail`）。
+    // 收口必须和内容总高同源，滚动量才不会被卡的尾巴撑多。
+    let card_bot = big.bottom + px(10.0) + px(24.0) * n_rows + tkc.px(11.0);
     let mut dims = None;
+    // 卡底先铺，图片和信息行都落在它上面（顺序和转换页"先铺底色再画控件"一致，
+    // 画在后面会把刚画好的内容整块盖掉）。
+    if card_bot > g.top && card_top < g.bottom {
+        let bh = (card_bot - card_top).max(1);
+        let rr = tkc.radius((38.0 * k) as i32).min((bh / 2).max(1));
+        glass::fill_round(
+            hdc,
+            &RECT {
+                left: card_l,
+                top: card_top,
+                right: card_r,
+                bottom: card_bot,
+            },
+            rr,
+            rr,
+            s.skin.surface(Surface::Field),
+            255,
+        );
+    }
     // 图整张滚出可视区后就别再缩放那一大张了；上下露出来的部分交给 g 的裁剪。
     if big.bottom > g.top && big.top < g.bottom {
         let keep = round_clip(hdc, &big, px(12.0));
@@ -17162,6 +17238,17 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             );
         }
         unround(hdc, keep);
+        // 图与信息行之间那道缝：和转换页「卡头 / 卡体」同一条（`BorderRole::Hair`），
+        // 落在图片下第一行，不压图片本身；线长与信息行同宽（左右各让 `in_x`）。
+        if big.bottom >= g.top && big.bottom <= g.bottom {
+            hline(
+                hdc,
+                card_l + in_x,
+                card_r - in_x,
+                big.bottom,
+                s.skin.border(BorderRole::Hair),
+            );
+        }
     }
     // ---- 信息行：文件名 / 文件大小 / 尺寸 / 类型 / 位深 / 修改时间 / 创建时间 / 完整路径 ----
     let (dw, dh) = dims
@@ -17227,9 +17314,9 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let mut y = big.bottom + px(10.0);
     for (i, (lab, val)) in rows.iter().enumerate() {
         let row = RECT {
-            left: g.left,
+            left: card_l + in_x,
             top: y,
-            right: g.right,
+            right: card_r - in_x,
             bottom: y + px(24.0),
         };
         // 滚动到一半时，露出半截的行照画，超出可视区的那截由外层 g 的裁剪收掉。
@@ -17243,11 +17330,13 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             right: row.left + px(88.0),
             bottom: row.bottom,
         };
+        // 字段名和值都是重要信息，统一走主墨（同转换页 conv_cap 的口径）；
+        // 灰档只留给不重要的提示，不再用在信息行上。
         txt(
             hdc,
             &lr,
             lab,
-            s.skin.bar(theme::B_RIGHT),
+            p.ink,
             a.font_ui11,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         );
@@ -17267,7 +17356,7 @@ unsafe fn paint_pv(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             hdc,
             &vr,
             val.as_str(),
-            s.skin.bar_on(theme::B_RIGHT),
+            p.ink,
             a.font_num11,
             flags,
         );
@@ -17300,7 +17389,6 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     }
     let k = s.scale;
     let tk = Tokens::new(k);
-    let p = glass::pal(&s.skin);
     // 与批量转换页同一套留白：控件、标签、勾选、表头全部从这条左线起。
     let pad = conv_pad(k);
     let x0 = rect.left + pad;
@@ -17326,93 +17414,80 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         a.sim_sel.min(nhits - 1)
     };
     let (src_img, hit_img) = (a.sim_src_img.clone(), a.sim_hit_img.clone());
-    let bits = sim::bits_of(algo);
-    let allow = sim::dist_from_pct(pct, algo);
-    let nvar = 1 + usize::from(rot) * 3 + usize::from(flip) * 2;
+    // 允许差 / 总位数 / 方向变体份数这三支只服务那行说明文字，说明去掉后不再现算。
     let many = a.sim_qset.len() > 1;
-    let mut y = rect.top + (6.0 * k) as i32;
+    // 页签底线到第一个控件的距离由布局统一给出（`page_top` = 线 + `tabs.air`），
+    // 与页签底色块底到线同一档；这里不再另加一截内衬（他 2026-11-28）。
+    let mut y = rect.top;
 
     // —— 查询图：路径条 + 两枚按钮；高度、左内衬和转换页同一档 ——
-    let aw = (22.0 * k) as i32;
-    let path_r = if many { xr - aw * 2 - gap * 2 } else { xr };
-    let pr = RECT {
-        left: x0,
-        top: y,
-        right: path_r,
-        bottom: y + ctrl_h,
-    };
-    let prad = tk.radius(pr.bottom - pr.top);
-    dashed_round(
-        hdc,
-        &pr,
-        prad,
-        if qpath.is_empty() {
-            s.skin.line_soft
-        } else {
-            s.skin.line
-        },
-    );
-    // 文字内衬与批量转换页的输入框同档（`Space::Sm`），不另写 6。
-    let inset = tk.space(Space::Sm);
-    txt(
-        hdc,
-        &RECT {
-            left: pr.left + inset,
-            top: pr.top,
-            right: pr.right - inset,
-            bottom: pr.bottom,
-        },
-        if qpath.is_empty() {
-            "（还没选图片）"
-        } else {
-            &qpath
-        },
-        if qpath.is_empty() {
-            s.skin.text(TextRole::Disabled)
-        } else {
-            s.skin.ink
-        },
-        f,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS,
-    );
-    if many {
-        let next = RECT {
-            left: xr - aw,
+    // 没有图时这一行整条不画、也不占高：占位文案去掉后不该再留一条空带，
+    // 下面的按钮直接顶上来（他 2026-11-27「现有内容上移」）。
+    if !qpath.is_empty() {
+        let aw = (22.0 * k) as i32;
+        let path_r = if many { xr - aw * 2 - gap * 2 } else { xr };
+        let pr = RECT {
+            left: x0,
             top: y,
-            right: xr,
+            right: path_r,
             bottom: y + ctrl_h,
         };
-        let prev = RECT {
-            left: next.left - gap - aw,
-            top: y,
-            right: next.left - gap,
-            bottom: y + ctrl_h,
-        };
-        // 箭头与转换页的分段按钮同一套面/边/圆角/三态墨色，命中仍进本页的表。
-        conv_seg_core(
+        let prad = tk.radius(pr.bottom - pr.top);
+        dashed_round(hdc, &pr, prad, s.skin.line);
+        // 文字内衬与批量转换页的输入框同档（`Space::Sm`），不另写 6。
+        let inset = tk.space(Space::Sm);
+        txt(
             hdc,
-            s,
-            pt,
-            prev,
-            D_SIM_QPREV,
-            "◀",
-            false,
-            font_ui11,
-            &mut a.dlg_ui,
+            &RECT {
+                left: pr.left + inset,
+                top: pr.top,
+                right: pr.right - inset,
+                bottom: pr.bottom,
+            },
+            &qpath,
+            s.skin.ink,
+            f,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS,
         );
-        conv_seg_core(
-            hdc,
-            s,
-            pt,
-            next,
-            D_SIM_QNEXT,
-            "▶",
-            false,
-            font_ui11,
-            &mut a.dlg_ui,
-        );
+        if many {
+            let next = RECT {
+                left: xr - aw,
+                top: y,
+                right: xr,
+                bottom: y + ctrl_h,
+            };
+            let prev = RECT {
+                left: next.left - gap - aw,
+                top: y,
+                right: next.left - gap,
+                bottom: y + ctrl_h,
+            };
+            // 箭头与转换页的分段按钮同一套面/边/圆角/三态墨色，命中仍进本页的表。
+            conv_seg_core(
+                hdc,
+                s,
+                pt,
+                prev,
+                D_SIM_QPREV,
+                "◀",
+                false,
+                font_ui11,
+                &mut a.dlg_ui,
+            );
+            conv_seg_core(
+                hdc,
+                s,
+                pt,
+                next,
+                D_SIM_QNEXT,
+                "▶",
+                false,
+                font_ui11,
+                &mut a.dlg_ui,
+            );
+        }
+        y += ctrl_h + gap;
     }
-    y += ctrl_h + gap;
     let bw = (cw - gap) / 2;
     conv_btn_core(
         hdc,
@@ -17446,10 +17521,10 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         font_sm_b,
         &mut a.dlg_ui,
     );
-    y += ctrl_h + gap;
-    // —— 检索条件：与转换页同一支分组线、同一档标签字色/字身 ——
-    conv_rule(hdc, s, &rect, y);
-    y += gap;
+    // —— 检索条件：与转换页同一档标签字色/字身 ——
+    // 按钮组与「相似度」之间不压分组线（他 2026-11-28 要求移除这条线），
+    // 空档沿用原来线前后的两段缝，位置不动。
+    y += ctrl_h + 2 * gap;
     let lab_w = (52.0 * k) as i32;
     let val_w = (62.0 * k) as i32;
     conv_cap(
@@ -17487,21 +17562,8 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         &format!("{pct}%"),
     );
     y += ctrl_h + gap;
-    // 说明行与转换页的单位注记同一档（`font_sm` + 右侧栏字色）。
-    txt(
-        hdc,
-        &RECT {
-            left: x0,
-            top: y,
-            right: xr,
-            bottom: y + cap_h,
-        },
-        &format!("允许差 {allow} / {bits} 位 · 方向变体 {} 份", nvar - 1),
-        s.skin.bar(theme::B_RIGHT),
-        font_sm,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
-    y += cap_h + gap;
+    // 「允许差 N / M 位 · 方向变体 K 份」这行说明已经去掉：滑条本身就写着百分比，
+    // 位差数是内部口径；去掉后不留空行，下面的「算法」直接上移（他 2026-11-27）。
     conv_cap(
         hdc,
         a,
@@ -17565,23 +17627,10 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         &mut a.dlg_ui,
     );
     y += ctrl_h + gap;
-    conv_btn_core(
-        hdc,
-        s,
-        pt,
-        RECT {
-            left: x0,
-            top: y,
-            right: xr,
-            bottom: y + ctrl_h,
-        },
-        D_SIM_GO,
-        if busy { "查找中…" } else { "开始查找" },
-        !busy && !qpath.is_empty(),
-        font_sm_b,
-        &mut a.dlg_ui,
-    );
-    y += ctrl_h + gap;
+    // 「开始查找」按钮已移除（他 2026-11-28：这一页没有哪里需要点它——挑完图/从
+    // 剪贴板取到图就自动开查，勾选和滑条一改也重查，按钮只是多占一行）。
+    // 搜索结果板块头直接接在勾选行下面：上面那行的 `y += ctrl_h + gap` 已经把
+    // 「勾选底 + gap」推到位，这里不再叠第二个 `gap`。
     let res_top = y;
     // 底下两张对照框从横排改成上下竖排：横排时每框只有半栏宽（约 128 设计像素），
     // 两张小图并排根本比不出差别。竖排后每框吃满整栏宽，高度按 16:10 走。
@@ -17589,15 +17638,32 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let panel_h = (rect.bottom - rect.top) as f64 / k;
     let cap_l = cap_h as f64 / k;
     let ph_h = s.pane_head_h;
-    // 列表本体下限 150；加上板块头、表头、两张对照的说明行/缝/底边距后，
-    // 余下的才是两张图各自能长到的高度。这里全部用当前 `cap_h`/`pane_head_h`
-    // 算，不再抄老版 18/19/24 那一组写死值（150 是列表本体，14 = 表头缝 2 +
-    // 两图之间的 3+3 + 页底 6）。
-    let fixed_l = ph_h as f64 / k + 3.0 * cap_l + 150.0 + 14.0;
-    let room = ((panel_h - (res_top - rect.top) as f64 / k - fixed_l) / 2.0).max(48.0);
-    let ch_l = (w_log * 10.0 / 16.0).min(room);
+    // 表头与板块头之间的缝跟按钮到板块头同档（他 2026-11-28：搜索结果到上下
+    // 的间距要等距、按到上面的距离为准）。原来写死 2px，比方上那段小，看着贴底。
+    let head_gap = gap;
+    // 列表框高度跟**宽度**等比走，宽:高 = 1:0.75（宽 4 : 高 3）。
+    // 0.75 是按他当前窗口反推出来的"原来那个比例"：窗口 2560×1386、右栏 300 设计像素，
+    // 旧算法（吃满剩余）算下来列表宽 250、高约 184 设计像素 —— 250/184 ≈ 1:0.74。
+    // 之前试的 1:1.65 / 1:1.3 都比他原来看到的更高（他 2026-11-28 两次说"高了"）。
+    // 竖向空间不够时按顺序让位：先压两张对照图（到 32 设计像素高），还不够才压列表
+    // （到 100）；对照图本身仍按 10:16 的宽度比例长，两项都跟宽度同源。
+    let top_l = (res_top - rect.top) as f64 / k;
+    // 表头底 = 页内容顶 + 板块头 + 缝 + 表头，列表从这条线往下长（同一把尺子）。
+    let list_top_l = top_l + ph_h as f64 / k + head_gap as f64 / k + cap_l;
+    // 竖向能给列表 + 两张对照图的总高（页底留 6）。
+    let avail_l = (panel_h - 6.0 - list_top_l).max(120.0);
+    let list_l0 = (w_log * 0.75).max(120.0);
+    let ch_l0 = (w_log * 10.0 / 16.0).max(32.0);
+    let mut ch_l = ch_l0;
+    let mut list_l = list_l0;
+    let over_h = (list_l0 + 2.0 * ch_l0) - avail_l;
+    if over_h > 0.0 {
+        let shrink = over_h.min((ch_l0 - 32.0) * 2.0);
+        ch_l = ch_l0 - shrink / 2.0;
+        list_l = (list_l0 - (over_h - shrink)).max(100.0);
+    }
     let cmp_h = 2.0 * cap_l + 2.0 * ch_l + 6.0;
-    let res_bottom_l = (panel_h - cmp_h - 6.0).max((res_top - rect.top) as f64 / k + 60.0);
+    let res_bottom_l = (list_top_l + list_l).min(panel_h - cmp_h - 6.0).max(list_top_l + 40.0);
     let res_bottom = (rect.top + (res_bottom_l * k) as i32).min(rect.bottom - (6.0 * k) as i32);
     let ch = (ch_l * k) as i32;
     let pane_head = format!(
@@ -17610,20 +17676,28 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         right: xr,
         bottom: res_top + ph_h,
     };
-    fill(hdc, &pr2, s.skin.pane_head);
-    // 板块内文与左侧控件共用同一条左线（`x0`），不再额外加 8 的内衬。
+    // 板块头条走皮肤圆角，与下面那块圆角列表同族：原来是直角 `fill`，
+    // 直角色条压在圆角表头上，四角对不上（他 2026-11-27 点名要么 16px 圆角、
+    // 要么取消底色块）。`tk.radius` 取皮肤弧度（霜夜 16），矮条上自动钳到半高。
+    let head_rad = tk.radius(ph_h);
+    // 底色不动：仍是板块头那一档 `pane_head`；对调的是字——标题改取主题色
+    // （他 2026-11-27 更正：对调的是文字颜色，不是底色）。字压在深底上，对比够。
+    let head_bg = s.skin.pane_head;
+    glass::fill_round(hdc, &pr2, head_rad, head_rad, head_bg, 255);
+    // 板块内文居中：整条就是这一句标题，左对齐时贴着左弧、右边空一大截，
+    // 居中才与圆角条对称（他 2026-11-27 要求「文字信息居中显示」）。
     txt(
         hdc,
         &RECT {
-            left: pr2.left,
+            left: pr2.left + head_rad,
             top: pr2.top,
-            right: pr2.right,
+            right: pr2.right - head_rad,
             bottom: pr2.bottom,
         },
         &pane_head,
-        s.skin.ink,
+        s.skin.accent(AccentRole::Base),
         f,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
     );
     // 只留两列（2026-11-02 他定）：文件名 + 匹配度。匹配度定宽，名称吃剩下的全部。
     let cw_pct = ((cw as f64 * 0.28).clamp(48.0 * k, 64.0 * k)) as i32;
@@ -17637,9 +17711,9 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let hh = cap_h;
     let hr = RECT {
         left: x0,
-        top: res_top + ph_h + (2.0 * k) as i32,
+        top: res_top + ph_h + head_gap,
         right: xr,
-        bottom: res_top + ph_h + (2.0 * k) as i32 + hh,
+        bottom: res_top + ph_h + head_gap + hh,
     };
     let body = RECT {
         left: x0,
@@ -17754,14 +17828,15 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             s.skin.accent(AccentRole::Deep),
         );
     }
-    // 表格竖线：只穿列缝，从表头顶一直拉到列表底。
+    // 表格竖线：只穿列缝，从表头顶一直拉到列表底。线色取皮肤发丝那一档，
+    // 不再就地 `mix(line_soft, line, …)`——那等于这一页另配一支边色（他 2026-11-27 定的规矩）。
     for (c0, _c1, _n, _right) in cols.iter().skip(1) {
         vline(
             hdc,
             c0 - gut / 2,
             hr.top + 1,
             body.bottom - 1,
-            mix(s.skin.line_soft, s.skin.line, 0.75),
+            s.skin.border(BorderRole::Hair),
         );
     }
     unround(hdc, keep_round);
@@ -17769,7 +17844,7 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         hdc,
         &whole,
         rad,
-        mix(s.skin.line_soft, s.skin.line, 0.6),
+        s.skin.border(BorderRole::Hair),
         None,
     );
     // 两图对照：说明行与转换页标签同档（`s.row`），框宽吃满内容区。
@@ -17783,7 +17858,7 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             bottom: cy + cap_h,
         },
         "源图片",
-        p.ink4,
+        s.skin.ink,
         f,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
     );
@@ -17820,7 +17895,7 @@ unsafe fn paint_sim_page(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         } else {
             "匹配图片（选中那一张）"
         },
-        p.ink4,
+        s.skin.ink,
         f,
         DT_LEFT | DT_SINGLELINE | DT_VCENTER,
     );
@@ -18721,7 +18796,8 @@ fn clean_tab_ink(skin: &theme::Skin, on: bool, hot: bool) -> u32 {
     } else if hot {
         skin.accent(AccentRole::Base)
     } else {
-        skin.text(TextRole::Faint)
+        // 常态走主墨，和左栏/其它栏正文同一支（他 2026-11-27：右栏页签文字也要白）。
+        skin.text(TextRole::Primary)
     }
 }
 
@@ -20702,15 +20778,9 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 "查找镜像的（左右/上下）",
                 flip,
             );
-            dlg_button(
-                hdc,
-                a,
-                s,
-                rr(24.0, 338.0, 536.0, 338.0 + bhd),
-                D_SIM_GO,
-                if busy { "查找中…" } else { "开始查找" },
-                !busy && !qpath.is_empty(),
-            );
+            // 这里原本还有一枚通栏「开始查找」按钮，2026-11-28 删掉：挑图、改勾选、
+            // 拖滑条都会自动重查，按钮只多占一行。旧对话框现在也没有打开入口了，
+            // 这套版式只剩历史；`bhd` 仍被上面其它按钮用着，别删。
             if combo_open {
                 let items = [
                     (sim::ALGO_ALL, "全部（两种都算）"),
@@ -23531,7 +23601,7 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
         return;
     }
     let (z, _) = layout(hwnd);
-    let (r, text, keep, center) = {
+    let (r, text, keep, center, font, band) = {
         let mut g = app_lock();
         if !g.pickable(idx) {
             return;
@@ -23553,14 +23623,23 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
         let keep = stem_len.min(name.chars().count());
         // 格子档的名字本来就居中排，改名框跟着居中；两个列表档靠左，才靠左。
         let center = matches!(g.mode, Mode::Grid | Mode::Small);
-        let r = field_box(g.name_rect(idx, z.grid), g.scale);
+        // 细作卡片的格子档：名字本来就坐在卡片下缘那条实色带上，改名框就摆进
+        // 这条带本身，位置、宽高和常态一模一样；其余档才按输入框标准高扩一圈。
+        let band = card_band_mode(&g);
+        let r = if band {
+            g.name_rect(idx, z.grid)
+        } else {
+            field_box(g.name_rect(idx, z.grid), g.scale)
+        };
+        // 常态名字带上的字是加粗那一档（选中格），改名时的字也照这一档走。
+        let font = if band { g.font_b } else { g.font };
         g.ren_idx = idx;
         g.ren_path = path;
         g.ren_tree = false;
         g.ren_box = (r.left, r.top, r.right, r.bottom);
-        (r, name, keep, center)
+        (r, name, keep, center, font, band)
     };
-    let font = app_lock().font;
+    let k = app_lock().scale;
     // 格子档的名字本来就居中排，改名框跟着居中；两个列表档靠左，才靠左。
     let spec = ui::field::FieldSpec {
         id: E_REN,
@@ -23569,12 +23648,18 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
         max_len: 0,
         center,
     };
-    let Some(ed) = ui::field::open(hwnd, r, app_lock().scale, &spec, font) else {
+    // 藏建、登记完再露面：露面那一下系统会同步回来要底色刷，得先让宿主认得
+    // 这支框是盖在名字带上的，才能拿到带的底色（见 WM_CTLCOLOREDIT）。
+    let Some(ed) = ui::field::open_hidden(hwnd, r, k, &spec, font) else {
         return;
     };
+    if band {
+        ui::field::place_band(ed, r, k);
+    }
+    app_lock().ren_edit = Some(ed);
+    let _ = ShowWindow(ed, SW_SHOWNOACTIVATE);
     let _ = SendMessageW(ed, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(keep as isize)));
     let _ = SetFocus(Some(ed));
-    app_lock().ren_edit = Some(ed);
     refresh(hwnd);
 }
 
@@ -23791,7 +23876,7 @@ unsafe fn tree_row_rect(hwnd: HWND, want: &str) -> Option<RECT> {
 /// 格子会随滚动、缩放挪位置，挂着的编辑框就得跟着那一格走；树行随滚动、
 /// 展折挪位置，同一个道理，按路径找回那一行把框挪过去。
 unsafe fn place_rename(hwnd: HWND) {
-    let (ed, idx, last, tree, path, k) = {
+    let (ed, idx, last, tree, path, k, band) = {
         let g = app_lock();
         (
             g.ren_edit,
@@ -23800,6 +23885,7 @@ unsafe fn place_rename(hwnd: HWND) {
             g.ren_tree,
             g.ren_path.clone(),
             g.scale,
+            g.ren_idx != usize::MAX && card_band_mode(&g),
         )
     };
     let Some(ed) = ed else { return };
@@ -23818,7 +23904,13 @@ unsafe fn place_rename(hwnd: HWND) {
         field_box(row, k)
     } else {
         let (z, _) = layout(hwnd);
-        field_box(app_lock().name_rect(idx, z.grid), k)
+        let nr = app_lock().name_rect(idx, z.grid);
+        // 细作卡片的格子档不扩外框：框就是名字带本身（同 begin_rename）。
+        if band {
+            nr
+        } else {
+            field_box(nr, k)
+        }
     };
     let now = (r.left, r.top, r.right, r.bottom);
     if now == last {
@@ -23826,7 +23918,12 @@ unsafe fn place_rename(hwnd: HWND) {
     }
     app_lock().ren_box = now;
     // 走 field 那一套摆位：按外框往里缩到圆弧以内，顺带重铺左内距与行高带。
-    ui::field::place(ed, r, k);
+    // 名字带那一档只缩左右和底边，行高才不被两份圆弧内距压扁（见 place_band）。
+    if band {
+        ui::field::place_band(ed, r, k);
+    } else {
+        ui::field::place(ed, r, k);
+    }
 }
 
 unsafe fn open_dlg(hwnd: HWND, kind: DlgKind) {
@@ -28349,9 +28446,12 @@ unsafe fn paint(hwnd: HWND) {
         flip_paint(hdc, rc, &mut g);
     }
     // 原地改名框的外框：原生框已往里缩到圆弧以内，父窗只补外面那一圈。
+    // 细作卡片的格子档不补：框就是名字那条实色带，带自己已经画好了，再套一圈
+    // 输入框外形反而把整格换了样子。
     {
         let g = app_lock();
-        if g.ren_edit.is_some() {
+        let band = g.ren_idx != usize::MAX && card_band_mode(&g);
+        if g.ren_edit.is_some() && !band {
             let (l, t, r, b) = g.ren_box;
             let fr = RECT {
                 left: l,
@@ -29564,35 +29664,23 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
             let tab = a.dock_tab;
             let insp_on = hit_insp && z.insp.right > z.insp.left;
             if insp_on {
-                // 页签条高和页内容上边界同源（`tabs_h_px`，2026-11-07 压低 30%）。
-                let tab_h = s.layout.tabs_h_px(s.scale);
                 let rp = s.layout.right.inner_px(
                     s.scale,
                     s.layout
                         .right
                         .gap_px(s.scale, (12.0 * s.scale).round() as i32),
                 );
-                // 页签**底色块**的高度不自己定：和下面那排按钮（「选择图片 / 从剪贴板」等）
-                // 走同一支统一控件高度 `Tokens::ctrl_h()`（他 2026-11-09 要求：标签底色块和
-                // 按钮同高）。1/2 档的块画在页签格上下各缩 `inset` 的位置上（底边在绘制侧
-                // 另按上边距等距让开底线，见 `paint_dock_tabs_styled`）；3 档只画分隔线，不缩。
-                // 格底仍钉在分隔线上（`rp + tab_h` 不变），页内容上边界不跟着动。
-                let inset = if theme::visual().tab_style() == 3 {
-                    0
-                } else {
-                    (1.0 * s.scale) as i32
-                };
-                let band = Tokens::new(s.scale).ctrl_h() + 2 * inset;
+                // 页签条与底色块的全部几何走 `tab_geo` 一支口径（绘制/字号同源）。
+                // 皮肤写了 `tabs.block_h/air/side` 就按它画：块高固定、块顶到栏顶与
+                // 块底到分隔线等距、条左右各收 `side`（他 2026-11-28 定：所有皮肤
+                // 的页签底色块高宽都照现在这套，只有圆角各随皮肤）。没写仍走旧口径。
+                let (tab_h, band, tab_tm, side) = tab_geo(&s, rp);
                 let head = RECT {
-                    left: z.insp.left + rp,
+                    left: z.insp.left + side,
                     top: z.insp.top + rp + tab_h - band,
-                    right: z.insp.right - rp,
+                    right: z.insp.right - side,
                     bottom: z.insp.top + rp + tab_h,
                 };
-                // 块顶到栏顶的**上边距**（1/2 档画块时按它对称让出下边距——
-                // 他 2026-11-14 定：块底到线的距离 = 上边距，上下等距）。
-                // 绘制侧看不见栏顶，这个数只能这儿算好传下去。
-                let tab_tm = (rp + tab_h - band + inset).max(inset);
                 // 页签条也成槽（稿子 A `margin:12 12 0`、B/依据版 `x/y=0 h=44`）。
                 let head = s.layout.slots.right.rect("tabs", z.insp, head, s.scale);
                 // 槽位宽度是皮肤的定值（344/360 设计像素），右栏被挤窄时这一条会比栏还宽；
@@ -29600,7 +29688,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
                 // 页签行一律以栏的内衬右缘为界：窄了就由 `paint_dock_tabs` 按可用宽重新分格。
                 let head = RECT {
                     left: head.left.max(z.insp.left),
-                    right: head.right.min(z.insp.right - rp),
+                    right: head.right.min(z.insp.right - side),
                     ..head
                 };
                 // 落地影只铺在栏子外面（`_ring` 那一档）：整块投的话这一栏会被自己的影
@@ -30235,7 +30323,10 @@ unsafe fn wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         // 滚轮只给冲量，真正的位移交给 16 毫秒的帧节拍去积分。
         // 连滚时冲量叠加成惯性，松手后再滑一段。
         let nd = g.max_scroll(z.grid);
-        let dy = -((d as i32) / 120) * g.row_h() * 3;
+        // 详细资料档行矮、条目多：基数给 12 行，惯性积分后实际约 16 行/格。
+        // 另三档仍是 3 行基数（约 4 行），缩略图档一格跳太多会看不清经过的图。
+        let lines = if g.mode == Mode::Detail { 12 } else { 3 };
+        let dy = -((d as i32) / 120) * g.row_h() * lines;
         let mut v = g.scroll_vel + dy as f64 * 12.0;
         if (g.scroll <= 0 && v < 0.0) || (g.scroll >= nd && v > 0.0) {
             v = 0.0;
@@ -32079,14 +32170,14 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                     let mut g = app_lock();
                     let cur = g.sim_algo & sim::ALGO_ALL;
                     items = vec![
-                        BItem::checked("全部（两种都算）", D_SIM_ALGO_ITEM, cur == sim::ALGO_ALL),
+                        BItem::checked("全部", D_SIM_ALGO_ITEM, cur == sim::ALGO_ALL),
                         BItem::checked(
-                            "只看骨架（dHash 256 位）",
+                            "只看骨架",
                             D_SIM_ALGO_ITEM + 1,
                             cur == sim::ALGO_D,
                         ),
                         BItem::checked(
-                            "只看内容（DCT 63 位）",
+                            "只看内容",
                             D_SIM_ALGO_ITEM + 2,
                             cur == sim::ALGO_C,
                         ),
@@ -32139,7 +32230,6 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 drop(g);
                 refresh(hwnd);
             }
-            D_SIM_GO => unsafe { start_sim_search(hwnd) },
             i if i >= D_SIM_ROW && i < D_SIM_ROW + SIM_ROWS => {
                 let p = {
                     let mut g = app_lock();
@@ -33846,9 +33936,9 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
         M_EDIT => {
             let mut v = vec![
                 // [EDIT-OFF] 编辑模式移除（2026-11-26）：▾「在编辑器中打开」删除，见 git 快照 30369ddb。
-                BItem::new("以外部程序打开(&P)...", M_EXTAPP),
-                BItem::new("方向右转 90°（只改标记，不重编码）", M_REORIENT_R),
-                BItem::new("方向左转 90°（只改标记，不重编码）", M_REORIENT_L),
+                BItem::new("以外部程序打开...", M_EXTAPP),
+                BItem::new("方向右转 90°", M_REORIENT_R),
+                BItem::new("方向左转 90°", M_REORIENT_L),
             ];
             // 自己的命令就挂在这一段：选中一堆图直接跑 ImageMagick / Substance / 渲染器
             let list = extcmd::load();
@@ -33922,18 +34012,18 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
             // 边框已经归皮肤（`sf.frame` + 那一支派生边框色 / `L.*.stroke`），外观菜单里
             // 不再单独摆一项：那套全局 C/D 选择会在相接版面的接缝上叠出暗缝。
             vec![
-                BItem::submenu("皮肤(&K)", sk),
-                BItem::submenu("图标(&L)", ly),
+                BItem::submenu("皮肤", sk),
+                BItem::submenu("图标", ly),
                 BItem::submenu(
-                    "密度(&Y)",
+                    "密度",
                     vec![
-                        BItem::new("标准(&N)", M_DENS + 1),
-                        BItem::new("宽松(&W)", M_DENS + 2),
+                        BItem::new("标准", M_DENS + 1),
+                        BItem::new("宽松", M_DENS + 2),
                     ],
                 ),
                 // 图标互动：全软件同一档（`iconzoom::mode`），查看窗、编辑窗都跟着换。
                 BItem::submenu(
-                    "图标互动(&F)",
+                    "图标互动",
                     vec![
                         BItem::checked("放大", M_IFX, iconzoom::mode() == iconzoom::FX_ZOOM),
                         BItem::checked(
@@ -33964,7 +34054,7 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
                     ],
                 ),
                 BItem::sep(),
-                BItem::new("皮肤设置(&S)...", M_SKIN_SET),
+                BItem::new("皮肤设置...", M_SKIN_SET),
             ]
         }
         _ => Vec::new(),
@@ -33977,7 +34067,7 @@ fn preview_id(id: usize) -> bool {
         || (id > M_LAYOUT && id < M_LAYOUT + 1 + glyphs::all().len())
 }
 
-/// 「图标(&L)」那 47 行：左边那一格摆这一套自己的图形当预览。
+/// 「图标」那 47 行：左边那一格摆这一套自己的图形当预览。
 /// 只看库名挑图标等于没挑——线宽、圆头不圆头、实心还是描边都得看图才分得出。
 /// 取的是每套固定的第 4 枚（查找），四十七套同一枚，横向一比就看出风格差别。
 fn icon_set_preview(id: usize) -> Option<&'static glyphs::Glyph> {
@@ -34532,6 +34622,12 @@ unsafe fn command(hwnd: HWND, id: usize) {
                     base: sk.accent(AccentRole::Base),
                     deep: sk.accent(AccentRole::Deep),
                     on: sk.accent(AccentRole::OnAccent),
+                    // 整窗底、底条、正文、次级字一律按当前皮肤取：
+                    // 深色皮肤深底浅字、浅色皮肤浅底深字，黑白皮肤都能看清。
+                    bg: sk.surface(Surface::Canvas),
+                    bar: sk.surface(Surface::Pane),
+                    ink: sk.text(TextRole::Primary),
+                    dim: sk.text(TextRole::Secondary),
                 }
             };
             if id == M_CMP_A {
@@ -34586,6 +34682,12 @@ unsafe fn command(hwnd: HWND, id: usize) {
                     base: sk.accent(AccentRole::Base),
                     deep: sk.accent(AccentRole::Deep),
                     on: sk.accent(AccentRole::OnAccent),
+                    // 整窗底、底条、正文、次级字一律按当前皮肤取：
+                    // 深色皮肤深底浅字、浅色皮肤浅底深字，黑白皮肤都能看清。
+                    bg: sk.surface(Surface::Canvas),
+                    bar: sk.surface(Surface::Pane),
+                    ink: sk.text(TextRole::Primary),
+                    dim: sk.text(TextRole::Secondary),
                 }
             };
             if !cmp::open_ab(&pa, &pb, tone) {
@@ -34819,8 +34921,11 @@ unsafe fn command(hwnd: HWND, id: usize) {
             refresh(hwnd);
         }
         M_SHOT => {
-            // 主窗在 shot::run 里最小化，出来也不还原：这条是当独立截图工具用的
-            match shot::run(hwnd) {
+            // 主窗在 shot::run 里最小化，出来也不还原：这条是当独立截图工具用的。
+            // 覆盖层（选框笔、提示条）的颜色按当前皮肤取，深浅皮肤各自一套。
+            let name = app_lock().skin.clone();
+            let sk = theme::skin_of(&name);
+            match shot::run(hwnd, &sk) {
                 Ok(true) => {
                     app_lock().msg =
                         "已截好，回列表按 Ctrl+V 会存成 xsee_时间.png".to_string();
@@ -35402,8 +35507,8 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 rail_untree(&mut g);
                 g.org_open = true;
                 g.dock_tab = 0;
-                // 右栏按稿子是一整块（上面预览、下面分类），打开分类时预览跟着回来。
-                g.pane_pv = true;
+                // 打开分类只翻分类这一页；信息页是独立开关，不跟着一起开
+                // （他 2026-11-27 报的「打开图片分类会自动同时打开信息窗口」）。
             } else {
                 g.org_open = false;
                 if g.dock_tab == 0 {
@@ -39315,11 +39420,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            let ed = HWND(lparam.0 as *mut core::ffi::c_void);
             // 绘制途中原生框会把这条消息**同步**发回来（`ShowWindow` → `WM_CTLCOLOREDIT`），
             // 而那一帧的 app 锁还攥在同一线程手里：这里再 lock 就是自己等自己，界面永久
             // 钉死（双击退出查看窗回列表时必现）。拿不到锁就用最近一帧记下的皮肤色。
             match app().try_lock() {
-                Ok(g) => LRESULT(ui::field::ctlcolor(hdc, &g.th.skin)),
+                Ok(g) => {
+                    // 细作卡片的格子档：改名框就是名字那条实色带本身，底色/字色跟着带走，
+                    // 不再用输入框那一档，改名前后这一格才是同一个样子。
+                    if g.ren_idx != usize::MAX && g.ren_edit == Some(ed) && card_band_mode(&g) {
+                        LRESULT(ui::field::ctlcolor_with(
+                            hdc,
+                            g.th.skin.acc,
+                            g.th.skin.accent(AccentRole::OnAccent),
+                        ))
+                    } else {
+                        LRESULT(ui::field::ctlcolor(hdc, &g.th.skin))
+                    }
+                }
                 Err(_) => LRESULT(ui::field::ctlcolor_cached(hdc)),
             }
         }

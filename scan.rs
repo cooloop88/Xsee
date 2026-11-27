@@ -40,6 +40,8 @@ pub fn is_image(path: &str) -> bool {
             | Some("ff") | Some("pbm") | Some("pgm") | Some("ppm") | Some("pnm") | Some("pam")
             // JPEG XR：WIC 内置解码（微软自家格式），只差入口认后缀。
             | Some("wdp") | Some("hdp") | Some("jxr")
+            // SVG：Direct2D 渲染（svg.rs），不是 WIC 位图解码器。
+            | Some("svg")
     ) || crate::preview::is_raw(path)
 }
 

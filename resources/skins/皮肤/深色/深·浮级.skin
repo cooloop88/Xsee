@@ -11,7 +11,7 @@ ver=2
 name=深·浮级·浮影R20
 style=precision
 order=38
-default=1
+default=0
 face=Segoe UI
 # 字号只有两档：标准字（正文/控件/列表/页签/按钮/菜单/提示） / 标题字（板块、对话框、页面标题）
 font_std=12
@@ -69,6 +69,7 @@ sf.bg=1
 sf.bg_angle=180
 sf.bg_from=0x0a0c0f
 sf.bg_to=0x0a0c0f
+sf.tab_style=1
 
 # 悬停/按下：--ctl 5% 白 / --segOn 15% 白。悬停掺一档雾 ≈ 7%，按下 ≈ 15%（与段选中同档）
 st.hover_mix=0.07
@@ -214,6 +215,9 @@ L.slots.top.item.zoom.icon=12
 L.slots.right.item.tabs.pad=4
 L.slots.right.item.tabs.gap=2
 L.slots.right.item.tabs.min_w=40
+L.slots.right.item.tabs.block_h=28
+L.slots.right.item.tabs.air=4
+L.slots.right.item.tabs.side=16
 L.slots.right.item.tabs.close=12
 L.slots.right.item.tabs.in_r=2
 L.slots.right.item.tabs.close_pad=6

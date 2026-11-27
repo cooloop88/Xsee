@@ -169,6 +169,22 @@ pub fn set_ink4(s: &Skin) {
     for (slot, v) in INK4.iter().zip(ink_four(s).iter()) {
         slot.store(*v, std::sync::atomic::Ordering::Relaxed);
     }
+    // 掺色基准和四支笔同一条命：这套皮肤是深底就掺白、浅底就掺黑。
+    // `glass::ring` 那种拿不到 `Skin` 的绘制层从这里取，换皮肤自动跟着换。
+    set_mix_with(if lum(s.win) > 0.5 {
+        0x0a_0a_0a
+    } else {
+        0x00ff_ffff
+    });
+    // 页签文字墨迹高也跟四支笔同一条命（表在 `Theme::new_with` 里写，那里拿得到 `Look`）。
+}
+
+/// 当前皮肤页签字号的墨迹高（设计像素），缺省 15（中文墨迹≈字号）。
+/// 由 `Theme::new_with` 随皮肤一起写，衬 `ui/layout.rs` 的页内容上边距。
+static TAB_INK_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(15);
+
+pub fn tab_ink_h() -> i32 {
+    TAB_INK_H.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// 两支色的距离：按人眼权重加权的平方距离（绿最敏感、蓝最钝），判"像不像"够用。
@@ -845,6 +861,22 @@ impl Visual {
 /// 进程内的当前视觉设定。`Tokens::new` 与调色板每帧读它，所以皮肤一换，
 /// 全工程几百个调用点不用改就跟着走。启动前是默认值。
 static VISUAL: std::sync::Mutex<Visual> = std::sync::Mutex::new(Visual::DEFAULTS);
+
+/// 当前皮肤的掺色基准：深底掺白、浅底掺黑，一套皮肤只有这一支。
+///
+/// 拿不到 `Skin` 实例的绘制层（`glass::ring` 的内圈高光）从这里取，
+/// 不许再就地写 `mix(x, 0xffffff, n)`——浅色皮肤上那一笔会发白。
+/// `skin_of` 解析到哪套皮肤就把这里换成哪套的方向。
+static MIX_WITH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x00ff_ffff);
+
+/// 当前皮肤的掺色基准（见 [`MIX_WITH`]）。
+pub fn mix_with() -> u32 {
+    MIX_WITH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_mix_with(c: u32) {
+    MIX_WITH.store(c, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// 当前视觉设定的一份快照。锁内只拷贝 43 个 `Option`。
 pub fn visual() -> Visual {
@@ -3508,6 +3540,9 @@ impl Theme {
         t.scale = scale;
         // 字色只有四支：这套皮肤一造好，闸门就跟着换成它的四支。
         set_ink4(&t.skin);
+        // 页签文字墨迹高（设计像素）随皮肤一起落表：`ui/layout.rs` 算页内容上边距
+        // 要拿「块底到墨迹底」那半截，布局层没有 `Look`，只能从这里取。
+        TAB_INK_H.store(look.tab_px(0), std::sync::atomic::Ordering::Relaxed);
         t
     }
 }

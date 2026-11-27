@@ -19,6 +19,43 @@
 #include "../../internal/dcraw_defs.h"
 #include "../../internal/libraw_cameraids.h"
 
+namespace
+{
+// TIFF 的 IFD 是互相引用的树，坏文件可以让指针绕回自己、或无限往下套，
+// 解析器就会无限递归直到把栈撑爆（0xC00000FD 闪退）。这里叠两道闸：
+//   1) 当前解析栈里同一个偏移只进一次（成环即停）；
+//   2) 最多 64 层（正常文件的嵌套只有个位数，64 层足够）。
+// thread_local：LibRaw 可能被多个线程各自持有实例同时解析，不能共用一份计数。
+constexpr int kTiffMaxDepth = 64;
+thread_local INT64 tiff_hdr_stack[kTiffMaxDepth];
+thread_local int tiff_hdr_depth = 0;
+thread_local INT64 tiff_ifd_stack[kTiffMaxDepth];
+thread_local int tiff_ifd_depth = 0;
+
+struct TiffParseGuard
+{
+  INT64 *stack;
+  int &depth;
+  bool entered;
+
+  TiffParseGuard(INT64 *s, int &d, INT64 pos) : stack(s), depth(d), entered(false)
+  {
+    if (depth >= kTiffMaxDepth)
+      return;
+    for (int i = 0; i < depth; i++)
+      if (stack[i] == pos)
+        return;
+    stack[depth++] = pos;
+    entered = true;
+  }
+  ~TiffParseGuard()
+  {
+    if (entered)
+      --depth;
+  }
+};
+} // namespace
+
 int LibRaw::parse_tiff_ifd(INT64 base)
 {
   unsigned entries, tag, type, len, plen = 16, utmp;
@@ -33,6 +70,10 @@ int LibRaw::parse_tiff_ifd(INT64 base)
   struct jhead jh;
 
   ushort *rafdata;
+
+  TiffParseGuard guard(tiff_ifd_stack, tiff_ifd_depth, ftell(ifp));
+  if (!guard.entered)
+    return 1;
 
   if (tiff_nifds >= sizeof tiff_ifd / sizeof tiff_ifd[0])
     return 1;
@@ -1777,6 +1818,9 @@ int LibRaw::parse_tiff(INT64 _base)
   INT64 base = _base;
   int doff;
   fseek(ifp, base, SEEK_SET);
+  TiffParseGuard guard(tiff_hdr_stack, tiff_hdr_depth, base);
+  if (!guard.entered)
+    return 0;
   order = get2();
   if (order != 0x4949 && order != 0x4d4d)
     return 0;

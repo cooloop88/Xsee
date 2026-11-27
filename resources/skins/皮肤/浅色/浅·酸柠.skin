@@ -1,7 +1,7 @@
 # 浅·酸柠 —— 基于「案纸·赭橙」重设的五色契约皮肤
-# 浅色·小圆角·双线感 + 彩边。酸柠底 + 深柠黄绿；sf.hair 与主题色同族，外圈 2px 同色、内圈 2px 高光。
+# 浅色·小圆角·双线感 + 彩边。酸柠底 + 深柠黄绿；sf.hair 与主题色同族，外圈 2px 同色、内圈 2px 淡暗压痕（浅底不掺白）。
 # 五色：地面 #fbfdf0 / 文字 #1b2205 / 主题色 #5f7a00 / 加深 #313f00 / 主题色上的字 #ffffff
-# 几何：圆角 5px，sf.opacity=1.0；frame=1，hi=0.6，stroke_w=2，hair=#5f7a00
+# 几何：圆角 5px，sf.opacity=1.0；frame=1，hi=0.10，stroke_w=2，hair=#5f7a00
 # 阴影：alpha=0.4、sigma=18.0、dy=7.0（sf.shadow_blur 为死键，未参与）。
 # 只写数据，不改代码；键结构与基准逐键一致。
 ver=2
@@ -18,7 +18,7 @@ g.ctrl_h=34
 g.bar_h=52
 g.path_h=25
 g.path_h_loose=30
-g.tab_pad=6
+g.tab_pad=4
 g.tab_gap=2
 g.check=18
 g.sb_w=8
@@ -43,7 +43,7 @@ sf.tint=0xffffff
 sf.shadow_alpha=0.4
 sf.shadow_blur=6.0
 sf.shadow_dy=6.0
-sf.hi=0.6
+sf.hi=0.10
 sf.stroke_w=2
 sf.frame=1
 sf.edge=0xe3e6eb
@@ -51,6 +51,7 @@ sf.bg=1
 sf.bg_angle=180
 sf.bg_from=0xfbfdf0
 sf.bg_to=0xfbfdf0
+sf.tab_style=1
 sf.blank=0x000000
 sf.blank_mode=0
 sf.hair=0x5f7a00
@@ -119,7 +120,7 @@ L.right.inner=0
 L.right.radius=5
 L.right.stroke=1
 L.right.float=true
-L.right.tabs_h=44
+L.right.tabs_h=30
 L.right.page_gap=0
 L.bottom.w=4096
 L.bottom.h=44
@@ -167,13 +168,12 @@ L.slots.top.item.zoom.gap=9
 L.slots.top.item.zoom.icon=12
 L.slots.right.item.insp.bottom=68
 L.slots.right.pad_r=20
-L.slots.right.item.tabs.x=0
-L.slots.right.item.tabs.y=0
-L.slots.right.item.tabs.w=360
-L.slots.right.item.tabs.h=44
-L.slots.right.item.tabs.pad=18
-L.slots.right.item.tabs.gap=14
-L.slots.right.item.tabs.min_w=56
+L.slots.right.item.tabs.pad=4
+L.slots.right.item.tabs.gap=2
+L.slots.right.item.tabs.min_w=40
+L.slots.right.item.tabs.block_h=28
+L.slots.right.item.tabs.air=4
+L.slots.right.item.tabs.side=23
 L.slots.right.item.tabs.close=12
 L.slots.right.item.tabs.in_r=2
 L.slots.right.item.tabs.close_pad=6
@@ -185,7 +185,7 @@ L.slots.bottom.item.icon.cell=34
 L.slots.bottom.item.icon.h=32
 L.slots.bottom.item.icon.radius=5
 L.slots.right.item.body.x=20
-L.slots.right.item.body.y=62
+L.slots.right.item.body.y=48
 L.slots.right.item.body.align=stretch
 L.slots.right.item.body.bottom=18
 

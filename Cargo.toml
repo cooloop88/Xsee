@@ -86,6 +86,12 @@ rayon = "1.12"
 flate2 = "1.1"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
+    # SVG 走 Direct2D 的 ID2D1DeviceContext5::CreateSvgDocument（零第三方依赖）：
+    # D3D11 设备 → IDXGIDevice → D2D1 设备 → 设备上下文 5。见 svg.rs。
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Imaging",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",

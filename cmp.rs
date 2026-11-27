@@ -41,28 +41,41 @@ const CLASS: &str = "XseePicCmpWnd";
 /// 解码上限：长边超过这一档就先缩到这一档，免得两张巨图把内存吃穿。
 /// 6000 覆盖 4K 屏适应窗口后还有约 1.5 倍细节余量，放大到 2.5 倍才开始软。
 const CAP: u32 = 6000;
-const BG: COLORREF = COLORREF(0x0016_1618);
-const INK: COLORREF = COLORREF(0x00F0_F0F0);
-/// 分界线的三档深色是这扇全屏窗自己的底（不跟皮肤走）：影、槽、盘面。
-/// 跟着皮肤走的只有主题色那三支，装在 `Tone` 里由宿主开窗时递进来。
-const SHADOW: COLORREF = COLORREF(0x0008_080A);
 
-/// 分界线与把手用的主题色三支（本体 / 加深 / 压在本体上的字），
-/// 皮肤换了就是另一组值，所以不能写死在窗里。
+/// 这扇窗用到的全部颜色，由宿主开窗时按当前皮肤取好递进来（颜色一律问皮肤，
+/// 窗里不存第二份）。深色皮肤是深底浅字、浅色皮肤是浅底深字——
+/// 所以字不能写死白，底也不能写死黑。
 #[derive(Clone, Copy)]
 pub struct Tone {
+    /// 分界线本体
     pub base: u32,
+    /// 分界线加深那一档（把手盘面）
     pub deep: u32,
+    /// 压在主题色上的字
     pub on: u32,
+    /// 整窗底（Surface::Canvas）：看图时四边的留白
+    pub bg: u32,
+    /// 底部信息条的面（Surface::Pane）
+    pub bar: u32,
+    /// 正文与中线两侧的 A / B（text Primary）
+    pub ink: u32,
+    /// 次级字（text Secondary）
+    pub dim: u32,
 }
 
 impl Default for Tone {
-    /// 宿主没递主题色时的兜底：一支中性蓝，不至于让线变成黑色。
+    /// 宿主没递时的兜底也走皮肤（内置玻璃那一套），窗里不写死任何颜色。
     fn default() -> Self {
+        use crate::ui::palette::{AccentRole, SkinRoles, Surface, TextRole};
+        let sk = crate::theme::glass_skin();
         Self {
-            base: 0x00C8_7A3C,
-            deep: 0x00A0_5E28,
-            on: 0x00FF_FFFF,
+            base: sk.accent(AccentRole::Base),
+            deep: sk.accent(AccentRole::Deep),
+            on: sk.accent(AccentRole::OnAccent),
+            bg: sk.surface(Surface::Canvas),
+            bar: sk.surface(Surface::Pane),
+            ink: sk.text(TextRole::Primary),
+            dim: sk.text(TextRole::Secondary),
         }
     }
 }
@@ -787,7 +800,8 @@ unsafe fn draw_split(
     let u = (px / 16).max(1);
     let c0 = x - u / 2;
     let c1 = c0 + u;
-    fill(hdc, &RECT { left: c0 - u, top: 0, right: c1 + u, bottom: ch }, SHADOW);
+    // 中线不再自带一条写死的暗影带：整窗底已经跟着皮肤走，深色皮肤上是深底、
+    // 浅色皮肤上是浅底，再压一条固定暗带在浅底上会糊成一坨黑。
     fill(hdc, &RECT { left: c0, top: 0, right: c1, bottom: ch }, COLORREF(t.base));
 
     let cx = c0 + u / 2;
@@ -801,7 +815,9 @@ unsafe fn draw_split(
     let buf = grip_bgra(pw, ph, t.base, t.deep, t.on, tick_w, tick_gap);
     blend(hdc, cx - pw / 2, cy - ph / 2, pw, ph, &buf);
 
-    // A / B 压到最小：11px 细体、浅灰、1px 暗影兜底，只在线的两侧露一下
+    // A / B 压到最小：11px 细体，字取皮肤主墨、1px 反底描影兜底，只在线的两侧露一下。
+    // 描影用同一套皮肤的底（深色皮肤=近黑、浅色皮肤=近白），所以黑白皮肤上
+    // 都是一圈"底色的外描边"，压在图片上也立得住。
     let font = fonts::ui((px * 11 / 16).max(11), false);
     let oldf = SelectObject(hdc, HGDIOBJ(font.0));
     SetBkMode(hdc, TRANSPARENT);
@@ -811,9 +827,9 @@ unsafe fn draw_split(
         let mut text: Vec<u16> = s.encode_utf16().collect();
         for pass in 0..2 {
             let (col, dx, dy) = if pass == 0 {
-                (COLORREF(0x0028_282C), 1, 1)
+                (COLORREF(t.bg), 1, 1)
             } else {
-                (COLORREF(0x00C2_C2C2), 0, 0)
+                (COLORREF(t.dim), 0, 0)
             };
             SetTextColor(hdc, col);
             let (l, r) = if left {
@@ -843,7 +859,8 @@ unsafe fn draw_split(
 unsafe fn hint(hdc: HDC, cw: i32, ch: i32, px: i32, s: &Snap) {
     let h = (px * 2).max(24);
     let bar = RECT { left: 0, top: ch - h, right: cw, bottom: ch };
-    fill(hdc, &bar, COLORREF(0x0010_1012));
+    // 底条跟皮肤走：深色皮肤是深面、浅色皮肤是浅面，字取主墨，两端自动有对比。
+    fill(hdc, &bar, COLORREF(s.tone.bar));
     // 栏顶压一条主题色细线，跟中间那道分界线呼应
     let u = (px / 16).max(1);
     fill(
@@ -866,7 +883,11 @@ unsafe fn hint(hdc: HDC, cw: i32, ch: i32, px: i32, s: &Snap) {
     let mut r = RECT { left: px, top: bar.top, right: cw - px, bottom: ch };
     let font = fonts::ui(px, false);
     let oldf = SelectObject(hdc, HGDIOBJ(font.0));
-    SetTextColor(hdc, if s.err.is_some() { COLORREF(0x0060_80FF) } else { INK });
+    // 正常字 = 主墨，出错 = 主题色（皮肤里唯一一支"重音"，不再另配一支蓝）。
+    SetTextColor(
+        hdc,
+        COLORREF(if s.err.is_some() { s.tone.base } else { s.tone.ink }),
+    );
     SetBkMode(hdc, TRANSPARENT);
     let mut u: Vec<u16> = line.encode_utf16().collect();
     let _ = DrawTextW(hdc, &mut u, &mut r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -875,7 +896,11 @@ unsafe fn hint(hdc: HDC, cw: i32, ch: i32, px: i32, s: &Snap) {
 }
 
 unsafe fn frame(hdc: HDC, cw: i32, ch: i32, px: i32, s: &Snap) {
-    fill(hdc, &RECT { left: 0, top: 0, right: cw, bottom: ch }, BG);
+    fill(
+        hdc,
+        &RECT { left: 0, top: 0, right: cw, bottom: ch },
+        COLORREF(s.tone.bg),
+    );
     if let (Some(a), Some(b)) = (s.a.as_deref(), s.b.as_deref()) {
         let cx = cw as f64 / 2.0 + s.pan.0;
         let cy = ch as f64 / 2.0 + s.pan.1;
@@ -896,12 +921,23 @@ unsafe fn paint(hwnd: HWND) {
     let mem = CreateCompatibleDC(Some(hdc));
     let bmp = CreateCompatibleBitmap(hdc, cw, ch);
     let old = SelectObject(mem, HGDIOBJ(bmp.0));
-    let snap = ST.lock().unwrap().as_ref().map(|s| s.snap());
+    // 还没解码的那一瞬也要铺底色：状态在就按它那套皮肤，不在才用皮肤兜底。
+    let (snap, bg) = {
+        let st = ST.lock().unwrap();
+        match st.as_ref() {
+            Some(s) => (Some(s.snap()), s.tone.bg),
+            None => (None, Tone::default().bg),
+        }
+    };
     let px = px_of(hwnd).max(12);
     if let Some(s) = snap {
         frame(mem, cw, ch, px, &s);
     } else {
-        fill(mem, &RECT { left: 0, top: 0, right: cw, bottom: ch }, BG);
+        fill(
+            mem,
+            &RECT { left: 0, top: 0, right: cw, bottom: ch },
+            COLORREF(bg),
+        );
     }
     let _ = BitBlt(hdc, 0, 0, cw, ch, Some(mem), 0, 0, SRCCOPY);
     let _ = SelectObject(mem, old);

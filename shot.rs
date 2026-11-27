@@ -25,6 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR};
 
+use crate::theme::Skin;
+use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, Surface};
 use crate::View;
 
 const CLASS: &str = "XseeShot";
@@ -85,11 +87,20 @@ struct Shot {
     dpi: i32,
     mem: HDC,
     bmp: HBITMAP,
+    /// 选框笔：皮肤的主题色。深色/浅色皮肤各是各的，窗里不写死橙。
+    acc: u32,
+    /// 提示条的面与字：面取弹层底，字按这块底现挑（`ink_on`，深底出浅字、
+    /// 浅底出深字），所以在浅色皮肤上也不会是黑底白字那种硬块。
+    tip_bg: u32,
+    tip_ink: u32,
+    /// 提示条那圈 1px 边：压在同色的桌面截图上时，靠它把块拉出轮廓。
+    tip_edge: u32,
 }
 
 /// 进来截一张。主窗在这之前已经被最小化，这里不负责还原。
+/// `sk` 是当前皮肤：覆盖层的选框笔与提示条颜色都从它取，窗里不留写死色。
 /// 返回 true = 落定了一张（剪贴板和槽都换成了裁好的那块），false = 取消。
-pub fn run(hwnd_main: HWND) -> Result<bool, String> {
+pub fn run(hwnd_main: HWND, sk: &Skin) -> Result<bool, String> {
     unsafe {
         let _ = ShowWindow(hwnd_main, SW_MINIMIZE);
         let _ = DwmFlush();
@@ -170,6 +181,13 @@ pub fn run(hwnd_main: HWND) -> Result<bool, String> {
             SelectObject(mem, HGDIOBJ(bmp.0));
         }
 
+        // 覆盖层要用的三支色，按当前皮肤一次取好：选框笔 = 主题色，
+        // 提示条面 = 弹层底，字按这块底挑（深底浅字 / 浅底深字）。
+        let acc = sk.accent(AccentRole::Base);
+        let tip_bg = sk.surface(Surface::Popup);
+        let tip_ink = sk.ink_on(tip_bg);
+        let tip_edge = sk.border(BorderRole::Control);
+
         let shot = Box::new(Shot {
             full,
             dim,
@@ -193,6 +211,10 @@ pub fn run(hwnd_main: HWND) -> Result<bool, String> {
             dpi,
             mem,
             bmp,
+            acc,
+            tip_bg,
+            tip_ink,
+            tip_edge,
         });
         let ptr = Box::into_raw(shot);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
@@ -659,7 +681,7 @@ unsafe fn paint(hdc: HDC, s: &Shot) {
             ft,
         );
         let lw = (2 * s.dpi / 96).max(2);
-        let pen = CreatePen(PS_SOLID, lw, COLORREF(0x00FF7716));
+        let pen = CreatePen(PS_SOLID, lw, COLORREF(s.acc));
         let op = SelectObject(target, HGDIOBJ(pen.0));
         let ob = SelectObject(target, GetStockObject(NULL_BRUSH));
         let _ = Rectangle(target, fl, ft, fr, fb);
@@ -742,9 +764,12 @@ unsafe fn label(hdc: HDC, s: &Shot, r: RECT, text: &str) {
         right: r.left + tw + pad * 2,
         bottom: top + th + pad * 2,
     };
-    let br = CreateSolidBrush(COLORREF(0));
+    let br = CreateSolidBrush(COLORREF(s.tip_bg));
     FillRect(hdc, &bg, br);
     let _ = DeleteObject(HGDIOBJ(br.0));
+    let bd = CreateSolidBrush(COLORREF(s.tip_edge));
+    let _ = FrameRect(hdc, &bg, bd);
+    let _ = DeleteObject(HGDIOBJ(bd.0));
     let t = RECT {
         left: bg.left + pad,
         top: bg.top + pad,
@@ -755,7 +780,7 @@ unsafe fn label(hdc: HDC, s: &Shot, r: RECT, text: &str) {
         hdc,
         &t,
         text,
-        0xff_ffff,
+        s.tip_ink,
         s.font,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
@@ -776,9 +801,12 @@ unsafe fn hint(hdc: HDC, s: &Shot) {
         right: x + bw,
         bottom: y + bh,
     };
-    let br = CreateSolidBrush(COLORREF(0));
+    let br = CreateSolidBrush(COLORREF(s.tip_bg));
     FillRect(hdc, &bg, br);
     let _ = DeleteObject(HGDIOBJ(br.0));
+    let bd = CreateSolidBrush(COLORREF(s.tip_edge));
+    let _ = FrameRect(hdc, &bg, bd);
+    let _ = DeleteObject(HGDIOBJ(bd.0));
     let t = RECT {
         left: bg.left + pad,
         top: bg.top + pad,
@@ -789,7 +817,7 @@ unsafe fn hint(hdc: HDC, s: &Shot) {
         hdc,
         &t,
         msg,
-        0xff_ffff,
+        s.tip_ink,
         s.font,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );

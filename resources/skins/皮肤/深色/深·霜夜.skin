@@ -166,6 +166,9 @@ L.slots.top.item.zoom.icon=12
 L.slots.right.item.tabs.pad=4
 L.slots.right.item.tabs.gap=2
 L.slots.right.item.tabs.min_w=40
+L.slots.right.item.tabs.block_h=28
+L.slots.right.item.tabs.air=4
+L.slots.right.item.tabs.side=16
 L.slots.right.item.tabs.close=12
 L.slots.right.item.tabs.in_r=2
 L.slots.right.item.tabs.close_pad=6
@@ -178,7 +181,7 @@ L.slots.bottom.item.icon.h=36
 L.slots.bottom.item.icon.radius=16
 
 # ── 本次新写出的键（原文件里没有）──
-default=0
+default=1
 base=0x080d15
 off=0x77818a
 hov=0x151c26
@@ -198,4 +201,7 @@ border=0x18202a
 sf.blank_img=
 
 
-sf.tab_style=4
+sf.tab_style=1
+
+# ── 本次新写出的键（原文件里没有）──
+sf.bg_img=

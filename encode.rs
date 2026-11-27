@@ -20,6 +20,7 @@ pub const FORMATS: &[(&str, &str, &str)] = &[
     ("PNG", "png", "可移植网络图形"),
     ("BMP", "bmp", "Windows 位图"),
     ("GIF", "gif", "图形交换格式"),
+    ("WebP", "webp", "WebP 无损压缩"),
 ];
 
 /// 同名文件怎么办。转换对话框里的四档落到这里：询问在批量队列里等同于跳过，
@@ -831,6 +832,18 @@ fn encode_std(img: &RgbaImage, path: &Path, fmt: usize, opt: &Opt) -> Result<(),
                 ExtendedColorType::Rgba8,
             )
             .map_err(|e| format!("PNG 编码失败：{e}"))?;
+    } else if fmt == 4 {
+        // image 0.25 的 WebP 编码器只提供无损档（有损得另引 libwebp）；
+        // 质量滑杆对 WebP 不生效，和 PNG/GIF 一样。
+        use image::codecs::webp::WebPEncoder;
+        WebPEncoder::new_lossless(&mut w)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .map_err(|e| format!("WebP 编码失败：{e}"))?;
     } else {
         let format = match fmt {
             2 => ImageFormat::Bmp,

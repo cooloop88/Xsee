@@ -5,7 +5,10 @@
 //! 页身下半压一行该格式的缩写。旧牌那三样（10% 彩色底、1.5u 粗描边、双笔叠色
 //! 的大 X）全部撤掉，界面里不再有四层叠加。
 //! 列表档只有二十来像素，折角页会糊成团，这一档只留缩写居中。
-//! 颜色仍由调用方按 `pick()` 给，19 种格式各一支色，未收敛到主题色。
+//! 2026-11-27 用户定案：20 类全部回到本色——细轮廓折角页 + 页内清晰的后缀字
+//! （以旧 `jpg.ico` 为准）。页框固定用内置 Lucide 路径描边，不走主题图标库：
+//! 主题那枚 `file` 有实心面，会把同色的缩写盖住。
+//! 颜色仍由调用方按 `pick()` 给，20 种格式各一支色，未收敛到主题色。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,7 +33,7 @@ pub struct Fmt {
 }
 
 /// 顺序就是资源号 101.. 的顺序，改顺序会让已经设好的系统图标认错格式。
-pub const FMTS: [Fmt; 19] = [
+pub const FMTS: [Fmt; 20] = [
     Fmt {
         label: "JPG",
         ink: 0xc2762c,
@@ -128,6 +131,12 @@ pub const FMTS: [Fmt; 19] = [
         ink: 0x8a6a9a,
         lit: 0xad8ec0,
     },
+    // 19：SVG 矢量图。只准往后追加，见上面资源号那条纪律。
+    Fmt {
+        label: "SVG",
+        ink: 0xb07a24,
+        lit: 0xd6a14f,
+    },
 ];
 
 /// 扩展名 → 格式牌。RAW 家族共用一个牌，具体后缀不另起颜色。
@@ -154,6 +163,7 @@ pub fn index(ext: &str) -> Option<usize> {
         "ff" => 16,
         "pbm" | "pgm" | "ppm" | "pnm" | "pam" => 17,
         "wdp" | "hdp" | "jxr" => 18,
+        "svg" => 19,
         _ => return None,
     })
 }
@@ -196,13 +206,10 @@ unsafe fn paint(hdc: HDC, x: i32, y: i32, sz: i32, idx: usize, ink: u32, small: 
     let u = sz as f64 / 24.0;
     let label = FMTS[idx].label;
     if !small {
-        // 页框也跟着图标库走（file 槽），主题缺这枚才用内置那支折角页。
-        if let Some(g) = crate::glyphs::icon_named("file") {
-            crate::glyphs::paint(hdc, g, x, y, sz, ink, 0);
-        } else {
-            // 1.6 是 24 网格里的笔宽，stroke_svg 会按 u 一起缩放。
-            crate::glyphs::stroke_svg(hdc, x, y, u, ink, 1.6, LUCIDE_FILE);
-        }
+        // 1.6 是 24 网格里的笔宽，stroke_svg 会按 u 一起缩放。
+        // 固定走内置 Lucide 折角页：主题图标库那枚 `file` 带实心面，
+        // 面积一铺就把同色的格式缩写吃掉了（2026-11-27 定案）。
+        crate::glyphs::stroke_svg(hdc, x, y, u, ink, 1.6, LUCIDE_FILE);
     }
     // em24 = 字号（24 网格），pad = 左右留白，cy = 缩写墨迹中心高度。
     // 有页的档把字压到 15.4，正好落在折角下方；纯字标档回到整格中心。

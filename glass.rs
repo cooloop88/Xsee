@@ -1229,7 +1229,16 @@ pub unsafe fn ring(hdc: HDC, r: &RECT, rad: i32, c: u32) {
         bottom: r.bottom,
     };
     if it.right > it.left && it.bottom > it.top {
-        stroke_round(hdc, &it, (rad - 1).max(0), mix(c, 0xffffff, v.hi()), 2, 255);
+        // 内圈 2px 的"亮一档"用本皮肤的掺色基准：深色皮肤往白掺、浅色皮肤往黑掺，
+        // 不再钉死 `0xffffff`（浅色皮肤上那一笔会发白）。
+        stroke_round(
+            hdc,
+            &it,
+            (rad - 1).max(0),
+            mix(c, crate::theme::mix_with(), v.hi()),
+            2,
+            255,
+        );
     }
 }
 
@@ -2657,10 +2666,20 @@ pub fn bar_edge_on(stroke: i32, skin: &crate::theme::Skin) -> u32 {
 /// `tall` 选线高档：`false` 是图标档（下栏、面包屑段间，线高 18/24——和 18 的
 /// 图标一个头）；`true` 是胶囊档（上栏组间，线高 26——查找胶囊多高线就多高。
 /// 上栏比下栏高，组边的胶囊/槽都在 26 这档，还按图标档画就显得断了，他 2026-11-08）。
+/// 分隔线线宽（**物理像素**，横竖两支线共用这一个数）。
+///
+/// 2 设计像素在 125% / 150% 缩放下会被 `round` 抬成 3 物理像素，看着比 2 粗一截
+/// （他 2026-11-28 一眼看出来「不止 2 个像素」）。细线这种像素级的东西按物理像素定档：
+/// 150% 以内恒 2，175% 才涨到 3，200% 是 3。横的（页签底线、分组线）和竖的
+/// （上下栏组间、左栏图标组间、表头列缝）都从这里取，不会再各自算一次。
+pub fn rule_lw(k: f64) -> i32 {
+    ((1.5 * k).round() as i32).max(2)
+}
+
 pub fn vsep_metrics(s: &crate::theme::Theme, tall: bool) -> (i32, i32, i32) {
     let k = s.scale;
     let clean = crate::frame::style().is_none();
-    let lw = (1.0 * k).round().max(1.0) as i32;
+    let lw = rule_lw(k);
     // 两侧留白：干净版式按稿子 .dsep 的 8，其余按 5；线高 18 / 24。
     // 图标侧再整体加 2 设计像素，并叠 `g.icon` 超过 18 的那一截——线居中，两边一起长，
     // 不会因为图标变大而压到图标上（他 2026-11-08 要的图标间距联动）。
@@ -2682,18 +2701,14 @@ pub fn vsep_metrics(s: &crate::theme::Theme, tall: bool) -> (i32, i32, i32) {
     (lw + m * 2, lw, h)
 }
 
-/// 一条竖向分割线：1 物理像素、直角端点，在 `top..bottom` 里竖直取中，`x` 是线左缘。
-/// 颜色与底坞同口径：干净版式取皮肤 `line`，其余取玻璃面的 `pal.tint(pane, 0.14)`。
-/// 上下栏都调这一支，参数只有 [`vsep_metrics`] 一份；`tall` 选线高档（见那边）。
+/// 一条竖向分割线：直角端点，在 `top..bottom` 里竖直取中，`x` 是线左缘。
+/// 线宽与颜色全软件只有一份（[`vsep_metrics`] + 这里）：2 设计像素，
+/// 颜色就是字体那一支灰（`TextRole::Faint` = 四支笔里的 `four[2]`），
+/// 上栏组间、下栏组间、左栏图标组间、表头列缝全走它，不再按版式分两支色。
 pub unsafe fn vsep(hdc: HDC, s: &crate::theme::Theme, x: i32, top: i32, bottom: i32, tall: bool) {
     let (_, lw, h) = vsep_metrics(s, tall);
     let y0 = top + (bottom - top - h) / 2;
-    let c = if crate::frame::style().is_none() {
-        s.skin.line
-    } else {
-        let p = pal(&s.skin);
-        p.tint(p.pane, 0.14)
-    };
+    let c = s.skin.text(crate::ui::palette::TextRole::Faint);
     let r = RECT {
         left: x,
         top: y0,

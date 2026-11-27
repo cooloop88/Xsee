@@ -1,7 +1,7 @@
 # 浅·电紫玻璃 —— 基于「案纸·赭橙」重设的五色契约皮肤
-# 浅色·大圆角·彩边双线玻璃。白紫底 + 电紫；sf.opacity=0.55 真半透明，sf.hair 电紫外圈 + hi=0.85 近白内圈。
+# 浅色·大圆角·彩边双线玻璃。白紫底 + 电紫；sf.opacity=0.55 真半透明，sf.hair 电紫外圈 + hi=0.10 淡暗内圈（浅底不掺白）。
 # 五色：地面 #f7f4ff / 文字 #1a1030 / 主题色 #7a00ff / 加深 #3f0084 / 主题色上的字 #ffffff
-# 几何：圆角 16px，sf.opacity=0.55；frame=1，hi=0.85，stroke_w=2，hair=#7a00ff
+# 几何：圆角 16px，sf.opacity=0.55；frame=1，hi=0.10，stroke_w=2，hair=#7a00ff
 # 阴影：alpha=0.45、sigma=30.0、dy=10.0（sf.shadow_blur 为死键，未参与）。
 # 只写数据，不改代码；键结构与基准逐键一致。
 ver=2
@@ -18,7 +18,7 @@ g.ctrl_h=34
 g.bar_h=52
 g.path_h=25
 g.path_h_loose=30
-g.tab_pad=6
+g.tab_pad=4
 g.tab_gap=2
 g.check=18
 g.sb_w=8
@@ -43,7 +43,7 @@ sf.tint=0xffffff
 sf.shadow_alpha=0.45
 sf.shadow_blur=6.0
 sf.shadow_dy=6.0
-sf.hi=0.85
+sf.hi=0.10
 sf.stroke_w=2
 sf.frame=1
 sf.edge=0xe3e6eb
@@ -51,6 +51,7 @@ sf.bg=1
 sf.bg_angle=180
 sf.bg_from=0xf7f4ff
 sf.bg_to=0xf7f4ff
+sf.tab_style=1
 sf.blank=0x000000
 sf.blank_mode=0
 sf.hair=0x7a00ff
@@ -119,7 +120,7 @@ L.right.inner=0
 L.right.radius=16
 L.right.stroke=1
 L.right.float=true
-L.right.tabs_h=44
+L.right.tabs_h=30
 L.right.page_gap=0
 L.bottom.w=4096
 L.bottom.h=44
@@ -167,13 +168,12 @@ L.slots.top.item.zoom.gap=9
 L.slots.top.item.zoom.icon=12
 L.slots.right.item.insp.bottom=76
 L.slots.right.pad_r=20
-L.slots.right.item.tabs.x=0
-L.slots.right.item.tabs.y=0
-L.slots.right.item.tabs.w=360
-L.slots.right.item.tabs.h=44
-L.slots.right.item.tabs.pad=18
-L.slots.right.item.tabs.gap=14
-L.slots.right.item.tabs.min_w=56
+L.slots.right.item.tabs.pad=4
+L.slots.right.item.tabs.gap=2
+L.slots.right.item.tabs.min_w=40
+L.slots.right.item.tabs.block_h=28
+L.slots.right.item.tabs.air=4
+L.slots.right.item.tabs.side=23
 L.slots.right.item.tabs.close=12
 L.slots.right.item.tabs.in_r=2
 L.slots.right.item.tabs.close_pad=6
@@ -185,7 +185,7 @@ L.slots.bottom.item.icon.cell=34
 L.slots.bottom.item.icon.h=32
 L.slots.bottom.item.icon.radius=16
 L.slots.right.item.body.x=20
-L.slots.right.item.body.y=62
+L.slots.right.item.body.y=48
 L.slots.right.item.body.align=stretch
 L.slots.right.item.body.bottom=18
 

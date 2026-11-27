@@ -1507,6 +1507,18 @@ pub fn slide_start(secs: u32, cycle: bool) {
     }
 }
 
+/// S 键：幻灯片开关。正在播就停，没播就按默认档起。
+fn slide_toggle(secs: u32, cycle: bool) {
+    // 先把状态读出来、放掉锁再调 start/stop：它们自己还要拿同一把锁，
+    // 不能在同一表达式里让 guard 活到分支里。
+    let playing = app_lock().as_ref().map(|c| c.slide).unwrap_or(false);
+    if playing {
+        slide_stop();
+    } else {
+        slide_start(secs, cycle);
+    }
+}
+
 fn slide_stop() {
     if let Some(c) = app_lock().as_mut() {
         c.slide = false;
@@ -2473,6 +2485,32 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
                 },
             );
         }
+    }
+    // 底坞右端的目录计数：第几张 / 本目录总张数。位置、字体、字号、颜色严格照目录模式
+    // 下栏那句「N 项 · 已选 M」（browse.rs paint_bar）：贴 r.right - pad 右对齐、垂直居中，
+    // 字体取 Z_BAR 那一档（字面走皮肤 face、字号 zf[Z_BAR].0、字重 std_bold），
+    // 颜色走 TextRole::Faint（已由 zone_theme(Z_BAR) 套过皮肤分块色），全部受皮肤控制。
+    if row == 0 {
+        let info = format!("{}/{}", current() + 1, total());
+        let (px, bold) = t.zf[crate::theme::Z_BAR];
+        let face = lk.face();
+        let info_font = crate::ui::fonts::make(&face, px, bold);
+        let iw = text_w(hdc, &info, info_font);
+        let ir = RECT {
+            left: (r.right - pad - iw).max(r.left + pad),
+            top: r.top,
+            right: r.right - pad,
+            bottom: r.bottom,
+        };
+        txt(
+            hdc,
+            &ir,
+            &info,
+            s.text(TextRole::Faint),
+            info_font,
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(HGDIOBJ(info_font.0));
     }
 }
 
@@ -3664,6 +3702,14 @@ pub fn key(vk: u32) -> Act {
         }
         0x46 => run(K::Fit),
         0x31 => run(K::Actual),
+        // F11：全屏/退出全屏，和鼠标中键同一个动作。主窗的 F11 是详细资料，
+        // 但大图态下按键先归查看器，主窗那条走不到，两个 F11 不打架。
+        0x7A => Act::Full,
+        // S：幻灯片开关，默认 3 秒、循环。要不要全屏由 F11 决定，这里不替用户切。
+        0x53 => {
+            slide_toggle(3, true);
+            Act::Nothing
+        }
         // F5：和工具条那枚「刷新」同一把——重解眼前这张。
         0x74 => run(K::Refresh),
         0x79 if shift => Act::CtxMenu,
