@@ -1,6 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// 本地时间戳 YYYYMMDDHHMMSS（整数，数字大小即时间先后）。入库时间只认这一种：
+/// 肉眼打开 catalog.tsv 也能直接读出日期。不认 unix 秒，也没有别的后备口径。
+pub fn local_stamp_now() -> i64 {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    (st.wYear as i64) * 10_000_000_000
+        + (st.wMonth as i64) * 100_000_000
+        + (st.wDay as i64) * 1_000_000
+        + (st.wHour as i64) * 10_000
+        + (st.wMinute as i64) * 100
+        + st.wSecond as i64
+}
+
 #[derive(Clone)]
 pub struct Cat {
     pub id: i64,
@@ -32,8 +45,9 @@ fn read_overlay(path: &Path) -> Option<String> {
     overlay_has_rows(&t).then_some(t)
 }
 
-/// 自含库的头部一行：CAT 类别数 归类条数。正文里的行数要和它对得上，
-/// 对不上就说明这一份是半截的（哪怕它仍是一份合法文本）。
+/// 自含库的头部一行：CAT 类别数 归类条数 [旧版时间条数]。正文里的 N/A 行数要和它
+/// 对得上，对不上就说明这一份是半截的（哪怕它仍是一份合法文本）。第三档是旧格式
+/// 留下的位置：现在恒写 0、不再校验，也不再读 T 行。
 pub fn catalog_ok(text: &str) -> bool {
     let mut lines = text.lines();
     let Some(head) = lines.next() else {
@@ -45,18 +59,15 @@ pub fn catalog_ok(text: &str) -> bool {
     }
     let want_c: usize = f.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
     let want_r: usize = f.next().and_then(|x| x.parse().ok()).unwrap_or(usize::MAX);
-    // 第三档是入库时间条数；早先写下的头没有它，那就只要求没有 T 行
-    let want_t: usize = f.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-    let (mut c, mut r, mut t) = (0usize, 0usize, 0usize);
+    let (mut c, mut r) = (0usize, 0usize);
     for ln in lines {
         match ln.as_bytes().first() {
             Some(b'N') => c += 1,
             Some(b'A') => r += 1,
-            Some(b'T') => t += 1,
             _ => {}
         }
     }
-    c == want_c && r == want_r && t == want_t
+    c == want_c && r == want_r
 }
 
 fn read_catalog(path: &Path) -> Option<String> {
@@ -339,6 +350,9 @@ impl CatEdit {
         self.rems.entry(id).or_default().remove(p);
         self.direct.entry(id).or_default().insert(p.to_string());
         self.by_path.entry(p.to_string()).or_default().insert(id);
+        // 本库是分类库：第一次归入任何类别才算"入库"，记下那一刻；
+        // 已经记过的不动（那是它当年入库的时间）。
+        self.note_time(p, local_stamp_now());
     }
 
     fn mark_remove(&mut self, id: i64, p: &str) {
@@ -355,6 +369,10 @@ impl CatEdit {
             if set.is_empty() {
                 self.by_path.remove(p);
             }
+        }
+        // 从所有类别里都摘出去 = 出库，入库时间一并清掉
+        if !self.by_path.contains_key(p) {
+            self.times.remove(p);
         }
     }
 
@@ -428,8 +446,8 @@ impl CatEdit {
         if let Some(set) = self.by_path.remove(old) {
             self.by_path.entry(new_s.clone()).or_default().extend(set);
         }
-        // 入库时间跟着搬：不然新路径没有 T 行，"按入库时间"名单里这张图就丢了，
-        // 等以后浏览到才以当下时间重新记入，原始时间永久丢失。
+        // 入库时间跟着搬：不然新路径那条 A 行就没有时间，"按入库时间"名单里
+        // 这张图就丢了，等以后再归一次类才以当下时间重新记入，原始时间永久丢失。
         if let Some(t) = self.times.remove(old) {
             self.times.entry(new_s.clone()).or_insert(t);
         }
@@ -447,7 +465,7 @@ impl CatEdit {
         for id in ids {
             self.mark_remove(id, p);
         }
-        // T 行跟着摘掉，不然死条目要等"检查数据库"才清；同路径再来新文件
+        // 入库时间跟着摘掉，不然死条目要等"检查数据库"才清；同路径再来新文件
         // 还会沿用旧时间戳。
         self.times.remove(p);
         self.rebuild_counts();
@@ -519,6 +537,10 @@ impl CatEdit {
             }
         }
         self.by_path.retain(|_, s| !s.is_empty());
+        // 跟着摘掉只剩时间、没有归属的条目：本库只在归类上记时间，删类别删掉的
+        // 那些路径若把时间留在内存里，统计会多算、"按入库时间"也还认它们，
+        // 等下次保存又凭空消失（A 行只从 direct 出）。
+        self.times.retain(|p, _| self.by_path.contains_key(p));
         ids
     }
 
@@ -909,8 +931,10 @@ impl CatEdit {
                 me.children.insert(parent, ids);
             }
         }
+        // A 行第四列就是入库时间（YYYYMMDDHHMMSS）。同一路径挂在多个类别下时各行的
+        // 值相同，留第一次那条即可。旧格式的 T 行（unix 秒）不再读、也不再支持。
         for line in text.lines().skip(1) {
-            let f: Vec<&str> = line.splitn(3, '\t').collect();
+            let f: Vec<&str> = line.splitn(4, '\t').collect();
             if f.len() < 3 || f[0] != "A" {
                 continue;
             }
@@ -920,16 +944,12 @@ impl CatEdit {
                 continue;
             }
             me.raw_add(cid, &p);
-        }
-        for line in text.lines().skip(1) {
-            let f: Vec<&str> = line.splitn(3, '\t').collect();
-            if f.len() < 3 || f[0] != "T" {
-                continue;
-            }
-            let p = unesc(f[1]);
-            let t: i64 = f[2].parse().unwrap_or(0);
-            if !p.is_empty() && t != 0 {
-                me.times.insert(p, t);
+            if f.len() == 4 {
+                if let Ok(t) = f[3].parse::<i64>() {
+                    if t != 0 {
+                        me.times.entry(p).or_insert(t);
+                    }
+                }
             }
         }
         // 本地新建的类别从十万往上起号，低号段整片留空，以后接别处的库也不会撞号
@@ -953,9 +973,12 @@ impl CatEdit {
         let mut ids: Vec<i64> = self.idx.keys().copied().collect();
         ids.sort_unstable();
         let rows: usize = self.direct.values().map(|s| s.len()).sum();
-        let mut out =
-            String::with_capacity(64 + rows * 90 + self.times.len() * 90 + ids.len() * 40);
-        let _ = write!(out, "CAT\t{}\t{rows}\t{}\n", ids.len(), self.times.len());
+        // 本库只存分类数据：每条归类的入库时间直接写在 A 行第四列，
+        // 没归类的路径一律不入库（头行第三档恒为 0，文件里没有 T 行）。
+        let mut out = String::with_capacity(
+            64 + rows * 110 + self.times.len() * 90 + ids.len() * 40,
+        );
+        let _ = write!(out, "CAT\t{}\t{rows}\t0\n", ids.len());
         for id in &ids {
             let c = &self.cats[self.idx[id]];
             let _ = write!(out, "N\t{id}\t{}\t", c.parent);
@@ -967,7 +990,7 @@ impl CatEdit {
             if i > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "{k}");
+            write!(out, "{k}").ok();
         }
         out.push('\n');
         let mut parents: Vec<(i64, &[i64])> = self
@@ -985,7 +1008,7 @@ impl CatEdit {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{k}");
+                write!(out, "{k}").ok();
             }
             out.push('\n');
         }
@@ -998,15 +1021,11 @@ impl CatEdit {
             for p in ps {
                 let _ = write!(out, "A\t{id}\t");
                 esc_into(&mut out, p);
+                if let Some(t) = self.times.get(p) {
+                    let _ = write!(out, "\t{t}");
+                }
                 out.push('\n');
             }
-        }
-        let mut ts: Vec<(&String, &i64)> = self.times.iter().collect();
-        ts.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        for (p, t) in ts {
-            out.push_str("T\t");
-            esc_into(&mut out, p);
-            let _ = write!(out, "\t{t}\n");
         }
         out
     }
@@ -1017,7 +1036,8 @@ impl CatEdit {
         write_atomic(path, &self.dump())
     }
 
-    /// 库里记着的所有图片路径（归类 ∪ 入库时间名单）。检查时先把名单取出去，
+    /// 库里记着的所有图片路径（归类名单，并入入库时间名单作兜底——后者按格式
+    /// 只覆盖已归类的路径）。检查时先把名单取出去，
     /// 到锁外面逐张问硬盘在不在，再回来摘——攥着锁 stat 四万张会把界面冻住。
     pub fn known_paths(&self) -> Vec<String> {
         let mut all: HashSet<String> = HashSet::new();
@@ -1052,12 +1072,14 @@ impl CatEdit {
         n
     }
 
-    /// 这张图入库的时间（秒）。没记过就是 None，排序时排到最后。
+    /// 这张图入库的时间（YYYYMMDDHHMMSS 本地时间戳，数字大小即时间先后）。
+    /// 没记过就是 None，排序时排到最后。
     pub fn time_of(&self, path: &str) -> Option<i64> {
         self.times.get(path).copied()
     }
 
-    /// 第一次在本库里见到这张图就把时间记下；已经有的不动（那是它当年入库的时间）。
+    /// 第一次归入任何类别时把时间记下（这就是"入库"）；已经有的不动。
+    /// 传进来的 secs 用 local_stamp_now() 生成。
     pub fn note_time(&mut self, path: &str, secs: i64) -> bool {
         if path.is_empty() || self.times.contains_key(path) {
             return false;
@@ -1066,7 +1088,7 @@ impl CatEdit {
         true
     }
 
-    /// 库里记着的图片条数（按入库时间那份名单算）。
+    /// 库里记着入库时间的图片数（同一路径只算一张，恒等于已归类的不同文件数）。
     pub fn n_assets(&self) -> usize {
         self.times.len()
     }

@@ -168,8 +168,8 @@ const M_SORT_IMAGE: usize = 265;
 const M_SORT_DESC: usize = 266;
 const M_SORT_FWD: usize = 267;
 const M_SORT_REV: usize = 268;
-/// 按入库时间排：用的是我们自己库里那一列时间（第一次见到那张图时盖当下时间，
-/// 之后不再改）。排在末尾，不改动上面那批命令号。
+/// 按入库时间排：用的是我们自己库里那一列时间（第一次归入类别时盖当下时间，
+/// 之后不再改；没归类过、外部库里也没带时间的排到最后）。排在末尾，不改动上面那批命令号。
 const M_SORT_ADDED: usize = 276;
 /// 按文件系统的创建时间排。
 const M_SORT_CRT: usize = 334;
@@ -1147,7 +1147,20 @@ const TOP_MENU: &[MenuItem] = &[
 ];
 
 // 缩略图右键菜单照逆向的 #20111 排，文案和顺序与原来一致，只是改走自绘弹层。
+// 「按入库时间」只在分类视图成立（文件夹里的图库里不记时间），所以这里不带它；
+// 分类视图那一份见 CTX_ARRANGE_CAT。
 const CTX_ARRANGE: &[MenuItem] = &[
+    mi("按名称", "", M_SORT_NAME),
+    mi("按大小", "", M_SORT_SIZE),
+    mi("按类型", "", M_SORT_TYPE),
+    mi("按修改时间", "", M_SORT_DATE),
+    mi("按创建时间", "", M_SORT_CRT),
+    msep(),
+    mi("正向放映", "", M_SORT_FWD),
+    mi("反向放映", "", M_SORT_REV),
+];
+/// 分类视图（类别里列出的那批图）那一版，多一条「按入库时间」。
+const CTX_ARRANGE_CAT: &[MenuItem] = &[
     mi("按名称", "", M_SORT_NAME),
     mi("按大小", "", M_SORT_SIZE),
     mi("按类型", "", M_SORT_TYPE),
@@ -1258,12 +1271,29 @@ fn view_ctx() -> &'static [MenuItem] {
     })
 }
 
+/// 分类视图取的那份右键菜单：和 CTX_MENU 一模一样，只把「排列图标」换成带
+/// 「按入库时间」的那一条。文件夹/搜索结果里没有入库时间这回事，menu 上就不该出现。
+fn ctx_menu_cat() -> &'static [MenuItem] {
+    static V: OnceLock<Vec<MenuItem>> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut v: Vec<MenuItem> = CTX_MENU.to_vec();
+        for it in v.iter_mut() {
+            if matches!(it.sub, Some(s) if std::ptr::eq(s, CTX_ARRANGE)) {
+                it.sub = Some(CTX_ARRANGE_CAT);
+            }
+        }
+        v
+    })
+}
+
 /// 右键弹层取哪张菜单：树上、大图里、列表，三者有且只有一种。
 fn ctx_items(a: &App) -> &'static [MenuItem] {
     if a.ctx_tree {
         TREE_CTX
     } else if a.ctx_view {
         view_ctx()
+    } else if matches!(a.src, Src::Category(_)) {
+        ctx_menu_cat()
     } else {
         CTX_MENU
     }
@@ -2962,8 +2992,9 @@ fn app() -> &'static Mutex<App> {
             density: dens,
             look,
             scale: 1.0,
+            // 默认按修改时间排：「按入库时间」只有分类视图才有，不能当默认。
             mode: mode_at(ui_num("mode", 0)),
-            sort: sort_at(ui_num("sort", 0)),
+            sort: sort_at(ui_num("sort", 4)),
             sort_desc: ui_flag("sort_desc", false),
             follow_pending: None,
             thumb_h: THUMB_KEYS.map(|(k, def)| {
@@ -4337,27 +4368,6 @@ impl App {
         self.entries = next;
     }
 
-    /// 这一屏里第一次见到的图，当场把入库时间记进库；已经记过的不动（那是它当年进库的时间）。
-    /// 只在真记了新名字时写盘——整份库是几兆字节，不能每进一个目录都空写一遍。
-    fn note_seen(&mut self) {
-        let Some(cat) = self.cat.as_mut() else { return };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let mut n = 0usize;
-        for e in self.entries.iter().filter(|e| e.is_image) {
-            if cat.note_time(&e.path, now) {
-                n += 1;
-            }
-        }
-        // 还没建过类别（库文件不在）就先只在内存里记，别为浏览一个目录就在
-        // 分发包旁边凭空建出 data；等第一次写库把文件建出来以后再补记。
-        if n > 0 && catalog_file().exists() {
-            let _ = cat.save_full(&catalog_file());
-        }
-    }
-
     /// 缩略图重建：把当前列出的每张图绕开缓存重解一遍，顺手挑出对不上的那些。
     /// 返回这一轮要重做几张。
     fn rebuild_thumbs(&mut self) -> usize {
@@ -4474,7 +4484,6 @@ impl App {
             self.has_up = true;
         }
         self.apply_filters();
-        self.note_seen();
         self.restart_size();
         // 目录枚举回来永远是按名的顺序。不补这一刀，刷新或换目录会把人选的
         // 排列方式打回按名，而菜单上的勾还停在原来那一档。
@@ -4550,8 +4559,17 @@ impl App {
         }
     }
 
+    /// 「按入库时间」只有分类视图成立：库里只在归类时记时间，文件夹里的图没有这一列名目。
+    /// 换到文件夹/搜索结果时若还挂着它，退回按修改时间——菜单那头也不会再列这一条。
+    fn sort_fit_src(&mut self) {
+        if self.sort == SortKey::Added && !matches!(self.src, Src::Category(_)) {
+            self.sort = SortKey::Date;
+        }
+    }
+
     /// 按当前排列方式重排。文件夹永远在前，缩略图/尺寸表按新下标重建。
     fn apply_sort(&mut self) {
+        self.sort_fit_src();
         if self.entries.is_empty() {
             return;
         }
@@ -5471,6 +5489,7 @@ impl App {
         *pv().lock().unwrap() = None;
         self.restart_size();
         self.src = src;
+        self.sort_fit_src();
         if src != Src::Search {
             self.sim_q.clear();
         }
@@ -5479,6 +5498,11 @@ impl App {
         self.ready_sec = None;
         self.hit0 = cache::hits();
         self.restart_pool();
+        // 「按入库时间」是纯内存查表，重开类别时顺手排一遍，否则又从路径序起步、
+        // 菜单上的勾和列表顺序对不上。其余排法要 stat/size，不在开门这一趟做。
+        if self.sort == SortKey::Added {
+            self.apply_sort();
+        }
         unsafe {
             queue_title(hwnd, format!("Xsee · 浏览 — {}", self.view_title));
             self.feed(hwnd);
@@ -24801,6 +24825,12 @@ unsafe fn open_ask(hwnd: HWND, title: &str, body: &str, yes: bool, cmd: usize) {
     if let Some(ed) = dlg_ed {
         let _ = DestroyWindow(ed);
     }
+    // 回归探针：确认框/提示框的标题和正文，冒烟脚本拿来断言弹层文案。
+    probe_line(&format!(
+        "PASK t={} body={}",
+        title.replace('\n', "\\n"),
+        body.replace('\n', "\\n")
+    ));
     refresh(hwnd);
 }
 
@@ -24823,6 +24853,15 @@ unsafe fn open_pick(hwnd: HWND, p: pick::Pick, hooks: pick::Hooks) {
         let rc = client(hwnd);
         let (w, h) = p.size(k);
         let title = p.title();
+        // 回归探针：冒烟脚本确认选择器真的开在了目标目录、带了预设名。
+        if let Some((init, def)) = p.file_probe_info() {
+            probe_line(&format!(
+                "PPICK t={} init={} def={}",
+                title.replace('\n', "\\n"),
+                init.replace('\n', "\\n"),
+                def.replace('\n', "\\n")
+            ));
+        }
         g.pick = Some(p);
         g.pick_hooks = Some(hooks);
         g.pick_close = None;
@@ -28737,6 +28776,13 @@ unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let rc = client(hwnd);
+    // [TEMP-PROBE] 黑屏诊断：这一帧走哪条脸。
+    probe_line(&format!(
+        "PAINT v={} lv={} dlg={}",
+        xsee_host::viewer::is_open(),
+        xsee_host::viewer::is_leaving(),
+        app_lock().dlg.is_some()
+    ));
     // 模糊要往外多取一圈当源（glass::blur）：这一帧能采到哪儿，先报给玻璃那边。
     glass::set_bounds(rc);
     // 退场补间这 0.22 秒走另一条路：浏览页每帧现画，图叠在它上面缩回格子。
@@ -28816,6 +28862,7 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
         xsee_host::viewer::paint(mem, rc);
+        probe_line("RS-VPAINT"); // [TEMP-PROBE]
         if full {
             let mut g = app_lock();
             let s = g.th.clone();
@@ -29292,6 +29339,7 @@ unsafe fn paint_panel_shadows(hdc: HDC, a: &App, z: &Zones, s: &Theme, rc: &RECT
 
 unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let rc = client(hwnd);
+    probe_line("RS-IN"); // [TEMP-PROBE]
     // 空白区贴图按整屏铺，窗口只取景：先把这一扇窗的客户区原点记下来。
     glass::set_origin(hwnd);
     let mh = menu_h(hwnd);
@@ -29962,6 +30010,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         &new_cells,
         &force,
     );
+    probe_line("RS-GRID"); // [TEMP-PROBE]
     // 挖洞只作用于地面与卡片这一段；栏面/图标/标签照旧整块画。
     if hole != 0 {
         let _ = RestoreDC(mem, hole);
@@ -30087,6 +30136,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         if hit_top {
             paint_title(mem, &mut g, &s, &rc);
             paint_path(mem, &mut g, &st_path);
+            probe_line("RS-TITLE"); // [TEMP-PROBE]
         }
         // 稿子 .insp 的圆角和顶条、左栏、底坞同一档；layout 里可逐板覆盖，0 = 直角。
         let rad = s.layout.right.radius_px(
@@ -30097,6 +30147,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         // 左：一列图标。平时界面左边就只有这一条。
         if hit_rail {
             paint_rail(mem, &mut g, &z, &st_bar);
+            probe_line("RS-RAIL"); // [TEMP-PROBE]
         }
         // 目录树是浮出面板：自己是真圆角玻璃片，行和选中色块在片子里画。
         if hit_tree && z.tree.right > z.tree.left {
@@ -30244,6 +30295,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
                             }
                         }
                     }
+                    probe_line("RS-PAGE"); // [TEMP-PROBE]
                     let _ = RestoreDC(mem, keep_clip);
                 });
                 // 直角相接皮肤：只补朝内那条左边线（1px），其余三边不描。
@@ -30261,6 +30313,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         // 下：操作坞（最先铺玻璃再排按钮）——它是最上一层，最后画，压住左右栏的影。
         if hit_bar {
             paint_bar(mem, &mut g, &st_bar);
+            probe_line("RS-DOCK"); // [TEMP-PROBE]
         }
         // 名字气泡不在这里画：它是整窗的最后一笔，见下面 BitBlt 之前那一段。
         if hover_frame {
@@ -30515,6 +30568,7 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     g.first_paint = false;
     // 网格左缘记给下一帧：非浮栏布局的展开帧靠"本帧左缘 - 上帧左缘"算平移量。
     g.grid_prev_left = z.grid.left;
+    probe_line("RS-END"); // [TEMP-PROBE]
     drop(g);
 }
 
@@ -32912,13 +32966,9 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 g.ctx_ui.rects_first_wins(),
                 g.ctx_sub_ui.rects_first_wins(),
                 g.ctx_sub,
-                if g.ctx_tree {
-                    TREE_CTX
-                } else if g.ctx_view {
-                    view_ctx()
-                } else {
-                    CTX_MENU
-                },
+                // 必须和弹层画的那张表同一支：分类视图的「排列图标」多一条
+                // 「按入库时间」，拿 CTX_MENU 去查下标会整体错位一格。
+                ctx_items(&g),
             )
         };
         let mut picked: Option<usize> = None;
@@ -39891,6 +39941,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DB_DONE => {
             let (kind, msg, reload) = DB_RESULT.lock().map(|r| r.clone()).unwrap_or_default();
+            // 回归探针：数据库任务（0 检查 1 导出 2 导入）的结果与是否重载，冒烟脚本断言用。
+            probe_line(&format!(
+                "PDB kind={} reload={} msg={}",
+                kind,
+                reload,
+                msg.replace('\n', "\\n")
+            ));
             if reload {
                 spawn_db_load(hwnd);
             }
