@@ -176,6 +176,11 @@ const M_SORT_CRT: usize = 334;
 /// 截屏。见 shot 模块：主窗最小化、整块桌面先进剪贴板、框里双击才落定。
 const M_SHOT: usize = 335;
 const M_NEWDIR: usize = 269;
+/// 树右键：收藏夹与空文件夹过滤，外加网络驱动器。
+const M_FAV_ADD: usize = 340;
+const M_FAV_DEL: usize = 341;
+const M_HIDE_EMPTY: usize = 342;
+const M_NETMAP: usize = 337;
 const M_PASTE: usize = 270;
 const M_CUT: usize = 271;
 const M_COPYF: usize = 272;
@@ -401,6 +406,8 @@ const D_THUMB_HELP: usize = 682;
 const D_SCAN_RULES: usize = 658;
 /// 规则对话框里的「保存并清理已入账」。
 const D_RULE_SAVE: usize = 659;
+/// 连接网络驱动器对话框的「连接」。
+const D_NETMAP_OK: usize = 683;
 /// 缩略图数据库页上的「缩略图库整理」（原名「整理数据段」）：把还在用的字节紧凑
 /// 重抄一遍，空着的位置还给盘。
 const D_THUMB_PACK: usize = 660;
@@ -457,9 +464,9 @@ const D_SIM_ALGO: usize = 714;
 const D_SIM_ALGO_ITEM: usize = 715;
 const D_SIM_ROT: usize = 719;
 const D_SIM_FLIP: usize = 720;
-// 721 曾是「开始查找」按钮（`D_SIM_GO`）。右栏搜图页与旧 `DlgKind::Search`
-// 对话框都按「挑图即查、改勾选/滑条即重查」自动跑，这个按钮没有存在意义，
-// 2026-11-28 连同常量、绘制、命令分支一起删掉。721 不复用，免得旧配置误命中。
+// 721 曾是「开始查找」按钮（`D_SIM_GO`）。右栏搜图页按「挑图即查、改勾选/
+// 滑条即重查」自动跑，这个按钮没有存在意义，2026-11-28 连同常量、绘制、
+// 命令分支一起删掉。721 不复用，免得旧配置误命中。
 const D_SIM_ROW: usize = 722;
 /// 结果表一次最多画这么多行，再多就滚。命中 240 张，行号不会超过 id 区间。
 const SIM_ROWS: usize = 24;
@@ -1276,6 +1283,11 @@ const TREE_CTX: &[MenuItem] = &[
     mi("属性", "", M_PROP),
     mi("转到文件", "", M_EXPL),
     msep(),
+    mi("添加到收藏夹", "", M_FAV_ADD),
+    mi("从收藏夹移除", "", M_FAV_DEL),
+    mick("隐藏无图片的空文件夹", "", M_HIDE_EMPTY, false),
+    mi("连接网络驱动器...", "", M_NETMAP),
+    msep(),
     mi("刷新", "", M_TREE_REFRESH),
 ];
 
@@ -1286,10 +1298,17 @@ fn tree_ctx_off(a: &App, id: usize) -> bool {
     let Some(d) = a.ctx_dir.as_deref() else {
         return false;
     };
+    let in_fav = |p: &str| {
+        a.favs
+            .iter()
+            .any(|f| f.trim_end_matches('\\').eq_ignore_ascii_case(p.trim_end_matches('\\')))
+    };
     match id {
         M_RENAME | M_CUT | M_DEL => !a.tree_editable(d),
         // 盘根没有上一级，“转到文件”没地方可去。
         M_EXPL => Path::new(d).parent().is_none(),
+        M_FAV_ADD => in_fav(d) || net_is_server(d.trim_end_matches('\\')) || tree_virtual(d),
+        M_FAV_DEL => !in_fav(d),
         _ => false,
     }
 }
@@ -1387,7 +1406,6 @@ enum DlgKind {
     Convert,
     /// 某种目标格式的详细选项（截图里的 JPEG 对话框）
     FmtOpt,
-    Search,
     /// 全屏幻灯播放：间隔与循环。
     Slide,
     /// 批量重命名：模板 + 编号 + 大小写 + 预览表
@@ -1406,6 +1424,8 @@ enum DlgKind {
     SimSearch,
     /// 文件关联：勾要登记的格式，写 HKCU 的候选列表。
     Assoc,
+    /// 连接网络驱动器：输入共享路径，自动分配盘符。
+    NetMap,
     /// 色彩管理：这块屏用哪份档、按不按图里的档走、校色曲线有没有真加载。
     Color,
     /// 确认框和提示框。皮肤配色自绘，取代系统 MessageBox 的浅色窗。
@@ -1459,6 +1479,8 @@ struct Node {
     open: bool,
     loaded: bool,
     kids: Vec<Node>,
+    /// 本层图片数。暂时不统计，留 None；以后要显示数量时在这里填。
+    pics: Option<usize>,
 }
 
 /// 拖放落点画在哪：格子视图的第几项，或左树第几行。
@@ -1601,6 +1623,14 @@ struct App {
     err: usize,
     tree: Vec<Node>,
     tsel: String,
+    /// 选中行在扁平树里的行号。同一目录可能在收藏夹/最近访问和主位置各出现一次，
+    /// 只按路径找会把两行一起点亮，所以记"人实际点中的是哪一行"；树结构变了之后
+    /// 这里会按路径校验，对不上就重新找。
+    tsel_row: usize,
+    /// 收藏夹里的目录，顺序就是树上的顺序。存在注册表 favs 一条里（换行分隔）。
+    favs: Vec<String>,
+    /// 最近访问过的目录，新的在前，最多 RECENT_MAX 条。
+    recents: Vec<String>,
     home: String,
     /// 这一次换目录别动树的滚动位置：树里点出来的导航要让那一行待在原地。
     tree_noscroll: bool,
@@ -2976,6 +3006,25 @@ fn app() -> &'static Mutex<App> {
             err: 0,
             tree: Vec::new(),
             tsel: String::new(),
+            tsel_row: usize::MAX,
+            favs: ui_str("favs")
+                .map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            recents: ui_str("recents")
+                .map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
             home: user_home().unwrap_or_else(|| "C:\\".into()),
             tree_noscroll: false,
             tree_drag: None,
@@ -4042,17 +4091,23 @@ impl App {
     /// 都不在其列。右键菜单和慢两连击共用这一条，口径不会各说一套。
     fn tree_editable(&self, path: &str) -> bool {
         let pt = path.trim_end_matches('\\');
-        pt != "此电脑" && !pt.eq_ignore_ascii_case(self.home.trim_end_matches('\\')) && pt.len() > 3
+        !tree_virtual(pt)
+            && !net_is_server(pt)
+            && !pt.eq_ignore_ascii_case(self.home.trim_end_matches('\\'))
+            && pt.len() > 3
     }
 
     /// 键盘焦点在树上时，文件命令（F2/Del/复制/剪切/属性/转到文件）认的是这一行。
     /// 盘根保留结尾反斜杠，其余摘掉，和右键落点同一个口径。
     /// “此电脑”没有文件层面的落点，返回 None——调用方按“什么都不做”处理。
     fn tree_focus_dir(&self) -> Option<String> {
-        if !self.tree_kb || self.tsel == "此电脑" {
+        if !self.tree_kb || tree_virtual(&self.tsel) {
             return None;
         }
         let p = self.tsel.as_str();
+        if net_is_server(p) {
+            return None;
+        }
         Some(if p.len() > 3 {
             p.trim_end_matches('\\').to_string()
         } else {
@@ -4399,6 +4454,11 @@ impl App {
         self.view_title = d.clone();
         self.end_rebuild();
         self.entries = scan::list(&d, self.mode.all_files());
+        // 网络位置一个条目都没列出来，再探一次到底是空还是打不开：打不开多半是
+        // 共享离线或这台机器要凭据，状态栏说一句，别让人对着一片空白猜。
+        if self.entries.is_empty() && d.starts_with("\\\\") && std::fs::read_dir(&d).is_err() {
+            self.msg = "打不开这个网络位置：共享可能离线，或需要凭据".to_string();
+        }
         self.ren_arm = None;
         // 第一格永远是"回到上一级"那个文件夹条目；盘根没有上级就不放。
         self.has_up = false;
@@ -4456,6 +4516,7 @@ impl App {
         self.hit0 = cache::hits();
         self.restart_pool();
         self.sync_tree();
+        self.remember_recent(&d);
         let title = format!("Xsee · 浏览 — {}", self.dir.display());
         unsafe { queue_title(hwnd, title) };
         if push {
@@ -5988,11 +6049,6 @@ fn fnv64(b: &[u8]) -> u64 {
 unsafe fn text_w_raw(hdc: HDC, s: &str, font: HFONT) -> i32 {
     // 空串交给统一层量出 0，这里仍留 8 的下限（原来的行为：空字也占一格）
     ui::paint_gdi::measure(hdc, s, font).0.max(8)
-}
-
-/// 单行文字的宽和高（排出来占多少像素，含字身）。
-unsafe fn text_sz(hdc: HDC, s: &str, font: HFONT) -> (i32, i32) {
-    ui::paint_gdi::measure(hdc, s, font)
 }
 
 unsafe fn dib(hdc: HDC, dst: &RECT, src: &Img) {
@@ -9283,6 +9339,7 @@ fn ctx_menu_rows(a: &App, s: &Theme, items: &[MenuItem]) -> Vec<ui::menu::Row<'s
             M_FILT_NONIMG => a.filt_nonimg,
             M_FILT_CAT => a.filt_cat,
             M_V_ZOOMLOCK => xsee_host::viewer::zoom_locked(),
+            M_HIDE_EMPTY => hide_empty_dirs(),
             // 画布模式是开关，勾就按那根线在不在
             M_REF => xsee_host::line::is_on(),
             _ => it.check,
@@ -14466,10 +14523,11 @@ unsafe fn tree_toggle_keep(hwnd: HWND, row: usize, y_off: i32) {
     let mut g = app_lock();
     let mut before = Vec::new();
     flat_tree(&g.tree, 0, &mut before);
-    let Some((_, path, _, _)) = before.get(row).cloned() else {
+    let Some((_, path, _, _, _)) = before.get(row).cloned() else {
         return;
     };
     g.tsel = path;
+    g.tsel_row = row;
     let mut seq = 0;
     toggle_at(&mut g.tree, row, &mut seq);
     let mut rows = Vec::new();
@@ -14489,7 +14547,7 @@ unsafe fn tree_toggle_keep(hwnd: HWND, row: usize, y_off: i32) {
 
 /// 树里当前该点亮哪一行：先找完全相同的路径，找不到就沿路径往上找最近的上级行。
 /// 键盘接管时也按这个起点走，不这么做的话光标会从顶上那一行突然起跳。
-fn tree_row(rows: &[(usize, String, bool, String)], tsel: &str) -> usize {
+fn tree_row(rows: &[(usize, String, bool, String, Option<usize>)], tsel: &str) -> usize {
     let t = tsel.trim_end_matches('\\');
     let mut anchor = usize::MAX;
     for (i, row) in rows.iter().enumerate() {
@@ -14604,7 +14662,8 @@ unsafe fn tree_key(hwnd: HWND, vk: u32) {
     if go {
         let path = rows[to].1.clone();
         g.tsel = path.clone();
-        if path != "此电脑" {
+        g.tsel_row = to;
+        if !tree_virtual(&path) {
             // 单击切目录时就是这么做的：不替用户展开链子，行停在原地。
             g.tree_noscroll = true;
             g.goto(&path, hwnd, true);
@@ -15107,23 +15166,42 @@ unsafe fn paint_tree(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
     let sbx = sb.as_ref().map(|(t, _, _)| t.left).unwrap_or(i32::MAX);
     let t = a.tsel.trim_end_matches('\\');
     let mut anchor = usize::MAX;
-    for (i, row) in rows.iter().enumerate() {
-        let q = row.1.trim_end_matches('\\');
-        if q.eq_ignore_ascii_case(t) {
-            anchor = i;
-            break;
+    // 先认人实际点中的那一行：同一目录在收藏夹/最近访问和主位置各有一份，
+    // 只按路径找会把两行一起点亮。行号随树展开/收起变了就按路径重找。
+    if a.tsel_row < rows.len()
+        && rows[a.tsel_row]
+            .1
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(t)
+    {
+        anchor = a.tsel_row;
+    }
+    if anchor == usize::MAX {
+        // 完全同路径有多行时取最浅的一行（主位置优先，而不是收藏/最近里的副本）。
+        let mut parent = usize::MAX;
+        for (i, row) in rows.iter().enumerate() {
+            let q = row.1.trim_end_matches('\\');
+            if q.eq_ignore_ascii_case(t) {
+                if anchor == usize::MAX || row.0 < rows[anchor].0 {
+                    anchor = i;
+                }
+            } else if t.len() > q.len()
+                && t.get(..q.len())
+                    .is_some_and(|pre| pre.eq_ignore_ascii_case(q))
+                && t.get(q.len()..).is_some_and(|rest| rest.starts_with('\\'))
+            {
+                // 没有完全相同的行时，停在最近的上级行。
+                parent = i;
+            }
         }
-        if t.len() > q.len()
-            && t.get(..q.len())
-                .is_some_and(|pre| pre.eq_ignore_ascii_case(q))
-            && t.get(q.len()..).is_some_and(|rest| rest.starts_with('\\'))
-        {
-            anchor = i;
+        if anchor == usize::MAX {
+            anchor = parent;
         }
     }
+    a.tsel_row = anchor;
     let isz = Tokens::new(k).icon_fit(rh);
     for i in first..last.min(rows.len()) {
-        let (d, path, _open, name) = &rows[i];
+        let (d, path, _open, name, _pics) = &rows[i];
         let y = top + i as i32 * rh - a.tscroll;
         if y >= g.bottom {
             break;
@@ -15134,8 +15212,7 @@ unsafe fn paint_tree(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             right: g.right,
             bottom: y + rh,
         };
-        let on =
-            i == anchor || (!t.is_empty() && path.trim_end_matches('\\').eq_ignore_ascii_case(t));
+        let on = i == anchor;
         let hot = over(&full, a.pt.0, a.pt.1) && a.pt.0 < sbx;
         let hlrow = matches!(a.drop_hl, Some(Hl::Tree(j)) if j == i);
         // 稿子每行左右各让 9（内衬 8 + 边 1），行高正好 26
@@ -15169,8 +15246,14 @@ unsafe fn paint_tree(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
             fill(hdc, &rail, theme::darken(s.skin.acc, 0.30));
         }
         let is_home = path == &a.home;
-        let kind = if path == "此电脑" || is_home {
+        // 网络这一行和「桌面」「此电脑」用同一枚图标（他 2026-11-28 定），
+        // 不再单独画地球那一支。
+        let kind = if path == "此电脑" || path == NET_ROOT || is_home || net_is_server(path) {
             Ik::Pc
+        } else if path == FAV_ROOT {
+            Ik::Star
+        } else if path == RECENT_ROOT {
+            Ik::Clock
         } else if path.len() == 3 && path.ends_with(":\\") {
             Ik::Drive
         } else {
@@ -15194,10 +15277,12 @@ unsafe fn paint_tree(hdc: HDC, a: &mut App, z: &Zones, s: &Theme) {
         // 与文件列表/网格卡片同一枚实心文件夹图标（他 2026-11-09 要统一），不再走左栏那支线稿；
         // 图标的透明边按树本体那一层所铺的实色混，实底/玻璃两档都跟着各自的本体走。
         icon(hdc, kind, ix, y + (rh - isz) / 2, isz, ic, pane.tint);
+        let sbw = sb.as_ref().map(|(_, _, w)| *w).unwrap_or(0);
+        // 本层图片数：有图才在行尾给个数字（0 不显示，中间目录不挂一串零）。
         let nr = RECT {
             left: ix + isz + px(7.0),
             top: y,
-            right: g.right - px(9.0) - sb.as_ref().map(|(_, _, w)| *w).unwrap_or(0),
+            right: g.right - px(9.0) - sbw,
             bottom: y + rh,
         };
         txt(
@@ -17931,9 +18016,14 @@ fn tree_n(nodes: &[Node]) -> usize {
     n
 }
 
-fn flat_tree(nodes: &[Node], depth: usize, out: &mut Vec<(usize, String, bool, String)>) {
+/// 展开成可见行：深度、路径、是否展开、显示名、本层图片数（没数过是 None）。
+fn flat_tree(
+    nodes: &[Node],
+    depth: usize,
+    out: &mut Vec<(usize, String, bool, String, Option<usize>)>,
+) {
     for n in nodes {
-        out.push((depth, n.path.clone(), n.open, n.name.clone()));
+        out.push((depth, n.path.clone(), n.open, n.name.clone(), n.pics));
         if n.open {
             flat_tree(&n.kids, depth + 1, out);
         }
@@ -17949,7 +18039,7 @@ fn tree_reload(nodes: &mut Vec<Node>, path: &str) {
     }
     for n in nodes.iter_mut() {
         if n.path.trim_end_matches('\\').eq_ignore_ascii_case(want) {
-            n.kids = sub_dirs(&n.path);
+            n.kids = node_kids(&n.path);
             n.loaded = true;
             return;
         }
@@ -17957,31 +18047,403 @@ fn tree_reload(nodes: &mut Vec<Node>, path: &str) {
     }
 }
 
+/// 目录这一层。常态不做任何统计，展开树不额外读盘；
+/// 只有打开「隐藏无图片的空文件夹」时才逐个看一遍子目录。
 fn sub_dirs(path: &str) -> Vec<Node> {
+    let hide_empty = hide_empty_dirs();
     scan::list(path, false)
         .iter()
         .filter(|e| e.is_dir)
-        .map(|e| Node {
-            path: format!("{}\\", e.path),
-            name: stem(&e.path).to_string(),
+        .filter_map(|e| {
+            let p = format!("{}\\", e.path);
+            // 只有打开“隐藏无图片的空文件夹”时才逐个子目录看一遍；常态不读盘。
+            if hide_empty && !p.starts_with("\\\\") {
+                let all = scan::list(&p, false);
+                let pics = all.iter().filter(|x| !x.is_dir).count();
+                if pics == 0 && !all.iter().any(|x| x.is_dir) {
+                    return None;
+                }
+            }
+            Some(Node {
+                path: p,
+                name: stem(&e.path).to_string(),
+                open: false,
+                loaded: false,
+                kids: Vec::new(),
+                pics: None,
+            })
+        })
+        .collect()
+}
+
+/// 只显示含有图片的文件夹（树右键那个开关）。空文件夹也一并藏掉。
+/// 2 = 还没从注册表读，0/1 = 已读的开关值。
+static HIDE_EMPTY: AtomicU8 = AtomicU8::new(2);
+
+fn hide_empty_dirs() -> bool {
+    match HIDE_EMPTY.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = ui_flag("hide_empty", false);
+            HIDE_EMPTY.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+fn set_hide_empty(on: bool) {
+    HIDE_EMPTY.store(on as u8, Ordering::Relaxed);
+    unsafe { ui_put_num("hide_empty", on as u32) }
+}
+
+/// 左树「收藏夹」「最近访问」两个虚拟根。
+const FAV_ROOT: &str = "收藏夹";
+const RECENT_ROOT: &str = "最近访问";
+
+/// 树上的虚拟根：没有文件层面落点，不能改名/删除/拖入，点击只选中。
+fn tree_virtual(path: &str) -> bool {
+    path == "此电脑" || path == NET_ROOT || path == FAV_ROOT || path == RECENT_ROOT
+}
+
+/// 把一条真实目录变成树节点（收藏夹/最近访问共用）：统一补尾斜杠，盘根不动。
+fn dir_node(path: &str) -> Node {
+    let t = path.trim_end_matches('\\');
+    let p = if t.len() == 2 && t.ends_with(':') {
+        format!("{t}\\")
+    } else {
+        t.to_string()
+    };
+    Node {
+        name: if t.len() == 2 && t.ends_with(':') {
+            vol_name(&p)
+        } else if desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(t)) {
+            // 桌面目录在收藏夹/最近访问里也叫「桌面」，别冒出英文 Desktop。
+            "桌面".to_string()
+        } else {
+            stem(t).to_string()
+        },
+        path: p,
+        open: false,
+        loaded: false,
+        kids: Vec::new(),
+        pics: None,
+    }
+}
+
+/// 左树「网络」那一支的根。它不是真实目录，只作容器，因此不能拿去做
+/// `read_dir`/改名/删除，点击时也只看不导航。
+const NET_ROOT: &str = "网络";
+
+/// NETRESOURCEW 的镜像。mpr 枚举回来的一整块缓冲直接按这个结构数组解释。
+#[repr(C)]
+struct NetResourceW {
+    scope: u32,
+    kind: u32,
+    display: u32,
+    usage: u32,
+    local: *mut u16,
+    remote: *mut u16,
+    comment: *mut u16,
+    provider: *mut u16,
+}
+
+// windows crate 的 WNet 绑定要另开 Win32_NetworkManagement_WNet 特性，为一个枚举
+// 多开一整块绑定不划算，这里直接接 mpr.dll。
+#[link(name = "mpr")]
+unsafe extern "system" {
+    fn WNetOpenEnumW(
+        scope: u32,
+        kind: u32,
+        usage: u32,
+        net: *const NetResourceW,
+        out: *mut *mut core::ffi::c_void,
+    ) -> u32;
+    fn WNetEnumResourceW(
+        h: *mut core::ffi::c_void,
+        count: *mut u32,
+        buf: *mut core::ffi::c_void,
+        size: *mut u32,
+    ) -> u32;
+    fn WNetCloseEnum(h: *mut core::ffi::c_void) -> u32;
+    fn WNetAddConnection2W(
+        net: *const NetResourceW,
+        password: PCWSTR,
+        username: PCWSTR,
+        flags: u32,
+    ) -> u32;
+}
+
+const RESOURCE_GLOBALNET: u32 = 0x0000_0002;
+const RESOURCETYPE_ANY: u32 = 0x0000_0000;
+const RESOURCETYPE_DISK: u32 = 0x0000_0001;
+const RESOURCEUSAGE_CONTAINER: u32 = 0x0000_0002;
+const ERROR_MORE_DATA: u32 = 234;
+const RESOURCEDISPLAYTYPE_SERVER: u32 = 3;
+const RESOURCEDISPLAYTYPE_SHARE: u32 = 4;
+/// provider → 域/工作组 → 计算机，正常三层；留几层余量兜住异常网络。
+const NET_MAX_DEPTH: usize = 6;
+
+unsafe fn net_wide(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut n = 0;
+    while unsafe { *p.add(n) } != 0 {
+        n += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+}
+
+/// 枚举 `net` 下一层，返回（远程名、显示类型、usage）。`net` 为 None 时从
+/// 「整个网络」根开始。返回空表就是这一层打不开或网络发现没开。
+fn net_children(net: Option<&NetResourceW>) -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    let mut h: *mut core::ffi::c_void = std::ptr::null_mut();
+    // lpNetResource 非空时这三个过滤参数被系统忽略；顶层传 ANY 才不会漏掉
+    // 类型标得不一样的 provider（有的网络只挂打印机也会占一层）。
+    let rc = unsafe {
+        WNetOpenEnumW(
+            RESOURCE_GLOBALNET,
+            RESOURCETYPE_ANY,
+            0,
+            net.map_or(std::ptr::null(), |n| n as *const _),
+            &mut h,
+        )
+    };
+    if rc != 0 || h.is_null() {
+        return out;
+    }
+    // 缓冲按 usize 开：WNetEnumResourceW 往里填的是 NETRESOURCEW 数组，
+    // 这样拿到的地址天然 8 字节对齐。
+    let mut buf = vec![0usize; 4096 * 4];
+    loop {
+        let mut count = 1024u32;
+        let mut size = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        let rc = unsafe {
+            WNetEnumResourceW(h, &mut count, buf.as_mut_ptr() as *mut _, &mut size)
+        };
+        if rc != 0 && rc != ERROR_MORE_DATA {
+            break;
+        }
+        let items = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr() as *const NetResourceW, count as usize)
+        };
+        for it in items {
+            let remote = unsafe { net_wide(it.remote) };
+            if !remote.is_empty() {
+                out.push((remote, it.display, it.usage));
+            }
+        }
+        if rc != ERROR_MORE_DATA {
+            break;
+        }
+    }
+    unsafe {
+        let _ = WNetCloseEnum(h);
+    }
+    out
+}
+
+/// 沿容器层层钻到计算机。provider/域这些中间层不直接进树，
+/// 资源管理器在「网络」下看到的也就是计算机那一层。
+fn net_walk(remote: &str, display: u32, usage: u32, depth: usize, out: &mut Vec<String>) {
+    if display == RESOURCEDISPLAYTYPE_SERVER {
+        out.push(remote.to_string());
+        return;
+    }
+    if depth >= NET_MAX_DEPTH {
+        return;
+    }
+    // provider 这一层的 usage 各家给得不一致，第一层无条件往下钻。
+    if depth > 0 && usage & RESOURCEUSAGE_CONTAINER == 0 {
+        return;
+    }
+    let mut wide: Vec<u16> = remote.encode_utf16().chain(std::iter::once(0)).collect();
+    let nr = NetResourceW {
+        scope: RESOURCE_GLOBALNET,
+        kind: RESOURCETYPE_DISK,
+        display,
+        usage,
+        local: std::ptr::null_mut(),
+        remote: wide.as_mut_ptr(),
+        comment: std::ptr::null_mut(),
+        provider: std::ptr::null_mut(),
+    };
+    for (child, cdisplay, cusage) in net_children(Some(&nr)) {
+        net_walk(&child, cdisplay, cusage, depth + 1, out);
+    }
+}
+
+/// 网络里的计算机（`\\服务器`），按名排序去重。
+fn net_servers() -> Vec<String> {
+    let mut out = Vec::new();
+    for (remote, display, usage) in net_children(None) {
+        net_walk(&remote, display, usage, 0, &mut out);
+    }
+    out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    out
+}
+
+/// `\\服务器` 这一层，但不包括下面的共享或目录。
+fn net_is_server(path: &str) -> bool {
+    let t = path.trim_end_matches('\\');
+    t.starts_with("\\\\") && t.len() > 2 && !t[2..].contains('\\')
+}
+
+/// 「网络」根的子节点：一台台计算机。
+fn net_nodes() -> Vec<Node> {
+    net_servers()
+        .into_iter()
+        .map(|remote| Node {
+            name: remote.trim_start_matches('\\').to_string(),
+            path: remote,
             open: false,
             loaded: false,
             kids: Vec::new(),
+            pics: None,
         })
         .collect()
+}
+
+/// 一台计算机的子节点：它的共享文件夹。
+fn net_shares(server: &str) -> Vec<Node> {
+    let mut wide: Vec<u16> = server.encode_utf16().chain(std::iter::once(0)).collect();
+    let nr = NetResourceW {
+        scope: RESOURCE_GLOBALNET,
+        kind: RESOURCETYPE_DISK,
+        display: RESOURCEDISPLAYTYPE_SERVER,
+        usage: RESOURCEUSAGE_CONTAINER,
+        local: std::ptr::null_mut(),
+        remote: wide.as_mut_ptr(),
+        comment: std::ptr::null_mut(),
+        provider: std::ptr::null_mut(),
+    };
+    net_children(Some(&nr))
+        .into_iter()
+        .filter(|(_, display, _)| *display == RESOURCEDISPLAYTYPE_SHARE)
+        .filter_map(|(remote, _, _)| {
+            let name = remote.rsplit('\\').next().unwrap_or("").to_string();
+            (!name.is_empty()).then_some(Node {
+                path: remote,
+                name,
+                open: false,
+                loaded: false,
+                kids: Vec::new(),
+                pics: None,
+            })
+        })
+        .collect()
+}
+
+/// 树节点的子项统一从这儿取：本地目录枚举盘，网络首层枚举计算机，
+/// 计算机层枚举共享，共享以下仍是普通目录。
+fn node_kids(path: &str) -> Vec<Node> {
+    if path == NET_ROOT {
+        net_nodes()
+    } else if net_is_server(path) {
+        net_shares(path)
+    } else {
+        sub_dirs(path)
+    }
+}
+
+/// 映射网络驱动器时要持久保存（下次登录还在）。
+const CONNECT_PERSIST: u32 = 0x0000_0001;
+
+/// 从 Z 往回找一个空闲盘符：Z 起更贴近资源管理器「映射网络驱动器」的习惯，
+/// 也不容易撞上 U 盘/光驱常用的靠前字母。
+fn net_free_letter() -> Option<char> {
+    let mask = unsafe { GetLogicalDrives() };
+    (b'D'..=b'Z')
+        .rev()
+        .find(|c| mask & (1 << (c - b'A')) == 0)
+        .map(|c| c as char)
+}
+
+fn net_err_text(rc: u32) -> &'static str {
+    match rc {
+        5 => "拒绝访问，可能需要用户名和密码",
+        53 => "找不到网络路径",
+        67 => "找不到共享名",
+        85 => "这个盘符已经被占用了",
+        1219 => "这台机器已经用别的凭据连过同一个服务器，先断开旧连接再试",
+        1326 => "用户名或密码不对",
+        _ => "系统没能建立这条连接",
+    }
+}
+
+/// 把共享映射成一个盘符。`letter` 为空就自动挑一个空闲的。
+fn net_map_drive(remote: &str, letter: Option<char>) -> Result<String, String> {
+    let remote = remote.trim().trim_end_matches('\\');
+    let parts: Vec<&str> = remote.trim_start_matches('\\').split('\\').collect();
+    if !remote.starts_with("\\\\") || parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty()
+    {
+        return Err("共享路径要写成 \\\\服务器\\共享".to_string());
+    }
+    let letter = letter
+        .or_else(net_free_letter)
+        .ok_or_else(|| "没有空闲盘符可用".to_string())?;
+    let local = format!("{letter}:");
+    let mut remote_w: Vec<u16> = remote.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut local_w: Vec<u16> = local.encode_utf16().chain(std::iter::once(0)).collect();
+    let nr = NetResourceW {
+        scope: RESOURCE_GLOBALNET,
+        kind: RESOURCETYPE_DISK,
+        display: 0,
+        usage: 0,
+        local: local_w.as_mut_ptr(),
+        remote: remote_w.as_mut_ptr(),
+        comment: std::ptr::null_mut(),
+        provider: std::ptr::null_mut(),
+    };
+    let rc = unsafe { WNetAddConnection2W(&nr, PCWSTR::null(), PCWSTR::null(), CONNECT_PERSIST) };
+    if rc != 0 {
+        return Err(format!("连接失败（错误码 {rc}）：{}", net_err_text(rc)));
+    }
+    Ok(local)
+}
+
+/// 「连接」按钮和回车共用：读框里的共享路径，映射成功后把「此电脑」的盘符重列一遍。
+unsafe fn net_map_confirm(hwnd: HWND) {
+    let text = {
+        let g = app_lock();
+        g.dlg_edit.map(|ed| edit_text(ed)).unwrap_or_default()
+    };
+    match net_map_drive(&text, None) {
+        Ok(letter) => {
+            {
+                let mut g = app_lock();
+                if let Some(pc) = g.tree.iter_mut().find(|n| n.path == "此电脑") {
+                    pc.kids = drive_nodes();
+                    pc.loaded = true;
+                    pc.open = true;
+                }
+                g.msg = format!("已连接 {letter}");
+            }
+            close_dlg(hwnd);
+            toast_show(hwnd, format!("已连接 {letter}"));
+        }
+        Err(e) => {
+            app_lock().msg = e;
+            refresh(hwnd);
+        }
+    }
 }
 
 /// 系统那边「显示隐藏的项目」改了：树上已经展开、懒加载过的层要按新口径重列，
 /// 不然旧的隐藏节点会一直挂在树上。没展开的层把加载标记清掉，下次展开自己会重列。
 fn tree_rescan(nodes: &mut [Node]) {
     for n in nodes.iter_mut() {
-        // 「此电脑」那一层是盘符，不是目录枚举出来的，不能拿它去 sub_dirs。
-        if n.path == "此电脑" {
+        // 「此电脑」那一层是盘符、「网络」那一层是计算机，都不是目录枚举出来的，
+        // 不能拿它们去 sub_dirs。
+        if tree_virtual(n.path.as_str()) {
             tree_rescan(&mut n.kids);
             continue;
         }
         if n.open {
-            n.kids = sub_dirs(&n.path);
+            n.kids = node_kids(&n.path);
             n.loaded = true;
             tree_rescan(&mut n.kids);
         } else {
@@ -17996,7 +18458,7 @@ fn toggle_at(v: &mut Vec<Node>, want: usize, seq: &mut usize) -> bool {
     for n in v.iter_mut() {
         if *seq == want {
             if !n.loaded {
-                n.kids = sub_dirs(&n.path);
+                n.kids = node_kids(&n.path);
                 n.loaded = true;
             }
             n.open = !n.open;
@@ -18039,7 +18501,41 @@ fn vol_name(root: &str) -> String {
     }
 }
 
-fn build_roots() -> Vec<Node> {
+/// 「收藏夹」根：列表来自注册表里存的那几条，路径失效的直接不显示。
+fn fav_root_node(favs: &[String]) -> Node {
+    let kids: Vec<Node> = favs
+        .iter()
+        .filter(|p| Path::new(p).is_dir())
+        .map(|p| dir_node(p))
+        .collect();
+    Node {
+        name: FAV_ROOT.into(),
+        path: FAV_ROOT.into(),
+        open: false,
+        loaded: true,
+        kids,
+        pics: None,
+    }
+}
+
+/// 「最近访问」根：最近去过的真实目录，失效的同样不显示。
+fn recent_root_node(recents: &[String]) -> Node {
+    let kids: Vec<Node> = recents
+        .iter()
+        .filter(|p| Path::new(p).is_dir())
+        .map(|p| dir_node(p))
+        .collect();
+    Node {
+        name: RECENT_ROOT.into(),
+        path: RECENT_ROOT.into(),
+        open: false,
+        loaded: true,
+        kids,
+        pics: None,
+    }
+}
+
+fn drive_nodes() -> Vec<Node> {
     let mut drives = Vec::new();
     // 一次拿盘符位掩码，别对 C..Z 逐个 Path::exists()：盘不在位掩码里就不碰它。
     // 逐个探的时候，一个断掉的映射盘/网络盘会让每次探测都等重定向器超时，
@@ -18056,17 +18552,29 @@ fn build_roots() -> Vec<Node> {
             open: false,
             loaded: false,
             kids: Vec::new(),
+            pics: None,
         });
     }
+    drives
+}
+
+fn build_roots(favs: &[String], recents: &[String]) -> Vec<Node> {
+    // 收藏夹总占一行（空的也留着，右键「添加到收藏夹」之后才看得见去处）；
+    // 最近访问为空时不占地方。
+    let mut roots = vec![fav_root_node(favs)];
+    if !recents.is_empty() {
+        roots.push(recent_root_node(recents));
+    }
     // 桌面放在第一项并直接展开，桌面上的文件夹一眼就能点到
-    let mut roots = Vec::new();
     if let Some(desktop) = desktop_dir() {
+        let kids = sub_dirs(&desktop);
         roots.push(Node {
             name: "桌面".into(),
             path: format!("{desktop}\\"),
             open: true,
             loaded: true,
-            kids: sub_dirs(&desktop),
+            kids,
+            pics: None,
         });
     }
     roots.push(Node {
@@ -18074,7 +18582,17 @@ fn build_roots() -> Vec<Node> {
         path: "此电脑".into(),
         open: true,
         loaded: true,
-        kids: drives,
+        kids: drive_nodes(),
+        pics: None,
+    });
+    // 网络位置：进来是懒加载的，展开那一刻才去枚举，启动不受网络发现快慢拖累。
+    roots.push(Node {
+        name: NET_ROOT.into(),
+        path: NET_ROOT.into(),
+        open: false,
+        loaded: false,
+        kids: Vec::new(),
+        pics: None,
     });
     roots
 }
@@ -18117,7 +18635,6 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
     let (w, h) = match kind {
         DlgKind::Convert => (640.0, 540.0),
         DlgKind::FmtOpt => (560.0, 480.0),
-        DlgKind::Search => (460.0, 250.0),
         DlgKind::Slide => (420.0, 210.0),
         DlgKind::BatchRename => (660.0, 500.0),
         DlgKind::NewCat => (420.0, 170.0),
@@ -18131,6 +18648,8 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
         // rect.bottom 自己往下走，不用另调。
         DlgKind::ThumbDb => (720.0, 680.0),
         DlgKind::ScanRule => (560.0, 252.0),
+        // 一行说明 + 一条路径输入 + 底栏两颗按钮。
+        DlgKind::NetMap => (520.0, 200.0),
         // 这一页装得下四块：库管理、检索条件、结果表、双预览，宽度按最长那批路径给的。
         // 页高按缩放算：底下那两块预览是缩略图那一档的原始像素（1:1），缩放越小它占的
         // 逻辑高度越大，写死一个数在 100% 下就会把预览切掉半截。
@@ -18162,7 +18681,6 @@ fn dlg_title(kind: DlgKind, ask: &str) -> &str {
     match kind {
         DlgKind::Convert => "格式转换",
         DlgKind::FmtOpt => "格式设置",
-        DlgKind::Search => "查找图像",
         DlgKind::Slide => "幻灯显示",
         DlgKind::BatchRename => "批量重命名",
         DlgKind::NewCat => "新建类别",
@@ -18171,6 +18689,7 @@ fn dlg_title(kind: DlgKind, ask: &str) -> &str {
         DlgKind::CatDb => "分类数据库",
         DlgKind::ThumbDb => "缩略图数据库",
         DlgKind::ScanRule => "扫描排除规则",
+        DlgKind::NetMap => "连接网络驱动器",
         DlgKind::SimSearch => "以图搜图",
         DlgKind::Assoc => "文件关联",
         DlgKind::Color => "色彩管理",
@@ -18200,10 +18719,10 @@ fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
     let (y, h, right_inset) = match kind {
         DlgKind::Convert => (338.0, theme::visual().ctrl_h() as f64, 162.0),
         DlgKind::BatchRename => (64.0, 28.0, 16.0),
-        DlgKind::Search => (72.0, 28.0, 16.0),
         DlgKind::Slide => (72.0, 28.0, 16.0),
         DlgKind::NewCat => (72.0, 28.0, 16.0),
         DlgKind::RenameCat => (72.0, 28.0, 16.0),
+        DlgKind::NetMap => (86.0, 28.0, 16.0),
         // 皮肤设置窗已在上面单独处理（输入框走正页那条基线）。
         DlgKind::FmtOpt
         | DlgKind::Skin
@@ -20321,114 +20840,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 true,
             );
         }
-        DlgKind::Search => {
-            txt(
-                hdc,
-                &lab(44.0),
-                "名称包含(&N):",
-                s.skin.ink,
-                a.font,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            if let Some(e) = ed {
-                ui::field::paint(
-                    hdc,
-                    &Tokens::new(k),
-                    &s.skin,
-                    &e,
-                    &ui::control::State::default(),
-                );
-            }
-            let sc = RECT {
-                left: lx,
-                top: rect.top + (112.0 * k) as i32,
-                right: rect.right - (16.0 * k) as i32,
-                bottom: rect.top + (132.0 * k) as i32,
-            };
-            let sd = RECT {
-                left: lx,
-                top: rect.top + (136.0 * k) as i32,
-                right: rect.right - (16.0 * k) as i32,
-                bottom: rect.top + (156.0 * k) as i32,
-            };
-            dlg_check(
-                hdc,
-                a,
-                s,
-                sc,
-                D_SCOPE_CUR,
-                "当前文件夹（含子文件夹）",
-                !scope_db,
-            );
-            dlg_check(
-                hdc,
-                a,
-                s,
-                sd,
-                D_SCOPE_DB,
-                "全数据库（存过缩略图的全部图）",
-                scope_db,
-            );
-            let hint = RECT {
-                left: lx,
-                top: rect.top + (166.0 * k) as i32,
-                right: rect.right - (16.0 * k) as i32,
-                bottom: rect.top + (184.0 * k) as i32,
-            };
-            txt(
-                hdc,
-                &hint,
-                "搜索结果每页 120 张，用主窗口提示条翻页。",
-                s.skin.text(TextRole::Secondary),
-                a.font_sm,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            let bh = Tokens::new(k).ctrl_h();
-            let by = rect.bottom - (16.0 * k) as i32 - bh;
-            let bw = (82.0 * k) as i32;
-            dlg_button(
-                hdc,
-                a,
-                s,
-                RECT {
-                    left: rect.right - (16.0 * k) as i32 - bw * 3 - (16.0 * k) as i32,
-                    top: by,
-                    right: rect.right - (16.0 * k) as i32 - bw * 2 - (16.0 * k) as i32,
-                    bottom: by + bh,
-                },
-                D_START,
-                "开始查找",
-                true,
-            );
-            dlg_button(
-                hdc,
-                a,
-                s,
-                RECT {
-                    left: rect.right - (16.0 * k) as i32 - bw * 2 - (8.0 * k) as i32,
-                    top: by,
-                    right: rect.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32,
-                    bottom: by + bh,
-                },
-                D_CLEAR,
-                "清除",
-                true,
-            );
-            dlg_button(
-                hdc,
-                a,
-                s,
-                RECT {
-                    left: rect.right - (16.0 * k) as i32 - bw,
-                    top: by,
-                    right: rect.right - (16.0 * k) as i32,
-                    bottom: by + bh,
-                },
-                D_SHUT,
-                "关闭",
-                true,
-            );
-        }
+        // 旧「查找图像」对话框整支已移除（无入口，2026-11-28）。
         DlgKind::NewCat | DlgKind::RenameCat | DlgKind::Slide => {
             txt(
                 hdc,
@@ -22141,6 +22553,53 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 true,
             );
         }
+        DlgKind::NetMap => {
+            txt(
+                hdc,
+                &lab(38.0),
+                "共享路径",
+                s.skin.ink,
+                a.font_b,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            txt(
+                hdc,
+                &RECT {
+                    left: lx,
+                    top: rect.top + (62.0 * k) as i32,
+                    right: rect.right - (16.0 * k) as i32,
+                    bottom: rect.top + (84.0 * k) as i32,
+                },
+                "输入共享路径（如 \\\\NAS\\照片），连接时自动分配一个空闲盘符。",
+                s.skin.text(TextRole::Secondary),
+                a.font_sm,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
+            if let Some(r) = ed {
+                let ftk = Tokens::new(k);
+                let fidle = ui::control::State::default();
+                ui::field::paint(hdc, &ftk, &s.skin, &r, &fidle);
+            }
+            let bh = Tokens::new(k).ctrl_h();
+            let by = rect.bottom - (16.0 * k) as i32 - bh;
+            let bw = (90.0 * k) as i32;
+            let gap = (8.0 * k) as i32;
+            let br = rect.right - (16.0 * k) as i32;
+            let ok = RECT {
+                left: br - bw,
+                top: by,
+                right: br,
+                bottom: by + bh,
+            };
+            let cancel = RECT {
+                left: br - bw - gap - bw,
+                top: by,
+                right: br - bw - gap,
+                bottom: by + bh,
+            };
+            dlg_button(hdc, a, s, ok, D_NETMAP_OK, "连接", true);
+            dlg_button(hdc, a, s, cancel, D_CANCEL, "取消", true);
+        }
         DlgKind::ScanRule => {
             // 选中那条扫描根的排除规则。两个输入框是原生控件，字在框里自己长，
             // 这里只管说明、摆位和底下那排按钮。
@@ -23561,7 +24020,6 @@ unsafe fn create_dlg_edit(hwnd: HWND, kind: DlgKind) {
         };
         let text = match kind {
             DlgKind::Convert => g.conv_out.clone(),
-            DlgKind::Search => g.search_kw.clone(),
             DlgKind::Slide => d.slide_secs.to_string(),
             DlgKind::BatchRename => rn_default_tpl(&g),
             DlgKind::RenameCat => g
@@ -23570,6 +24028,16 @@ unsafe fn create_dlg_edit(hwnd: HWND, kind: DlgKind) {
                 .map(|c| c.name(g.org_sel))
                 .unwrap_or_default(),
             DlgKind::Skin => format!("{} 副本", g.skin),
+            // 从网上邻居那一行右键进来时，共享路径先替人填好。
+            DlgKind::NetMap => g
+                .ctx_dir
+                .clone()
+                .filter(|p| p.starts_with("\\\\"))
+                .or_else(|| {
+                    let t = g.tsel.trim_end_matches('\\');
+                    t.starts_with("\\\\").then(|| t.to_string())
+                })
+                .unwrap_or_default(),
             _ => String::new(),
         };
         // 原生输入框挂在对话框里，字体就该跟对话框那一块一致，不能拿"上一次画的是哪块"。
@@ -23855,10 +24323,10 @@ unsafe fn tree_row_rect(hwnd: HWND, want: &str) -> Option<RECT> {
         .unwrap_or(0);
     let isz = (15.0 * k).round() as i32;
     let want = want.trim_end_matches('\\');
-    let (pos, (d, _, _, _)) = rows
+    let (pos, (d, _, _, _, _)) = rows
         .iter()
         .enumerate()
-        .find(|(_, (_, p, _, _))| p.trim_end_matches('\\').eq_ignore_ascii_case(want))?;
+        .find(|(_, (_, p, _, _, _))| p.trim_end_matches('\\').eq_ignore_ascii_case(want))?;
     let y = head + pos as i32 * rh - tscroll;
     Some(RECT {
         left: z.tree.left
@@ -23960,7 +24428,6 @@ unsafe fn open_dlg(hwnd: HWND, kind: DlgKind) {
         // 查找这一扇默认就走全数据库（存过缩略图的全部图），要只搜当前文件夹再自己勾回去。
         let scope_db = match kind {
             DlgKind::FmtOpt => false,
-            DlgKind::Search => true,
             _ => g.cat.is_some(),
         };
         g.dlg = Some(Dlg {
@@ -27460,16 +27927,7 @@ unsafe fn dlg_ok(hwnd: HWND) {
             }
             close_dlg(hwnd);
         }
-        DlgKind::Search => {
-            let kw = if let Some(ed) = ed {
-                edit_text(ed)
-            } else {
-                String::new()
-            };
-            app_lock().search_kw = kw.clone();
-            close_dlg(hwnd);
-            start_search(hwnd, kw, scope_db);
-        }
+
         DlgKind::Slide => {
             let secs = match ed {
                 Some(e) => edit_text(e).trim().parse::<u32>().ok(),
@@ -27488,6 +27946,8 @@ unsafe fn dlg_ok(hwnd: HWND) {
         }
         // 关联页回车等同按「应用」：勾完直接回车是最顺的一条路。
         DlgKind::Assoc => assoc_apply(hwnd),
+        // 网络驱动器：回车就是「连接」。
+        DlgKind::NetMap => net_map_confirm(hwnd),
         DlgKind::NewCat => {
             let name = if let Some(ed) = ed {
                 edit_text(ed).trim().to_string()
@@ -31618,6 +32078,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 });
             }
             D_SCAN_RULES => unsafe { open_rule_dlg(hwnd) },
+            D_NETMAP_OK => unsafe { net_map_confirm(hwnd) },
             D_RULE_SAVE => {
                 // 框里的字先读出来，保存进名单，规则同步给指纹关口，然后把库里
                 // 已入账、命中规则的指纹摘掉（后台跑，完事报数）。
@@ -32203,7 +32664,6 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                         sub_dy: (3.0 * k) as i32,
                         preview: false,
                         kind: PopKind::Bar,
-                        flush_left: false,
                     },
                 );
             }
@@ -32846,7 +33306,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             }
         }
         let k = ((y - head + tscroll) / rh).max(0) as usize;
-        let Some((d, path, _, _)) = rows.get(k).cloned() else {
+        let Some((d, path, _, _, _)) = rows.get(k).cloned() else {
             return;
         };
         let home = app_lock().home.clone();
@@ -32872,16 +33332,17 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
         {
             let mut g = app_lock();
             g.tree_kb = true;
-            if !dbl {
+            if !dbl && !tree_virtual(&path) {
                 // 记下起点：拖过阈值才把这一行当文件拖出去，普通单击不受影响
                 g.tree_seed = Some((x, y, path.clone()));
             }
-            if path == "此电脑" {
+            if tree_virtual(&path) {
                 if dbl {
                     drop(g);
                     tree_toggle_keep(hwnd, k, k as i32 * rh - tscroll);
                 } else {
                     g.tsel = path.clone();
+                    g.tsel_row = k;
                     drop(g);
                     refresh(hwnd);
                 }
@@ -32917,6 +33378,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             }
             // 单击只切当前目录，不展开树节点（sync_tree 看到 tree_noscroll 会跳过展开）
             g.tree_noscroll = true;
+            g.tsel_row = k;
             g.goto(&path, hwnd, true);
         }
         request_pv(hwnd);
@@ -33151,6 +33613,40 @@ impl App {
             }
             return;
         }
+        // 网络：\\服务器\共享\... 从「网络」那一支逐层展开。首层是计算机，
+        // 第二层是共享，再往下就是普通目录；枚举不到这台机器时就只选中、不展开。
+        if d.starts_with("\\\\") {
+            let Some(net) = self.tree.iter_mut().find(|n| n.path == NET_ROOT) else {
+                return;
+            };
+            net.open = true;
+            if !net.loaded {
+                net.kids = node_kids(NET_ROOT);
+                net.loaded = true;
+            }
+            let mut cur = String::new();
+            let mut nodes = &mut net.kids;
+            for part in d.split('\\').filter(|p| !p.is_empty()) {
+                cur = if cur.is_empty() {
+                    format!("\\\\{part}")
+                } else {
+                    format!("{cur}\\{part}")
+                };
+                let Some(n) = nodes
+                    .iter_mut()
+                    .find(|n| n.path.trim_end_matches('\\').eq_ignore_ascii_case(&cur))
+                else {
+                    break;
+                };
+                if !n.loaded {
+                    n.kids = node_kids(&n.path);
+                    n.loaded = true;
+                }
+                n.open = true;
+                nodes = &mut n.kids;
+            }
+            return;
+        }
         let drive = format!("{}\\", &d[..2]);
         let Some(pc) = self.tree.iter_mut().find(|n| n.name == "此电脑") else {
             return;
@@ -33183,7 +33679,104 @@ impl App {
             nodes = &mut n.kids;
         }
     }
+
+    /// 收藏变了：只把「收藏夹」那一支换掉，其余根和展开状态原样留着。
+    fn sync_fav_root(&mut self) {
+        let fav = fav_root_node(&self.favs);
+        match self.tree.iter_mut().find(|n| n.path == FAV_ROOT) {
+            Some(n) => {
+                let open = n.open;
+                *n = fav;
+                n.open = open;
+            }
+            None => self.tree.insert(0, fav),
+        }
+    }
+
+    /// 最近访问变了：那一支换一份，位置固定在收藏夹之后。
+    fn sync_recent_root(&mut self) {
+        if self.recents.is_empty() {
+            self.tree.retain(|n| n.path != RECENT_ROOT);
+            return;
+        }
+        let rec = recent_root_node(&self.recents);
+        if let Some(n) = self.tree.iter_mut().find(|n| n.path == RECENT_ROOT) {
+            let open = n.open;
+            *n = rec;
+            n.open = open;
+        } else {
+            let at = self
+                .tree
+                .iter()
+                .position(|n| n.path == FAV_ROOT)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            self.tree.insert(at, rec);
+        }
+    }
+
+    /// 收一条收藏。已经有同一目录、或是虚拟根/服务器根时不收，返回 false。
+    fn add_fav(&mut self, path: &str) -> bool {
+        let t = path.trim_end_matches('\\');
+        if t.len() < 2 || tree_virtual(t) || net_is_server(t) {
+            return false;
+        }
+        if self
+            .favs
+            .iter()
+            .any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(t))
+        {
+            return false;
+        }
+        self.favs.push(t.to_string());
+        save_path_list("favs", &self.favs);
+        self.sync_fav_root();
+        true
+    }
+
+    /// 从收藏夹摘掉一条；不在里面返回 false。
+    fn del_fav(&mut self, path: &str) -> bool {
+        let t = path.trim_end_matches('\\');
+        let before = self.favs.len();
+        self.favs
+            .retain(|p| !p.trim_end_matches('\\').eq_ignore_ascii_case(t));
+        if self.favs.len() == before {
+            return false;
+        }
+        save_path_list("favs", &self.favs);
+        self.sync_fav_root();
+        true
+    }
+
+    /// 记一条最近访问：新的在前，去重，最多 RECENT_MAX 条。刷新当前目录不重复写盘。
+    fn remember_recent(&mut self, dir: &str) {
+        let t = dir.trim_end_matches('\\');
+        if t.len() < 2 || tree_virtual(t) {
+            return;
+        }
+        if self
+            .recents
+            .first()
+            .is_some_and(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(t))
+        {
+            return;
+        }
+        self.recents
+            .retain(|p| !p.trim_end_matches('\\').eq_ignore_ascii_case(t));
+        self.recents.insert(0, t.to_string());
+        self.recents.truncate(RECENT_MAX);
+        save_path_list("recents", &self.recents);
+        self.sync_recent_root();
+    }
 }
+
+/// 收藏夹/最近访问各存一条 REG_SZ，条目之间换行分隔。
+fn save_path_list(name: &str, list: &[String]) {
+    unsafe { ui_put_str(name, &list.join("\n")) }
+}
+
+/// 最近访问最多记这么多条。
+const RECENT_MAX: usize = 12;
 
 /// Ctrl 组合键交给加速键表，不放在 key() 里：中文输入法激活时 WM_KEYDOWN 会被输入法吃掉，
 /// 而加速键在消息循环里判断，早于窗口过程，所以照常生效。
@@ -33649,7 +34242,8 @@ unsafe fn tree_type_ahead(hwnd: HWND, ch: u16) {
         {
             let path = rows[i].1.clone();
             g.tsel = path.clone();
-            if path != "此电脑" {
+            g.tsel_row = i;
+            if !tree_virtual(&path) {
                 g.tree_noscroll = true;
                 g.goto(&path, hwnd, true);
             }
@@ -34125,7 +34719,6 @@ unsafe fn open_bmenu(hwnd: HWND, btn: usize) {
             sub_dy: (3.0 * k) as i32,
             preview: true,
             kind: PopKind::Bar,
-            flush_left: false,
         },
     );
 }
@@ -34162,7 +34755,6 @@ unsafe fn open_top_menu(hwnd: HWND) {
             sub_dy: (3.0 * k) as i32,
             preview: false,
             kind: PopKind::MenuBar,
-            flush_left: false,
         },
     );
 }
@@ -34468,6 +35060,64 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 refresh(hwnd);
             }
         }
+        M_FAV_ADD | M_FAV_DEL => {
+            let d = {
+                let g = app_lock();
+                g.ctx_dir
+                    .clone()
+                    .or_else(|| g.tree_focus_dir())
+                    .or_else(|| Some(g.dir.display().to_string()))
+            };
+            let Some(d) = d else { return };
+            let add = id == M_FAV_ADD;
+            let ok = {
+                let mut g = app_lock();
+                if add {
+                    g.add_fav(&d)
+                } else {
+                    g.del_fav(&d)
+                }
+            };
+            let say = if ok {
+                if add {
+                    "已添加到收藏夹"
+                } else {
+                    "已从收藏夹移除"
+                }
+            } else if add {
+                "这个位置已经在收藏夹里了"
+            } else {
+                "这个位置不在收藏夹里"
+            };
+            app_lock().msg = say.to_string();
+            toast_show(hwnd, say.to_string());
+            refresh(hwnd);
+        }
+        M_HIDE_EMPTY => {
+            let on = !hide_empty_dirs();
+            set_hide_empty(on);
+            {
+                let mut g = app_lock();
+                // 折叠的层清掉加载标记，下次展开按新口径重列；已展开的当场重扫。
+                tree_rescan(&mut g.tree);
+                g.msg = if on {
+                    "已隐藏没有图片的空文件夹".to_string()
+                } else {
+                    "已显示全部文件夹".to_string()
+                };
+            }
+            toast_show(
+                hwnd,
+                if on {
+                    "已隐藏空文件夹"
+                } else {
+                    "已显示全部文件夹"
+                }
+                .to_string(),
+            );
+            refresh(hwnd);
+        }
+        M_NETMAP => open_dlg(hwnd, DlgKind::NetMap),
         M_FILT_ALL => {
             {
                 let mut g = app_lock();
@@ -35919,7 +36569,6 @@ unsafe fn ctx_menu(hwnd: HWND, lparam: LPARAM) {
                 sub_dy: 0,
                 preview: false,
                 kind: PopKind::Right,
-                flush_left: false,
             },
         );
         return;
@@ -35983,7 +36632,10 @@ unsafe fn ctx_menu(hwnd: HWND, lparam: LPARAM) {
         } else {
             None
         };
-        let Some(path) = row.map(|(_, p, _, _)| p).filter(|p| p != "此电脑") else {
+        let Some(path) = row
+            .map(|(_, p, _, _, _)| p)
+            .filter(|p| !tree_virtual(p))
+        else {
             let mut g = app_lock();
             g.ctx_at = None;
             g.ctx_sub = None;
@@ -35998,6 +36650,7 @@ unsafe fn ctx_menu(hwnd: HWND, lparam: LPARAM) {
             let mut g = app_lock();
             g.tree_kb = true;
             g.tsel = path.clone();
+            g.tsel_row = ki;
             g.tree_noscroll = true;
             g.ctx_img = None;
             g.ctx_blank = true;
@@ -36100,10 +36753,6 @@ struct PopCfg {
     /// 悬停即预览（皮肤/版式那几张）。
     preview: bool,
     kind: PopKind,
-    /// 面板左缘就是菜单条的右缘：朝菜单条那一侧不留影余量。
-    /// 留了的话窗口会把整条余量铺成开窗前的桌面快照，菜单条的右边框被盖掉一条，
-    /// 条子里先前那行的高亮还会以旧画面留在那道缝里。
-    flush_left: bool,
 }
 
 /// 浮层整帧缓冲：一帧先在内存位图里合成完，最后只做一次 BitBlt 上屏。
@@ -36632,7 +37281,6 @@ unsafe fn ctx_pop_open_current(hwnd: HWND) {
             sub_dy: 0,
             preview: false,
             kind: PopKind::Right,
-            flush_left: false,
         },
     );
 }
@@ -37809,8 +38457,11 @@ unsafe fn drop_hit(hwnd: HWND, x: i32, y: i32) -> Option<Hl> {
         let rh = g.th.row.max(1);
         let head = z.tree.top + (32.0 * g.scale).round() as i32;
         let k = ((y - head + g.tscroll) / rh).max(0) as usize;
-        if let Some((_, path, _, _)) = rows.get(k) {
-            if path != "此电脑" && Path::new(path).is_dir() {
+        if let Some((_, path, _, _, _)) = rows.get(k) {
+            if !tree_virtual(path)
+                && !net_is_server(path)
+                && Path::new(path).is_dir()
+            {
                 return Some(Hl::Tree(k));
             }
         }
@@ -37838,7 +38489,7 @@ unsafe fn drop_target_dir(hwnd: HWND, x: i32, y: i32) -> Option<String> {
         Hl::Tree(k) => {
             let mut rows = Vec::new();
             flat_tree(&g.tree, 0, &mut rows);
-            rows.get(k).map(|(_, p, _, _)| p.clone())
+            rows.get(k).map(|(_, p, _, _, _)| p.clone())
         }
     }
 }
@@ -39996,7 +40647,13 @@ fn main() {
             app_lock().msg =
                 "这个窗口登记拖放接收失败，拖文件进来不会有反应".to_string();
         }
-        app_lock().tree = build_roots();
+        {
+            let (favs, recents) = {
+                let g = app_lock();
+                (g.favs.clone(), g.recents.clone())
+            };
+            app_lock().tree = build_roots(&favs, &recents);
+        }
         probe("roots");
         // 不走 ShowWindow(SW_SHOWMAXIMIZED)：那条路上系统要先放一遍最大化过渡，
         // 窗口要过一秒多才第一次出现。直接把窗口摆到所在屏的工作区，一次 SetWindowPos 就上屏。
@@ -40327,6 +40984,7 @@ mod tests {
             open,
             loaded: true,
             kids,
+            pics: None,
         }
     }
 
