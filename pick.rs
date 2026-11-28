@@ -951,14 +951,6 @@ impl Pick {
         }
     }
 
-    /// 文件选择器的（初始目录，预设文件名），给回归探针用；其余选择器 None。
-    pub fn file_probe_info(&self) -> Option<(String, String)> {
-        match &self.kind {
-            PickKind::File(f) => Some((f.spec.init_dir.clone(), f.spec.def_name.clone())),
-            _ => None,
-        }
-    }
-
     /// 整扇窗的尺寸（含标题条与按钮排），宿主按它居中。
     pub fn size(&self, k: f64) -> (i32, i32) {
         let (w, h) = match &self.kind {

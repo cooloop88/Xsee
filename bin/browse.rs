@@ -24825,12 +24825,6 @@ unsafe fn open_ask(hwnd: HWND, title: &str, body: &str, yes: bool, cmd: usize) {
     if let Some(ed) = dlg_ed {
         let _ = DestroyWindow(ed);
     }
-    // 回归探针：确认框/提示框的标题和正文，冒烟脚本拿来断言弹层文案。
-    probe_line(&format!(
-        "PASK t={} body={}",
-        title.replace('\n', "\\n"),
-        body.replace('\n', "\\n")
-    ));
     refresh(hwnd);
 }
 
@@ -24853,15 +24847,6 @@ unsafe fn open_pick(hwnd: HWND, p: pick::Pick, hooks: pick::Hooks) {
         let rc = client(hwnd);
         let (w, h) = p.size(k);
         let title = p.title();
-        // 回归探针：冒烟脚本确认选择器真的开在了目标目录、带了预设名。
-        if let Some((init, def)) = p.file_probe_info() {
-            probe_line(&format!(
-                "PPICK t={} init={} def={}",
-                title.replace('\n', "\\n"),
-                init.replace('\n', "\\n"),
-                def.replace('\n', "\\n")
-            ));
-        }
         g.pick = Some(p);
         g.pick_hooks = Some(hooks);
         g.pick_close = None;
@@ -28776,13 +28761,6 @@ unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let rc = client(hwnd);
-    // [TEMP-PROBE] 黑屏诊断：这一帧走哪条脸。
-    probe_line(&format!(
-        "PAINT v={} lv={} dlg={}",
-        xsee_host::viewer::is_open(),
-        xsee_host::viewer::is_leaving(),
-        app_lock().dlg.is_some()
-    ));
     // 模糊要往外多取一圈当源（glass::blur）：这一帧能采到哪儿，先报给玻璃那边。
     glass::set_bounds(rc);
     // 退场补间这 0.22 秒走另一条路：浏览页每帧现画，图叠在它上面缩回格子。
@@ -28862,7 +28840,6 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
         xsee_host::viewer::paint(mem, rc);
-        probe_line("RS-VPAINT"); // [TEMP-PROBE]
         if full {
             let mut g = app_lock();
             let s = g.th.clone();
@@ -29339,7 +29316,6 @@ unsafe fn paint_panel_shadows(hdc: HDC, a: &App, z: &Zones, s: &Theme, rc: &RECT
 
 unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     let rc = client(hwnd);
-    probe_line("RS-IN"); // [TEMP-PROBE]
     // 空白区贴图按整屏铺，窗口只取景：先把这一扇窗的客户区原点记下来。
     glass::set_origin(hwnd);
     let mh = menu_h(hwnd);
@@ -30010,7 +29986,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         &new_cells,
         &force,
     );
-    probe_line("RS-GRID"); // [TEMP-PROBE]
     // 挖洞只作用于地面与卡片这一段；栏面/图标/标签照旧整块画。
     if hole != 0 {
         let _ = RestoreDC(mem, hole);
@@ -30136,7 +30111,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         if hit_top {
             paint_title(mem, &mut g, &s, &rc);
             paint_path(mem, &mut g, &st_path);
-            probe_line("RS-TITLE"); // [TEMP-PROBE]
         }
         // 稿子 .insp 的圆角和顶条、左栏、底坞同一档；layout 里可逐板覆盖，0 = 直角。
         let rad = s.layout.right.radius_px(
@@ -30147,7 +30121,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         // 左：一列图标。平时界面左边就只有这一条。
         if hit_rail {
             paint_rail(mem, &mut g, &z, &st_bar);
-            probe_line("RS-RAIL"); // [TEMP-PROBE]
         }
         // 目录树是浮出面板：自己是真圆角玻璃片，行和选中色块在片子里画。
         if hit_tree && z.tree.right > z.tree.left {
@@ -30295,7 +30268,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
                             }
                         }
                     }
-                    probe_line("RS-PAGE"); // [TEMP-PROBE]
                     let _ = RestoreDC(mem, keep_clip);
                 });
                 // 直角相接皮肤：只补朝内那条左边线（1px），其余三边不描。
@@ -30313,7 +30285,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
         // 下：操作坞（最先铺玻璃再排按钮）——它是最上一层，最后画，压住左右栏的影。
         if hit_bar {
             paint_bar(mem, &mut g, &st_bar);
-            probe_line("RS-DOCK"); // [TEMP-PROBE]
         }
         // 名字气泡不在这里画：它是整窗的最后一笔，见下面 BitBlt 之前那一段。
         if hover_frame {
@@ -30568,7 +30539,6 @@ unsafe fn render_into(hwnd: HWND, hdc: HDC, drag: bool, upd: &RECT) {
     g.first_paint = false;
     // 网格左缘记给下一帧：非浮栏布局的展开帧靠"本帧左缘 - 上帧左缘"算平移量。
     g.grid_prev_left = z.grid.left;
-    probe_line("RS-END"); // [TEMP-PROBE]
     drop(g);
 }
 
@@ -39941,13 +39911,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DB_DONE => {
             let (kind, msg, reload) = DB_RESULT.lock().map(|r| r.clone()).unwrap_or_default();
-            // 回归探针：数据库任务（0 检查 1 导出 2 导入）的结果与是否重载，冒烟脚本断言用。
-            probe_line(&format!(
-                "PDB kind={} reload={} msg={}",
-                kind,
-                reload,
-                msg.replace('\n', "\\n")
-            ));
             if reload {
                 spawn_db_load(hwnd);
             }
