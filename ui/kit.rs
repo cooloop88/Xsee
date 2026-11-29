@@ -988,45 +988,6 @@ pub unsafe fn accordion_header(
     r.bottom
 }
 
-/// Info 说明条（2026-11-21 右栏版式稿）：field 凹陷面 + 左缘 2px 深主题色
-/// 竖条 + 次级字。不放假控件的外来底色，全部问角色。
-pub unsafe fn info_note(hdc: HDC, tk: &Tokens, skin: &Skin, r: RECT, text: &str, font: HFONT) {
-    if r.right <= r.left || r.bottom <= r.top {
-        return;
-    }
-    let rad = tk.radius(r.bottom - r.top);
-    let field = skin.surface(Surface::Field);
-    glass::fill_round(hdc, &r, rad, rad, field, 255);
-    // 左缘竖条：深主题色那一档。
-    bar_fill(
-        hdc,
-        RECT {
-            left: r.left,
-            top: r.top + 1,
-            right: r.left + tk.px(2.0).max(1),
-            bottom: r.bottom - 1,
-        },
-        skin.accent(AccentRole::Deep),
-    );
-    let tr = RECT {
-        left: r.left + tk.px(9.0),
-        top: r.top,
-        right: r.right - tk.px(6.0),
-        bottom: r.bottom,
-    };
-    paint_gdi::text(
-        hdc,
-        &tr,
-        text,
-        skin.text(TextRole::Secondary),
-        font,
-        windows::Win32::Graphics::Gdi::DT_LEFT
-            | windows::Win32::Graphics::Gdi::DT_SINGLELINE
-            | windows::Win32::Graphics::Gdi::DT_VCENTER
-            | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
-    );
-}
-
 // ───────────────────────────── 滚动条 ─────────────────────────────
 
 /// 滑块条的唯一落笔：常态用图标那一档，指着 / 拖着用主题色。

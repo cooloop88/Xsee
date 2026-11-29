@@ -306,16 +306,6 @@ pub fn decode_file(path: &str) -> Result<RawCfa, String> {
     unsafe { copy_out(img) }
 }
 
-pub fn decode_buffer(buf: &[u8]) -> Result<RawCfa, String> {
-    let mut img = LRImage::default();
-    let r = unsafe { lr_decode_buffer(buf.as_ptr() as *const c_void, buf.len(), &mut img) };
-    if r != 0 {
-        unsafe { lr_image_free(&mut img); }
-        return Err(err_str(r));
-    }
-    unsafe { copy_out(img) }
-}
-
 /// 完整解码→rcd/xtrans→归一，产出可直接喂 art::render 的 planes（0..1 sensor 域）、
 /// as-shot WB、以及 LibRaw 解出的相机矩阵（用来动态构造 Cam，不依赖机型表）。
 /// 返回 (planes, width, height, wb_green_normalized, rgb_cam, cmatrix)。

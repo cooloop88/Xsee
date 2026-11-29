@@ -14,10 +14,10 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, BitBlt, COLORONCOLOR, ClientToScreen, CreateCompatibleDC, CreateDIBSection,
     CreateRectRgn, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, ExtSelectClipRgn,
-    FillRect, GdiFlush, GetClipRgn, GetObjectW, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    FillRect, GdiFlush, GetClipRgn, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
     HRGN, RGN_AND, RestoreDC, SRCCOPY, SaveDC, SelectClipRgn, SelectObject, SetBrushOrgEx,
     SetStretchBltMode, SetViewportOrgEx, StretchBlt,
 };
@@ -239,12 +239,6 @@ unsafe fn reg_blur(def: u32) -> u32 {
 /// 任何调用点都不许再自己读 `sf.tint` / `sf.opacity` 或另写一个 alpha 算式。
 pub fn of(skin: &crate::theme::Skin, k: f64) -> Pane {
     of_c(skin, false, k)
-}
-
-/// 展开态那一档（左栏摊开、浮出的目录树、详情栏）。本体色比浮片更深一档，字才读得清；
-/// 浓淡与横条档**同一个数**，不再各挑一档。
-pub fn of_solid(skin: &crate::theme::Skin, k: f64) -> Pane {
-    of_c(skin, true, k)
 }
 
 /// **全场唯一的"面"取色口**。`solid` 选哪一档底：`false` = 浮片档（`Pal::pane`），
@@ -1328,166 +1322,6 @@ pub unsafe fn pane_cached(hdc: HDC, r: &RECT, p: &Pane, back: HBITMAP, wallc: u3
     }
 }
 
-/// 按 `r` 那一档把本体烘成一张位图（含圆角 alpha、预乘），交给调用方存着。
-/// 和 `pane_cached` 用的是同一份 `bake_face`，区别是不贴、只烘：调用方可以拿这一张
-/// 在动效里每帧只抠当前矩形那一块 1:1 贴回去（`face_paste`）。
-pub unsafe fn face_bake(p: &Pane, back: HBITMAP, r: &RECT, wallc: u32) -> Option<HBITMAP> {
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w <= 1 || h <= 1 {
-        return None;
-    }
-    let m = neighbor(p.blur, r);
-    bake_face(
-        w + m * 2,
-        h + m * 2,
-        p,
-        back,
-        r.left - m,
-        r.top - m,
-        wallc,
-        m,
-    )
-}
-
-/// 把 `face`（按 `o` 那一档烘的那张本体）里 `r` 这一块 1:1 贴回屏幕，再落影、描边。
-/// 为什么不走 1/4 那张糊影（`frost_blit`）：糊影只有四分之一大，贴回去要放大，
-/// 矩形原点每挪一像素，取样的相位就换一档，糊出来的数跟着抖一两档——一块要摊开
-/// 四百多像素的长条上，这个抖是看得出来的（他 2026-11-02：底坞展开时明暗还在轻轻变）。
-/// 1:1 贴就没有相位这回事：同一个像素在静止、展开中、摊开三档拿到的是同一份字节。
-pub unsafe fn face_paste(hdc: HDC, r: &RECT, p: &Pane, face: HBITMAP, o: &RECT) {
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w <= 1 || h <= 1 {
-        return;
-    }
-    let m = neighbor(p.blur, o);
-    shadow(hdc, r, p);
-    let src = CreateCompatibleDC(Some(hdc));
-    let old = SelectObject(src, HGDIOBJ(face.0));
-    let bf = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    // 本体要按圆角裁一遍再贴。烘出来的那张 `face` 是按"最宽那一档"（`o`）烘的，
-    // 实际这块 `r` 往往比它窄，1:1 抠一块下来时右缘（或左缘）取到的是中段的直边，
-    // 圆角就丢了——他 2026-11-02 看到的"底坞下面两个角没有圆角"就是这个。
-    // 裁的方式和别的面板同一套：先落在离屏面上，再按覆盖率贴回（不是 1-bit 区域裁剪）。
-    let rad = p.radius.max(1);
-    let ok = round_layer(hdc, r, rad, 0, |mem| {
-        let _ = AlphaBlend(
-            mem,
-            r.left,
-            r.top,
-            w,
-            h,
-            src,
-            (r.left - o.left) + m,
-            (r.top - o.top) + m,
-            w,
-            h,
-            bf,
-        );
-    });
-    if !ok {
-        let _ = AlphaBlend(
-            hdc,
-            r.left,
-            r.top,
-            w,
-            h,
-            src,
-            (r.left - o.left) + m,
-            (r.top - o.top) + m,
-            w,
-            h,
-            bf,
-        );
-    }
-    SelectObject(src, old);
-    let _ = DeleteDC(src);
-    if p.edge != 0 {
-        border(hdc, r, p.radius.max(1), p.edge);
-    }
-}
-
-/// 底下是活画面（没有墙位图可存）的浮片：把"摊开那一档"的格子整块从 DC 上抄下来烘糊，
-/// 再把当前这一档 1:1 贴回去。查看窗的底坞走这条。
-/// 和 `pane` 的差别有两笔：一是投影不再打进糊源（不被自己的影压暗），二是烘的格子
-/// 定在最宽那一档——动效里矩形原点每挪一像素，1/4 取样的相位就换一档，长条上看着就是明暗在跳。
-pub unsafe fn pane_live(hdc: HDC, r: &RECT, p: &Pane, maxr: &RECT) {
-    if muted() {
-        return;
-    }
-    let (mw, mh) = (maxr.right - maxr.left, maxr.bottom - maxr.top);
-    if mw <= 1 || mh <= 1 {
-        pane_ring(hdc, r, p);
-        return;
-    }
-    let m = neighbor(p.blur, maxr);
-    match bake_live(hdc, p, maxr, m) {
-        Some(face) => {
-            face_paste(hdc, r, p, face, maxr);
-            let _ = DeleteObject(HGDIOBJ(face.0));
-        }
-        None => pane_ring(hdc, r, p),
-    }
-}
-
-/// 抄 + 烘成一格本体位图（含圆角 alpha、预乘）。`maxr` 外扩 `m` 那一圈只喂给模糊当邻居。
-unsafe fn bake_live(hdc: HDC, p: &Pane, maxr: &RECT, m: i32) -> Option<HBITMAP> {
-    let (w, h) = (
-        maxr.right - maxr.left + m * 2,
-        maxr.bottom - maxr.top + m * 2,
-    );
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let Ok(grab) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-        return None;
-    };
-    if bits.is_null() {
-        let _ = DeleteObject(HGDIOBJ(grab.0));
-        return None;
-    }
-    let mem = CreateCompatibleDC(Some(hdc));
-    let old = SelectObject(mem, HGDIOBJ(grab.0));
-    // 抄这一格用 StretchBlt 1:1，和 `blur()` 从同一个 DC 取像素走同一条原语。
-    let _ = SetStretchBltMode(mem, COLORONCOLOR);
-    let _ = SetBrushOrgEx(mem, 0, 0, None);
-    let _ = StretchBlt(
-        mem,
-        0,
-        0,
-        w,
-        h,
-        Some(hdc),
-        maxr.left - m,
-        maxr.top - m,
-        w,
-        h,
-        SRCCOPY,
-    );
-    let _ = GdiFlush();
-    // 必须先摘下来再烘：一张位图同一时刻只能选进一个 DC，还挂在 `mem` 上就把句柄交给
-    // `bake_face`，它那边 SelectObject 静默失败，BitBlt 抄到的是 1×1 的默认位图 —— 整块玻璃烘成实心黑。
-    SelectObject(mem, old);
-    let _ = DeleteDC(mem);
-    let face = bake_face(w, h, p, grab, 0, 0, 0, m);
-    let _ = DeleteObject(HGDIOBJ(grab.0));
-    face
-}
-
 // 地面贴图：背景模式选「图片」时，按 `theme::bg_img()`（皮肤设置里选的那张）铺整窗。
 // 没设图、图读不出来，调用方退回去铺纯色/渐变墙。铺法是"等比放大到两边都盖住、居中裁"，
 // 不拉变形。按「路径 + 尺寸」各烘/解一次，之后每帧只贴；换一张图就自动作废重烘。
@@ -2278,73 +2112,6 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// 落地影相对面板本体四边的**实际**外扩（物理像素，alpha > 1/255 的最远一格）。
-///
-/// `shadow_reach` 的 3σ 是模糊核的截断，不是可见影的边界：σ=44、k=2 时它算出来
-/// 每边两百多像素，四条带合计能把网格盖掉大半。这里直接量烘出来的那张位图
-/// （同一套盒模糊 + 半色调），一套皮肤 / 一档 k 只量一次，之后滚动帧只读缓存。
-/// 返回 `[左, 上, 右, 下]`；量不出来时退回 3σ（宁可大，不能小）。
-pub fn shadow_bleed(k: f64, hole: bool) -> [i32; 4] {
-    let s = shadow_reach(k);
-    let lift = lift_px(k);
-    let rad = Tokens::new(k).radius_of().max(1);
-    let a = (crate::theme::visual().shadow_alpha().clamp(0.0, 1.0) * 1000.0).round() as i32;
-    let key = (s, lift, rad, a, hole);
-    if let Some(v) = BLEEDS.with(|m| m.borrow().get(&key).copied()) {
-        return v;
-    }
-    // 面板取远大于 3σk：外扩只由模糊核决定，量一次对任意尺寸都成立。
-    let (w, h) = (480, 480);
-    let mut out = [s; 4];
-    if let Some(bmp) = unsafe { shadow_bmp(w, h, rad, lift, s, hole) } {
-        let mut bm = BITMAP::default();
-        let got = unsafe {
-            GetObjectW(
-                HGDIOBJ(bmp.0),
-                std::mem::size_of::<BITMAP>() as i32,
-                Some(&mut bm as *mut _ as *mut core::ffi::c_void),
-            )
-        };
-        if got != 0 && !bm.bmBits.is_null() && bm.bmBitsPixel == 32 {
-            let ew = bm.bmWidth.max(1);
-            let eh = bm.bmHeight.max(1);
-            let stride = bm.bmWidthBytes.max(ew * 4);
-            let px = bm.bmBits as *const u8;
-            // 本体在缓冲里的位置：四周让出 s，再按 `lift` 下移。
-            let (bl, bt, br, bb) = (s, s + lift, s + w, s + lift + h);
-            let (mut x0, mut x1, mut y0, mut y1) = (br, bl, bb, bt);
-            let mut any = false;
-            for y in 0..eh {
-                for x in 0..ew {
-                    let off = (y * stride + x * 4 + 3) as usize;
-                    if unsafe { *px.add(off) } > 1 {
-                        any = true;
-                        x0 = x0.min(x);
-                        x1 = x1.max(x + 1);
-                        y0 = y0.min(y);
-                        y1 = y1.max(y + 1);
-                    }
-                }
-            }
-            if any {
-                out = [
-                    (bl - x0).max(0),
-                    (bt - y0).max(0),
-                    (x1 - br).max(0),
-                    (y1 - bb).max(0),
-                ];
-            }
-        }
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-        }
-    }
-    BLEEDS.with(|m| {
-        m.borrow_mut().insert(key, out);
-    });
-    out
-}
-
 /// 板块边缘那一圈：走 C/D 那两套方案（照 CSS 的图层模型画，见 frame.rs）。
 ///
 /// 外描会落在 `r` 外面 1 CSS px（×2 后是 2 CSS px），所以调用方给的是**板块矩形本身**，
@@ -2534,10 +2301,6 @@ pub unsafe fn pane_ring(hdc: HDC, r: &RECT, p: &Pane) {
     pane_ring_bg(hdc, r, p, None);
 }
 
-pub unsafe fn pane_ring_cached(hdc: HDC, r: &RECT, p: &Pane, bg: u64) {
-    pane_ring_bg(hdc, r, p, Some(bg));
-}
-
 unsafe fn pane_ring_bg(hdc: HDC, r: &RECT, p: &Pane, bg: Option<u64>) {
     if muted() {
         return;
@@ -2663,7 +2426,7 @@ pub fn bar_edge_on(stroke: i32, skin: &crate::theme::Skin) -> u32 {
 /// 返回 `(整格宽, 线宽, 线高)`：整格宽 = 线宽 + 两侧留白，排布局时按它扣位置；
 /// 线本身由 [`vsep`] 画。各处**不许**再自己算第二份数值。
 ///
-/// `tall` 选线高档：`false` 是图标档（下栏、面包屑段间，线高 18/24——和 18 的
+/// `tall` 选线高档：`false` 是图标档（下栏、面包屑段间，线高 18——和 18 的
 /// 图标一个头）；`true` 是胶囊档（上栏组间，线高 26——查找胶囊多高线就多高。
 /// 上栏比下栏高，组边的胶囊/槽都在 26 这档，还按图标档画就显得断了，他 2026-11-08）。
 /// 分隔线线宽（**物理像素**，横竖两支线共用这一个数）。
@@ -2678,25 +2441,22 @@ pub fn rule_lw(k: f64) -> i32 {
 
 pub fn vsep_metrics(s: &crate::theme::Theme, tall: bool) -> (i32, i32, i32) {
     let k = s.scale;
-    let clean = crate::frame::style().is_none();
     let lw = rule_lw(k);
-    // 两侧留白：干净版式按稿子 .dsep 的 8，其余按 5；线高 18 / 24。
+    // 两侧留白一律按稿子 .dsep 的 8；图标档线高一律 18。以前这里还按 `sf.frame`
+    // 分第二档（frame=1 走 5/24）：线高留白不该跟边框方案走——墨绿玻璃为玻璃
+    // 内圈高光写了 frame=1，下栏分隔线就比同族玻璃皮高出一截（他 2026-11-29
+    // 看出来的），六张 frame=1 皮肤一起归队。
     // 图标侧再整体加 2 设计像素，并叠 `g.icon` 超过 18 的那一截——线居中，两边一起长，
     // 不会因为图标变大而压到图标上（他 2026-11-08 要的图标间距联动）。
-    let base = if clean {
-        (8.0 * k).round() as i32
-    } else {
-        (5.0 * k).round() as i32
-    };
     let grow = (2.0 * k).round() as i32
         + (((crate::theme::visual().icon() - crate::ui::tokens::ICON_LOGIC).max(0.0)) * k)
             .round()
             .max(0.0) as i32;
-    let m = base + grow;
-    let h = match (tall, clean) {
-        (true, _) => (26.0 * k).round() as i32,
-        (false, true) => (18.0 * k).round() as i32,
-        (false, false) => (24.0 * k).round() as i32,
+    let m = (8.0 * k).round() as i32 + grow;
+    let h = if tall {
+        (26.0 * k).round() as i32
+    } else {
+        (18.0 * k).round() as i32
     };
     (lw + m * 2, lw, h)
 }
@@ -3076,12 +2836,6 @@ pub unsafe fn set_origin(hwnd: windows::Win32::Foundation::HWND) {
     BLANK_ORIGIN.with(|c| c.set((p.x, p.y)));
 }
 
-/// 空白区是否单独配过（颜色或贴图）。对话框正文只在配过时才铺，没配就保持原来的
-/// 玻璃 / 实底，老皮肤像素不变。
-pub fn blank_on() -> bool {
-    crate::theme::visual().blank() != 0 || crate::theme::blank_img().is_some()
-}
-
 /// 空白区实际纯色：显式 `sf.blank` 优先；0 = 用调用点给的老角色色（缺键回落）。
 pub fn blank_color(fallback: u32, skin: &crate::theme::Skin) -> u32 {
     let c = skin.surface(crate::ui::palette::Surface::Blank);
@@ -3301,42 +3055,6 @@ pub unsafe fn blank_overlay(hdc: HDC, r: &RECT) {
 pub unsafe fn blank(hdc: HDC, r: &RECT, skin: &crate::theme::Skin, fallback: u32) {
     let color = blank_color(fallback, skin);
     blank_tex(hdc, r, color);
-}
-
-/// 一栏的本体怎么画，**只由皮肤里那一块板的 `L.*.float` 定档**：
-/// 浮起 = 糊影 + 落地影 + 整圈发丝边；通栏 = 按 `sf.opacity` 掺一层纱（到 1 铺实底）+
-/// 只描朝内那一条分隔线。圆角、描边宽同样从这一块板的 `L.*` 取。
-/// 面走 [`of`]——与右键菜单壳完全同一支（`sf.tint` + `sf.opacity` 的真 alpha）。
-///
-/// 主界面、编辑窗、查看窗、画布一律调这里，谁都不许自己挑画法：以前只有主界面读这条
-/// 判据，编辑窗和查看窗把"浮胶囊"写死在画法里，主界面换成通栏它们就不动
-/// （他 2026-11-06 定：栏的形式是一套系统、受皮肤控制，改主画面其他窗要跟着变，
-/// 不是照着主画面重画一遍）。
-pub unsafe fn bar_body(
-    hdc: HDC,
-    r: &RECT,
-    skin: &crate::theme::Skin,
-    g: &crate::ui::layout::Geom,
-    k: f64,
-    sides: Sides,
-) {
-    if muted() {
-        return;
-    }
-    let float = g.float();
-    // 与菜单壳同一支面（`of` = `sf.tint` + `sf.opacity` × 255 的真 alpha），
-    // 这里只按这块板的 `L.*` 改几何：圆角、落不落影、描不描边。
-    let mut p = of(skin, k);
-    p.radius = g.radius_px(k, (r.bottom - r.top).max(1), Tokens::new(k).radius_of());
-    p.lift = if float { lift_px(k) } else { 0 };
-    if g.stroke() == 0 {
-        p.edge = 0;
-    }
-    if float {
-        pane(hdc, r, &p);
-    } else {
-        pane_slab(hdc, r, &p, sides);
-    }
 }
 
 /// 实色铺一块直角矩形。实底皮肤给右栏这类「不走 `pane_*`」的面板垫底用，
@@ -4117,89 +3835,6 @@ fn round_sdf(x: f64, y: f64, cx: f64, cy: f64, hw: f64, hh: f64, rad: f64) -> f6
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
 }
 
-/// 上下渐变的半透明色带：稿子里缩略图底缘那层
-/// `linear-gradient(transparent, rgba(6,8,10,.9))`。AlphaBlend 只认一个整体 alpha，
-/// 所以把渐变写进源图自己的 alpha 通道（预乘），一次混合铺完整条。
-pub unsafe fn vfade(hdc: HDC, r: &RECT, c: u32, a0: u8, a1: u8) {
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let key = (w, h, c, a0, a1);
-    let cached = FADES.with(|m| m.borrow().get(&key).copied());
-    let dib = match cached {
-        Some(d) => d,
-        None => {
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let Ok(dib) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-                return;
-            };
-            if bits.is_null() {
-                let _ = DeleteObject(HGDIOBJ(dib.0));
-                return;
-            }
-            let px = bits as *mut u32;
-            let (rr, gg, bb) = (
-                (c & 0xff) as f64,
-                ((c >> 8) & 0xff) as f64,
-                ((c >> 16) & 0xff) as f64,
-            );
-            for y in 0..h {
-                let t = if h > 1 {
-                    y as f64 / (h as f64 - 1.0)
-                } else {
-                    1.0
-                };
-                let a = (a0 as f64 + (a1 as f64 - a0 as f64) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                let m = a as f64 / 255.0;
-                let v: u32 = ((a as u32) << 24)
-                    | ((((bb * m) as u32) & 0xff) << 16)
-                    | ((((gg * m) as u32) & 0xff) << 8)
-                    | (((rr * m) as u32) & 0xff);
-                let row = (y * w) as usize;
-                for x in 0..w {
-                    *px.add(row + x as usize) = v;
-                }
-            }
-            FADES.with(|m| {
-                let mut m = m.borrow_mut();
-                if m.len() >= 24 {
-                    for (_, b) in m.drain() {
-                        let _ = DeleteObject(HGDIOBJ(b.0));
-                    }
-                }
-                m.insert(key, dib);
-            });
-            dib
-        }
-    };
-    let src = CreateCompatibleDC(None);
-    let old = SelectObject(src, HGDIOBJ(dib.0));
-    let bf = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-    let _ = AlphaBlend(hdc, r.left, r.top, w, h, src, 0, 0, w, h, bf);
-    SelectObject(src, old);
-    let _ = DeleteDC(src);
-}
-
 /// 墙面上那团椭圆淡光：稿子里的 `radial-gradient(900px 500px at 30% 0%, #141821, transparent 70%)`。
 /// 按目标矩形建一次预乘位图存着，之后每帧一次 AlphaBlend；只有窗口改大小才重建。
 /// 墙面那团淡光：把"墙色 + 椭圆渐变"预合成成一张 512×512 的不透明图缓存，
@@ -4295,42 +3930,6 @@ pub unsafe fn glow(hdc: HDC, r: &RECT, cx_frac: f64, c: u32, rx: i32, ry: i32, s
 
 pub unsafe fn frosted(hdc: HDC, r: &RECT, radius: i32) {
     blur(hdc, r, radius);
-}
-
-/// 一枚磨砂玻璃浮层（弹层 / 工具下拉 / 右键菜单 / 参数对话框）：落地影 + 圆角裁剪 +
-/// 高斯磨砂 + 调用方画内容 + 圆角描边，四步一锅端。
-/// 主菜单、编辑窗的所有功能窗口全部走这一个接口，保证全程序磨砂口径完全一致——
-/// 不再有谁手写 `drop_shadow`+`frosted`+`border` 三件套、弧度或边色各定一档。
-/// 半径取全界面唯一的圆角值、模糊取同一档 `blur_px`、边色取 `edge`，和板块、卡片同族。
-/// 调用方在 `draw` 里画行 / 标题 / 控件；draw 内部若要再裁小圆角须自行 SaveDC/RestoreDC 平衡。
-pub unsafe fn frost_round<F: FnOnce(HDC)>(hdc: HDC, r: &RECT, k: f64, edge: u32, draw: F) {
-    let rad = Tokens::new(k).radius(r.bottom - r.top);
-    // 落地影比本体宽，要在合成本体之前投（影投在浮片外的墙上）。
-    drop_shadow(hdc, r, rad, k);
-    // 往圆角外多磨两像素，免得磨到的正好是圆角外沿那一圈没覆盖的缝；
-    // 磨完连同内容一起按覆盖率贴回，弧上是亚像素过渡，不再靠 1-bit 区域裁剪收边。
-    let fuzz = RECT {
-        left: r.left - 2,
-        top: r.top - 2,
-        right: r.right + 2,
-        bottom: r.bottom + 2,
-    };
-    let blur = blur_px(k);
-    let mut draw = Some(draw);
-    let ok = round_layer(hdc, r, rad, blur + 2, |mem| {
-        frosted(mem, &fuzz, blur);
-        if let Some(d) = draw.take() {
-            d(mem);
-        }
-    });
-    if !ok {
-        frosted(hdc, &fuzz, blur);
-        if let Some(d) = draw.take() {
-            d(hdc);
-        }
-    }
-    // 描边用本体矩形（不裁），和板块同一档 rad / edge。
-    border(hdc, r, rad, edge);
 }
 
 /// 一枚缩略图卡片：先落影，再铺不透明的卡底，最后补一圈边。
@@ -4435,6 +4034,28 @@ mod tests {
         assert_eq!(p.pane_solid, sk.popup);
         assert_eq!(p.sel, sk.acc);
         assert_eq!(p.ink, sk.ink);
+    }
+
+    #[test]
+    fn vsep_metrics_no_longer_follows_frame() {
+        // 2026-11-29 撤掉按 `sf.frame` 分的第二档（frame=1 曾走 5/24）：分隔线的
+        // 高与留白不该跟边框方案走——墨绿玻璃为玻璃内圈高光写了 frame=1，下栏
+        // 分隔线就比同族玻璃皮高出一截（他 2026-11-29 看出来的）。六张 frame=1
+        // 皮肤一起归队：图标档一律 18 高、留白 8 + 图标加宽，胶囊档一律 26 高。
+        let t = crate::theme::Theme::new("影棚暖白", "松", 1.0);
+        let old = crate::theme::visual();
+        for frame in [0i32, 1, 2] {
+            let mut v = crate::theme::Visual::default();
+            v.frame = Some(frame);
+            crate::theme::set_visual(v);
+            let (cell, lw, h) = vsep_metrics(&t, false);
+            assert_eq!(h, 18, "frame={frame} 时图标档线高不是 18");
+            assert_eq!(lw, rule_lw(1.0), "frame={frame} 时线宽变了");
+            assert_eq!(cell, lw + 2 * (8 + 2), "frame={frame} 时整格宽变了");
+            let (_, _, tall_h) = vsep_metrics(&t, true);
+            assert_eq!(tall_h, 26, "frame={frame} 时胶囊档线高不是 26");
+        }
+        crate::theme::set_visual(old);
     }
 
     #[test]

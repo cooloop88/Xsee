@@ -400,26 +400,6 @@ fn build_display(factory: &IWICImagingFactory, path: &str) -> Option<(IWICColorC
     }
 }
 
-/// 当前这块屏的档（带设备名），只为「这图到底走没走色彩管理」这类对账用。
-pub fn display_profile() -> String {
-    let (dev, path, _) = screen();
-    let who = if dev.is_empty() {
-        "主屏".to_string()
-    } else {
-        dev.clone()
-    };
-    if path.is_empty() {
-        format!("{who}：问不到（按 sRGB 处理）")
-    } else {
-        let tag = if manual_profile(&dev).as_deref() == Some(path.as_str()) {
-            "（手动指定）"
-        } else {
-            ""
-        };
-        format!("{who}{tag} → {path}")
-    }
-}
-
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn GetDeviceGammaRamp(hdc: HDC, ramp: *mut core::ffi::c_void) -> i32;
@@ -1047,22 +1027,6 @@ pub fn source_to_box_bgra(
     bh: u32,
 ) -> Result<(u32, u32, Vec<u8>)> {
     source_to_box_bgra_mode(factory, src, bw, bh, None)
-}
-
-/// 同 `source_to_box_bgra`，但源档由调用方给（PSD 自己解的像素走这条）。
-pub fn source_to_box_bgra_prof(
-    factory: &IWICImagingFactory,
-    src: &IWICBitmapSource,
-    bw: u32,
-    bh: u32,
-    prof: Option<&[u8]>,
-) -> Result<(u32, u32, Vec<u8>)> {
-    let (mut nw, mut nh) = (0u32, 0u32);
-    unsafe {
-        src.GetSize(&mut nw, &mut nh)?;
-    }
-    let (tw, th) = fit(nw, nh, bw, bh);
-    scale_bgra_prof(factory, src, tw, th, pick_mode(tw, th), prof)
 }
 
 /// 同上，可以钉死插值档做对比测量；传 None 走自动档。

@@ -71,19 +71,6 @@ fn jpeg_bgra(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, bgra))
 }
 
-/// image 库的 RGBA8 位图 → BGRA。
-fn rgba_bgra(img: image::RgbaImage) -> Option<(u32, u32, Vec<u8>)> {
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 || w > 60_000 || h > 60_000 {
-        return None;
-    }
-    let mut bgra = Vec::with_capacity(img.len());
-    for p in img.pixels() {
-        bgra.extend_from_slice(&[p[2], p[1], p[0], 0xFF]);
-    }
-    Some((w, h, bgra))
-}
-
 /// 接管 rawler：LibRaw 选中的那张内嵌缩略图 → BGRA。
 ///
 /// 实测 62 档 thumb 覆盖 59 档，缺的 3 档是 CRW/GPR（rawler 也没有）+ X3F
@@ -246,7 +233,7 @@ static SIZES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Str
 /// 线性值原样过 gamma 就出图。可相机档的动态范围很少顶到白电平——450D 这张
 /// 99 分位只有 0.42（线性）、1 分位 0.007，直出等于整幅压暗、黑位抬高，
 /// 看起来就是蒙了一层灰（对比机内 JPEG 整幅差 -30~-40 级）。
-/// 相机 JPEG 和 ACDSee 都先把黑白点拉开再套曲线，这里补上这一步。
+/// 相机 JPEG 就是先把黑白点拉开再套曲线，这里补上这一步。
 pub fn develop_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
     develop_bgra_core(path, (0, 0))
 }
@@ -1233,94 +1220,7 @@ fn auto_levels(planes: &[[f32; 3]]) -> (f32, f32) {
     (black, white)
 }
 
-/// 亮度直方图匹配：把当前显影的明暗分布映射到机内 JPEG 预览的明暗分布。
-/// 这就是 ART 默认档里 Auto-Matched Curve（`HistogramMatching=true`）的做法——
-/// 用户看过 ART 的观感后点名要的那一套。
-///
-/// 与 [`align_look`] 的分工：align_look 是**逐通道**各搬一条 CDF，会动色相，
-/// 用于非 DCP 链收偏色；这里只给**亮度**一条单调曲线，颜色仍由 DCP 负责——
-/// 每个像素按 Y'/Y 比例缩放 RGB，色相与饱和度比例原样保留。
-///
-/// 参照图三道闸门同 align_look（比例、参照质量、同画面校验），防止拿错图。
-fn match_luma_to_preview(bgra: &mut [u8], w: u32, h: u32, path: &str) {
-    let rf = reference(path);
-    let Some((pw, ph, pb)) = rf.as_deref() else { return };
-    let (pw, ph, pb) = (*pw, *ph, pb.as_slice());
-    if w < 64 || h < 64 || pw < 64 || ph < 64 || pw.max(ph) < REF_MIN_EDGE {
-        return;
-    }
-    let ar = |a: u32, b: u32| a as f32 / b as f32;
-    let (a1, a2) = (ar(w, h), ar(pw, ph));
-    if (a1 / a2 - 1.0).abs() > 0.08 && (a1 * a2 - 1.0).abs() > 0.08 {
-        return;
-    }
-    if !same_scene(bgra, w, h, pb, pw, ph) {
-        return;
-    }
-    // 亮度口径与降噪/锐化同一套（BT.601 在 sRGB 编码值上），两边一致才可比。
-    let hist = |px: &[u8]| -> [u32; 256] {
-        let mut h = [0u32; 256];
-        for p in px.chunks_exact(4) {
-            let y = (0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32) as usize;
-            h[y.min(255)] += 1;
-        }
-        h
-    };
-    let hs = hist(bgra);
-    let hp = hist(pb);
-    let cdf = |h: &[u32; 256]| -> [f32; 256] {
-        let total = h.iter().sum::<u32>().max(1) as f32;
-        let mut c = [0f32; 256];
-        let mut run = 0u32;
-        for i in 0..256 {
-            run += h[i];
-            c[i] = run as f32 / total;
-        }
-        c
-    };
-    let cs = cdf(&hs);
-    let cp = cdf(&hp);
-    // 对每个源亮度档 i：在目标 CDF 上找同分位的位置 → 目标亮度档。
-    let mut curve = [0f32; 256];
-    let mut j = 0usize;
-    for i in 0..256 {
-        while j < 255 && cp[j] < cs[i] {
-            j += 1;
-        }
-        let lo = cp[j.saturating_sub(1)];
-        let hi = cp[j];
-        let t = if hi > lo { ((cs[i] - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
-        curve[i] = (j.saturating_sub(1) as f32 + t).clamp(0.0, 255.0);
-    }
-    // 平滑防台阶（噪点很多时 CDF 会有毛刺，ART 同样做平滑）。
-    let mut sm = curve;
-    for i in 2..254 {
-        sm[i] = (curve[i - 2] + curve[i - 1] + curve[i] + curve[i + 1] + curve[i + 2]) / 5.0;
-    }
-    use rayon::prelude::*;
-    let row = w as usize * 4;
-    bgra.par_chunks_mut(row).for_each(|line| {
-        for p in line.chunks_exact_mut(4) {
-            let y = 0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32;
-            // 近黑像素按比例缩放没有意义（除零、噪声放大），原样留着。
-            if y < 1.0 {
-                continue;
-            }
-            let yi = y as usize;
-            let yt = if yi >= 255 {
-                sm[255]
-            } else {
-                sm[yi] + (sm[yi + 1] - sm[yi]) * (y - yi as f32)
-            };
-            let f = (yt / y).clamp(0.1, 8.0);
-            for c in 0..3 {
-                p[c] = ((p[c] as f32) * f).clamp(0.0, 255.0) as u8;
-            }
-        }
-    });
-}
-
-/// 把显影结果往机内预览那张 JPEG 上对一次调子。相机自己那张（缩略图、ACDSee 看到的）
+/// 把显影结果往机内预览那张 JPEG 上对一次调子。相机自己那张（缩略图、其他软件看到的）
 /// 是用户心里的"正确颜色"，而 rawler 只做到线性 sRGB——没有品牌曲线、也没有
 /// 饱和度/白平衡的收尾，于是同一张图缩略图看对了、大图发灰发绿。
 /// 这里不猜曲线：直接拿机内预览当参照，**逐通道 256 级直方图匹配**（见

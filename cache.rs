@@ -1238,11 +1238,6 @@ pub fn free_bytes() -> u64 {
     free_at(Store::Thumb)
 }
 
-/// 同上，问的是屏幕档那一本。
-pub fn tier_free_bytes() -> u64 {
-    free_at(Store::Tier)
-}
-
 fn free_at(s: Store) -> u64 {
     dat(s).lock().map(|d| d.free_bytes).unwrap_or(0)
 }

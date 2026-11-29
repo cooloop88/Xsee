@@ -1628,7 +1628,7 @@ pub fn open_size(path: &str) -> Result<(u32, u32)> {
     // RAW 口径只认 rawler：头里嗅到的、WIC 能打开的，都可能只是内嵌缩略图
     // （Phase One IIQ 头里/WIC 给 340×255，真显影是 4090×5450；Canon CR2 的
     // IFD0 是半尺寸预览）。所以 RAW 不参与"嗅探/WIC 优先"这套，先问 rawler 的
-    // crop_area——它按机型表 + 档内裁切标签给，才是和 ACDSee 同口径的成图分辨率。
+    // crop_area——它按机型表 + 档内裁切标签给，才是真正的成图分辨率。
     // 问不到再落回下面那套老逻辑兜底。
     if preview::is_raw(path) {
         if let Some(v) = raw_size(path) {

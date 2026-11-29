@@ -19,7 +19,7 @@ use std::io::BufReader;
 use exr::prelude::*;
 
 use crate::job::{ToneGuide, tone_map};
-use crate::{Rgba, View};
+use crate::View;
 
 /// 给 exr 的回调传 emit 用：闭包带生命周期，不能直接塞进 'static 回调，
 /// 但 set_pixel 是调用线程串行回调、from_chunks 返回前一直有效，
@@ -374,16 +374,4 @@ fn decode_view_inner(
         nh,
         px,
     })
-}
-
-/// 给缩略图那条线用的一趟式出图：返回已 tone_map 的紧凑 RGBA（不是 BGRA）。
-/// tier_thumb 先按屏幕档解一张存盘，缩略图从它 resize，所以这里和查看共用同一份。
-pub fn decode_rgba(path: &str, bw: u32, bh: u32) -> Option<(u32, u32, Rgba)> {
-    let v = decode_view(path, bw, bh)?;
-    // View 是 BGRA，换回 RGBA。
-    let mut px = v.px;
-    for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
-    }
-    Some((v.w, v.h, Rgba { w: v.w, h: v.h, px }))
 }

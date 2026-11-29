@@ -187,9 +187,9 @@ const M_COPYF: usize = 272;
 const M_RENAME: usize = 273;
 const M_COPYIMG: usize = 274;
 const M_CONV: usize = 275;
-const M_HELP: usize = 277;
 const M_NEWWIN: usize = 278;
 const M_EDITOR: usize = 279;
+/// 「以外部程序打开」：主菜单「工具」撤掉后（2026-11-28 他定）只剩工具栏 ▾ 一处入口。
 const M_EXTAPP: usize = 280;
 /// 外部命令名单（commands.txt）那一条：菜单项按 6000+i 排，这条单独占 6999。
 const M_CMDLIST: usize = 6999;
@@ -242,11 +242,12 @@ const M_FINDSIM: usize = 317;
 /// 右侧栏的批量转换页。和整理页共用一栏宽，同开时靠页签切换。
 const M_CONV_PANEL: usize = 318;
 const M_CONV_PANEL_CLOSE: usize = 319;
-/// 参考图的开关：开就是在那块屏的顶边挂一根线，再点一次收掉（工具栏和左栏那枚同一条）。
-const M_REF: usize = 331;
-/// 格子右键那条「参考图」：把这张挂到屏顶那根线上（线还没开就先开一根）。
+/// 「参考图」三处共用这一条（底坞、格子右键、查看窗工具条）：把选中的挂到
+/// 屏顶那根线上（线还没开就先开一根）。那根线由内容管——挂上去就开，
+/// 最后一张被拖走就自己关掉（他 2026-11-03 定），不再另设纯开关。
 const M_HANG: usize = 347;
-/// 工具菜单里的文件关联：勾要登记的格式，把 Xsee 写进 HKCU 的候选列表。
+/// 文件关联：勾要登记的格式，把 Xsee 写进 HKCU 的候选列表。
+/// 2026-11-28 他定从「工具」子菜单提为左栏主菜单末项直接露出。
 const M_ASSOC: usize = 332;
 /// 左栏「色彩管理」那一枚：这块屏用哪份色彩档、按不按图里的档换算。
 /// 2026-11-13 他要求从「工具」菜单挪到左栏，摆在主菜单正上方、外观下方，
@@ -408,6 +409,9 @@ const D_SCAN_RULES: usize = 658;
 const D_RULE_SAVE: usize = 659;
 /// 连接网络驱动器对话框的「连接」。
 const D_NETMAP_OK: usize = 683;
+/// 维护页上的导出/导入备份（2026-11-28 菜单两项并进页里，用户定的）。
+const D_DB_EXPORT: usize = 684;
+const D_DB_IMPORT: usize = 685;
 /// 缩略图数据库页上的「缩略图库整理」（原名「整理数据段」）：把还在用的字节紧凑
 /// 重抄一遍，空着的位置还给盘。
 const D_THUMB_PACK: usize = 660;
@@ -831,7 +835,7 @@ const BTNS: &[BtnDef] = &[
     },
     // [EDIT-OFF] 编辑模式移除（2026-11-26）：底坞「编辑」按钮删除，见 git 快照 30369ddb。
     BtnDef {
-        id: M_REF,
+        id: M_HANG,
         slot: "ref",
         label: "参考图",
         icon: Ik::View,
@@ -1096,6 +1100,7 @@ const THUMB_VIEWS: &[MenuItem] = &[
     mi("列表", "F10", M_VLIST),
     mi("详细资料", "F11", M_VDETAIL),
 ];
+/// 壁纸三档。原先挂在左栏「工具」子菜单，2026-11-28 他定挪进大图/全屏右键末尾。
 const WALLPAPER: &[MenuItem] = &[
     mi("居中", "", M_WALL),
     mi("平铺", "", M_WALL + 1),
@@ -1104,13 +1109,9 @@ const WALLPAPER: &[MenuItem] = &[
 
 // 「文件」「编辑」「查看」三条顶层连同各自的表整块撤掉（2026-11-14 他定）：
 // 这些活右键菜单和左栏、工具条都有入口，命令号本身全保留，只是主菜单不再露出。
-const TOOL_MENU: &[MenuItem] = &[
-    mi("文件关联...", "", M_ASSOC),
-    msep(),
-    mi("以外部程序打开...", "", M_EXTAPP),
-    msep(),
-    msub("壁纸", WALLPAPER),
-];
+// 「工具」也整条撤了（2026-11-28 他定）：文件关联提为主菜单末项直露；
+// 壁纸三条挪进大图/全屏右键末尾（view_ctx）；「以外部程序打开」不要了，
+// 工具栏 ▾（bar_items 的 M_EDIT 段）里那一处入口原样保留，命令号不动。
 /// 中间列表的过滤，挂在缩略图右键菜单里。分类时把已经分过的、非图片和文件夹先藏掉，
 /// 眼前只剩没干的活。勾选状态不写死在这里，由绘制那侧按 App 上的开关现算。
 const FILTER_MENU: &[MenuItem] = &[
@@ -1120,30 +1121,24 @@ const FILTER_MENU: &[MenuItem] = &[
     mick("隐藏非图片文件", "", M_FILT_NONIMG, false),
     mick("隐藏已分类图片", "", M_FILT_CAT, false),
 ];
-/// 库并成一份 catalog.tsv 之后，这几条的口径：导出=把这一份连上一版打包，
-/// 导入=整份覆盖（确认框里写明白，不是合并），维护页管统计/检查/缩略图/位置。
+/// 库并成一份 catalog.tsv 之后，这几条的口径：导出/导入收进「分类数据库」维护页
+/// （2026-11-28 用户定的：菜单两项并成一个入口），页上管统计/检查/备份/导入/位置。
+/// 导出=把这一份连上一版打包，导入=整份覆盖（页上按钮发起，确认框里写明白）。
 const DB_MENU: &[MenuItem] = &[
     mi("分类数据库...", "", M_CATDB),
     mi("缩略图数据库...", "", M_THUMBDB),
     // 「重建页面缩略图」这条撤了（2026-11-13）：它挂的是 M_RESCAN，和右键「刷新」、
     // F5、工具条刷新是同一条命令，只是重列目录 + 走缓存取图，既不重解原图也不写库；
     // 放在数据库菜单里让人以为是重建数据库。刷新入口保留在右键和 F5，命令本身不动。
-    msep(),
-    mi("导出数据库备份...", "", M_DBBACKUP),
-    mi("导入备份...", "", M_DBIMPORT),
 ];
-const HELP_MENU: &[MenuItem] = &[
-    mi("帮助", "F1", M_HELP),
-    msep(),
-    mi("关于 Xsee", "", M_ABOUT),
-];
-
-/// 左栏「主菜单」那扇浮层的主层：三条顶层，各自带子层。和右键菜单一样是
-/// 一张 `MenuItem` 表，直接喂给 `ctx_pop_show`，不再在主窗缓冲里另画一份。
+/// 左栏「主菜单」那扇浮层的主层：一条子菜单 + 两枚直露的「文件关联」「关于 Xsee」。
+/// 「帮助」并进「关于」（2026-11-28 他定：帮助那条的信息整合进关于对话框，菜单只留关于，
+/// F1 也改指关于）。和右键菜单一样是一张 `MenuItem` 表，直接喂给 `ctx_pop_show`，
+/// 不再在主窗缓冲里另画一份。
 const TOP_MENU: &[MenuItem] = &[
-    msub("工具", TOOL_MENU),
     msub("数据库", DB_MENU),
-    msub("帮助", HELP_MENU),
+    mi("文件关联...", "", M_ASSOC),
+    mi("关于 Xsee", "", M_ABOUT),
 ];
 
 // 缩略图右键菜单照逆向的 #20111 排，文案和顺序与原来一致，只是改走自绘弹层。
@@ -1233,7 +1228,8 @@ const CTX_ZOOM: &[MenuItem] = &[
     msep(),
 ];
 
-/// 大图态弹的是宿主那张文件菜单，缩放五项接在最前，其余照列表那表筛一遍。
+/// 大图态弹的是宿主那张文件菜单，缩放五项接在最前，其余照列表那表筛一遍，
+/// 壁纸三条接在末尾（2026-11-28 他定从「工具」挪来）。
 /// 查看/排列图标/过滤、选取全部、新建文件夹、截屏这六样是列表和宿主的活，大图态用不上。
 fn view_ctx() -> &'static [MenuItem] {
     static V: OnceLock<Vec<MenuItem>> = OnceLock::new();
@@ -1267,6 +1263,11 @@ fn view_ctx() -> &'static [MenuItem] {
         while v.last().map_or(false, |l| l.sep) {
             v.pop();
         }
+        // 壁纸三条收尾（工具菜单撤了以后这里是大图态唯一的入口）。
+        if !v.is_empty() {
+            v.push(msep());
+        }
+        v.push(msub("壁纸", WALLPAPER));
         v
     })
 }
@@ -1364,6 +1365,11 @@ fn tree_target() -> (bool, Option<String>) {
 fn grid_ctx_off(a: &App, id: usize) -> bool {
     if a.ctx_at.is_none() || a.ctx_tree {
         return false;
+    }
+    // "此电脑"层的落点全是特殊行（盘符、桌面入口）：删/彻底删/剪/改名画灰，
+    // 点了也不执行——键盘那头（Del、F2）由 command/begin_rename 里的同一道判断拦。
+    if matches!(id, M_DEL | M_DEL_PERM | M_CUT | M_RENAME) && a.sel_protected() {
+        return true;
     }
     let image_only = matches!(
         id,
@@ -2719,7 +2725,8 @@ fn startup_dir() -> String {
         .unwrap_or_else(|| "C:\\".into())
 }
 
-/// 密度三档。皮肤设置窗里那排按钮和注册表里存的下标共用这一份名单。
+/// 密度三档的名字。密度档已经撤（一档到底 standard），这份名单只剩注册表
+/// 写回和隐藏原生菜单的勾选维护还在引用。
 const DENS: [&str; 3] = ["compact", "normal", "loose"];
 /// 详细资料档五条列宽在注册表里的值名，下标同 `App::col_w`
 /// （名称、类型、尺寸、修改时间、大小）。
@@ -2756,13 +2763,6 @@ fn sort_at(i: u32) -> SortKey {
         8 => SortKey::Crt,
         _ => SortKey::Name,
     }
-}
-
-fn dens_at(i: u32) -> String {
-    DENS.get(i as usize)
-        .copied()
-        .unwrap_or("normal")
-        .to_string()
 }
 
 /// 能调的界面数一次全摊平。写的时候只认这一份名单，加一项不用两头各记一遍。
@@ -2984,7 +2984,8 @@ fn app() -> &'static Mutex<App> {
         let look = theme::Look::load(&d);
         // 没写过图标偏好也有一套完整的：默认用内置皮肤配 lucide 那套图标。
         let layout = theme::startup_layout();
-        let dens = dens_at(ui_num("density", 1));
+        // 密度撤档（2026-11-29 他定）：一档到底按标准走；注册表里的旧值不再读。
+        let dens = "normal".to_string();
         Mutex::new(App {
             th: Theme::new_with_layout(&d, &dens, 1.0, &look, layout.as_deref()),
             skin: d,
@@ -4343,6 +4344,11 @@ impl App {
     /// 按三个过滤开关把列表筛一遍。第一格那个"上一级"是回家的路，藏着就回不去了，永远留着。
     /// 只管当前目录这一份列表：类别视图里的图本来就全部分过类，跟着筛等于把画面清空。
     fn apply_filters(&mut self) {
+        if self.dir == Path::new("此电脑") {
+            // "此电脑"层列的是盘符：三个过滤开关都是冲着文件去的，
+            // 别把回家的这一层筛成空的。
+            return;
+        }
         if !(self.filt_dirs || self.filt_nonimg || self.filt_cat) {
             return;
         }
@@ -4463,7 +4469,12 @@ impl App {
         self.src = Src::Folder;
         self.view_title = d.clone();
         self.end_rebuild();
-        self.entries = scan::list(&d, self.mode.all_files());
+        // "此电脑"这一层不是真目录：列桌面入口 + 全部逻辑盘符，与左树同款摆法。
+        self.entries = if d == "此电脑" {
+            drive_entries()
+        } else {
+            scan::list(&d, self.mode.all_files())
+        };
         // 网络位置一个条目都没列出来，再探一次到底是空还是打不开：打不开多半是
         // 共享离线或这台机器要凭据，状态栏说一句，别让人对着一片空白猜。
         if self.entries.is_empty() && d.starts_with("\\\\") && std::fs::read_dir(&d).is_err() {
@@ -4503,7 +4514,8 @@ impl App {
         self.sel_lit = true;
         // 换目录时先记下"去问资源管理器这个文件夹怎么排"（列 + 方向），
         // 实际询问由主循环放锁后做，见主循环里的 follow_pending。
-        if changed {
+        if changed && d != "此电脑" {
+            // "此电脑"不是真目录，问资源管理器它的排列只会白问一趟。
             // 还原出来的文件夹不是"进目录自动选的第一张"，别让排完序后的
             // 那段跟随逻辑把光标又拽回第一张图。
             let sel0 = if restore_up {
@@ -4569,6 +4581,11 @@ impl App {
 
     /// 按当前排列方式重排。文件夹永远在前，缩略图/尺寸表按新下标重建。
     fn apply_sort(&mut self) {
+        // "此电脑"层（桌面在首、盘符按字母）的序是设计序，不进排序——
+        // 跟文件选择器那一层同一个口径，点列头/选排列都不改这一层的摆法。
+        if self.dir == Path::new("此电脑") {
+            return;
+        }
         self.sort_fit_src();
         if self.entries.is_empty() {
             return;
@@ -5396,10 +5413,16 @@ impl App {
 
     fn parent(&self) -> Option<String> {
         // 拖进来的路径、命令行参数都可能是正斜杠：先归一成反斜杠再切。
-        // 不归一的话 "G:/a/b" 里一个 '\\' 都找不到，上一层永远答"已经在盘根"。
+        // 不归一的话 "G:/a/b" 里一个 '\\' 都找不到，上一层永远答"已经在最上层"。
         let d = self.dir.to_string_lossy().replace('/', "\\");
-        if d.len() <= 3 && d.ends_with(':') {
+        if tree_virtual(&d) {
+            // "此电脑"就是文件列表的最上层，没有再上一级（2026-11-29 定，
+            // 学资源管理器：盘根的上一级落在"此电脑"，列全部盘符）。
             return None;
+        }
+        if is_drive_root(&d) {
+            // 盘根的上一级是"此电脑"这一层；不带尾斜杠的 "C:" 也算盘根。
+            return Some("此电脑".to_string());
         }
         let up = d.trim_end_matches('\\');
         let up = up.rsplit_once('\\').map(|(a, _)| a).unwrap_or("");
@@ -5575,6 +5598,12 @@ impl App {
         let mut v = self.selected_paths();
         v.retain(|p| scan::is_image(p));
         v
+    }
+
+    /// 选区里有没有不许删/剪/改名的行（盘符、桌面入口）。
+    /// "此电脑"层的行全是特殊行，菜单画灰和键盘命令共用这一条。
+    fn sel_protected(&self) -> bool {
+        self.selected_paths().iter().any(|p| is_protected_row(p))
     }
 
     /// 只吃文件的那些批量操作的作用范围：转换、批量改名。选区里可以挂着文件夹
@@ -9364,8 +9393,6 @@ fn ctx_menu_rows(a: &App, s: &Theme, items: &[MenuItem]) -> Vec<ui::menu::Row<'s
             M_FILT_CAT => a.filt_cat,
             M_V_ZOOMLOCK => xsee_host::viewer::zoom_locked(),
             M_HIDE_EMPTY => hide_empty_dirs(),
-            // 画布模式是开关，勾就按那根线在不在
-            M_REF => xsee_host::line::is_on(),
             _ => it.check,
         };
         // 没复制过类别时“粘贴”是灰的；判断放在这里，菜单和点击用同一口径
@@ -10105,17 +10132,24 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     };
 
     // ---- 面包屑：真实目录链，一段一级，点哪段跳哪一级（▾ 历史仍在末尾）----
-    // 稿子 .bc 是 flex gap:5 —— 每段之间（斜杠两侧）各隔 5。放不下时中段整段
-    // 收成 …：首段（盘根）和末段永远在场，装不下的那几段各自出省略号兜底。
+    // 稿子 .bc 是 flex gap:5 —— 每段之间（斜杠两侧）各隔 5。口径（他 2026-11-29 定）：
+    // 折叠宽度说了算，末段全文优先。6 层以内放不下时中段露「首字…」、靠根那截
+    // 收进一个可点的 …；超 5 层不再硬折三段（他看了 Core key files 那条深路径：
+    // 右边一整片空着只露三段），富余宽度逐级补回中段，窄条上自然退回三段。
+    // 末段过长一律直接裁、不加省略号，能露多长露多长。分隔符方向一律 `\`
+    // （2026-11-29 他定）。
     let full = a.label().replace('/', "\\");
     let mut segs: Vec<(String, String)> = Vec::new(); // (显示字, 跳转目标；空 = 不可跳)
     if a.src == Src::Folder {
         let parts: Vec<&str> = full.split('\\').filter(|t| !t.is_empty()).collect();
         if let Some(first) = parts.first() {
-            // 盘符这一段不写尾斜杠：段与段之间的分隔符就是斜杠，"G:\ / AI_World" 等于
-            // 连着摆两个方向相反的斜杠（他 2026-11-02 点的）。整条只有盘根那一段时照旧
-            // 写 "G:\"——那一段后面没有分隔符，不冲突。跳转目标不受影响，仍带尾斜杠。
-            let root_only = parts.len() == 1;
+            // 分隔符就是画出来的那道 `\`（2026-11-29 他定：斜杠一律这个方向，
+            // 别一会儿 C:\ 一会儿 C:）。有下层时盘符段不写尾斜杠，否则连摆两道
+            // `C:\ \ x`；根盘单独一条时写 "C:\"——后面没有分隔符，方向正好一致。
+            // 跳转目标不受影响，仍带尾斜杠。
+            // "此电脑"这一层后面没有分隔符可挂，段名不带尾斜杠；跳转目标照旧补上，
+            // goto 那头会把尾斜杠归一掉。
+            let root_only = parts.len() == 1 && *first != "此电脑";
             segs.push((
                 if root_only {
                     format!("{first}\\")
@@ -10141,15 +10175,18 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let dash = (5.0 * u * k).round() as i32;
     // 段与段之间那格画回传统斜杠（2026-11-08：竖线跟组间分隔线混不分了）；槽宽按
     // 斜杠本身量，两侧段的位置与命中区和竖线时期一个像素都不差。
-    let sep_w = text_w(hdc, "/", a.font_bc);
-    let junc = sep_w + 2 * dash;
+    let sep_w = text_w(hdc, "\\", a.font_bc);
+    // 斜线两侧不再垫 dash（2026-11-29 他定：斜线位置统一成 `C:\` 那种紧贴），
+    // 缝宽就是斜杠字形本身那一点。
+    let junc = sep_w;
     // 上下栏共用的那条分隔线：线宽，以及「线宽 + 两侧最小留白」的整格宽，
     // 都只从 `glass::vsep_metrics` 取这一份。整格宽用来定组间缝的下限（见 `gsep`）。
     let (sep_cell, sep_lw, _) = glass::vsep_metrics(s, false);
     // 省略号用"次级笔"那一档（ink2）：以前写的是 0x5b6672，比这条胶囊的玻璃底
     // 还暗一点，压在浅墙上基本看不见——他 2026-11-02 说的"上栏路径要加斜杠"就是这
     // 一档：斜杠一直在画，只是画成了没有。比正文低一档、又确实读得出来，才叫分得清级。
-    let sep_c = s.skin.text(TextRole::Faint);
+    // 斜线与段文本同一支笔（2026-11-29 他定：颜色统一，不再走淡印档）。
+    let sep_c = s.skin.text(TextRole::Primary);
     // 首末段不再各走一档粗体白字：整条只留一档灰，指针压到哪段、哪段才变白加粗
     // （2026-11-02 他定）。量宽仍按粗体那一档量——悬停时字会涨一点点，按常规量的话
     // 那截就会被 END_ELLIPSIS 咬掉尾巴。
@@ -10316,7 +10353,17 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         // 自己伸缩，命中区跟着变），免得视图组压进地址组。宽窗口下 `search.x`
         // 原样生效、一个像素不动。
         let sright = (rv.left - sep_cell).max(content_l + 2);
-        let sleft = r0.left.min(sright - 1).max(content_l + 1);
+        // 搜索栏与窗口左右两边等距（2026-11-29 他定，实测左 536/右 661 拍的板）：
+        // 右缘钉在视图组左边不动——右距离作标准；左缘取「右距离」的镜像，
+        // 胶囊在窗口里水平对称，富余全归路径栏。基准是**屏幕（客户区）右缘**
+        // room.right——条矩形 p.right 比它短一截窗框边条，拿它镜像会差 25px。
+        // 左缘还要给槽位标签条让位（胶囊视觉左缘 = 槽左缘 + labels[1]）。
+        // 皮肤 search.x 退役：只有镜像把胶囊挤破（低于内容宽，窗窄到右簇占过半）
+        // 时才退回内容宽兜底。
+        let sleft = (room.right - sright - labels[1])
+            .min(sright - base_w)
+            .max(content_l + 1)
+            .min(sright - 1);
         let rs = RECT {
             left: sleft,
             right: sright,
@@ -10377,33 +10424,143 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
         let r = [ra, rs, rv, rz][id];
         draw_slot_label(hdc, a.font_sm, cfg, name, r, pal.ink2);
     }
-    // 展示序列：Some(段下标) / None 是中段收起来的 …
-    let mut order: Vec<Option<usize>> = (0..n).map(Some).collect();
-    if total > avail && n > 2 {
-        let mut keep = 0usize;
-        while keep < n - 2 {
-            let t = keep + 1;
-            let tail: i32 = widths[n - t..].iter().sum();
-            let need = widths[0] + junc + ell_w + junc + tail + junc * (t as i32 - 1);
-            if need > avail {
+    // 展示序列：(段下标, 显示字, 宽度)。收起来的那一段用 … 顶着，命中指向被
+    // 收起的最深一级——点它还能一级一级往里走，不至于把所有中段都点没了。
+    // 6 层以内按老口径收；超 6 层宽度优先，富余就逐级补回中段。
+    const MAX_SHOWN: usize = 6;
+    let first_ch: Vec<String> = (0..n)
+        .map(|i| {
+            segs[i]
+                .0
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    let short_txt: Vec<String> = (0..n).map(|i| format!("{}…", first_ch[i])).collect();
+    let short_w: Vec<i32> = (0..n)
+        .map(|i| text_w(hdc, &short_txt[i], a.font_bc_b))
+        .collect();
+    let first_w: Vec<i32> = (0..n)
+        .map(|i| text_w(hdc, &first_ch[i], a.font_bc_b))
+        .collect();
+    let mut show: Vec<(Option<usize>, String, i32)> = Vec::new();
+    if n > MAX_SHOWN {
+        // 超过 6 层：宽度说了算，不再硬折成 盘根+…+末段 三段（2026-11-29 他看了
+        // Core key files 那条深路径：右边一整片空着只露三段，富余全浪费）。
+        // 末段全文优先保住，剩下的宽从靠近末段那头往回逐级补中段——先「首字…」
+        // 短式，有富余再升全文；装不下的靠根那截收进一个 …。窄条上自然退回
+        // 盘根+…+末段；末段过长仍直接裁、不加省略号（和 6 层以内同一口径）。
+        let mut s = n - 1; // 兜底：中段全收，只留 盘根+…+末段
+        for cand in 1..n - 1 {
+            let coll = cand > 1;
+            let items = 1 + (n - 1 - cand) + 1 + if coll { 1 } else { 0 };
+            let need = widths[0]
+                + junc * (items as i32 - 1)
+                + (cand..n - 1).map(|i| short_w[i]).sum::<i32>()
+                + if coll { ell_w } else { 0 }
+                + widths[n - 1];
+            if need <= avail {
+                s = cand;
                 break;
             }
-            keep = t;
         }
-        order.clear();
-        order.push(Some(0));
-        order.push(None);
-        for i in n - keep..n {
-            order.push(Some(i));
+        let collapsed = s > 1;
+        show.push((Some(0), segs[0].0.clone(), widths[0]));
+        if collapsed {
+            // 命中指向被收起的最深一级（s-1），点它还能一级级往里走。
+            show.push((Some(s - 1), "…".to_string(), ell_w));
+        }
+        for i in s..n - 1 {
+            show.push((Some(i), short_txt[i].clone(), short_w[i]));
+        }
+        show.push((Some(n - 1), segs[n - 1].0.clone(), widths[n - 1]));
+        let last_pos = show.len() - 1;
+        let used = widths[0]
+            + if collapsed { ell_w } else { 0 }
+            + (s..n - 1).map(|i| short_w[i]).sum::<i32>()
+            + widths[n - 1]
+            + junc * (show.len() as i32 - 1);
+        // 连 盘根+…+末段全文 都塞不下就把末段当场裁短，不低于一个字。
+        let over = (used - avail).max(0);
+        show[last_pos].2 = (widths[n - 1] - over).max(first_w[n - 1]);
+        // 还有富余就把中段从「首字…」升回全文，从靠近末段的一头往前。
+        let mut slack = (avail - (used - widths[n - 1] + show[last_pos].2)).max(0);
+        let mid_base = 1 + if collapsed { 1 } else { 0 };
+        for k in (0..n - 1 - s).rev() {
+            let si = s + k;
+            let need = (widths[si] - short_w[si]).max(0);
+            if need > 0 && slack >= need {
+                show[mid_base + k].1 = segs[si].0.clone();
+                show[mid_base + k].2 = widths[si];
+                slack -= need;
+            }
+        }
+    } else if total <= avail {
+        for i in 0..n {
+            show.push((Some(i), segs[i].0.clone(), widths[i]));
+        }
+    } else if n == 1 {
+        // 没有目录链的单段（搜索/类别）：同样直接裁，不补省略号。
+        show.push((Some(0), segs[0].0.clone(), widths[0].min(avail.max(0))));
+    } else {
+        // 6 层以内且放不下：找最小的 start，start..n-1 的中段露「首字…」，
+        // 1..start 收成一 …；宽度只增不减地随 start 变小，第一个装得下
+        // 的就是显示级数最多的解。
+        let mut start = n - 1;
+        for s in 1..n {
+            let collapsed = s > 1;
+            let items = 1 + (n - 1 - s) + 1 + if collapsed { 1 } else { 0 };
+            let need = widths[0]
+                + junc * (items as i32 - 1)
+                + (s..n - 1).map(|i| short_w[i]).sum::<i32>()
+                + if collapsed { ell_w } else { 0 }
+                + first_w[n - 1];
+            if need <= avail {
+                start = s;
+                break;
+            }
+        }
+        let collapsed = start > 1;
+        show.push((Some(0), segs[0].0.clone(), widths[0]));
+        if collapsed {
+            show.push((Some(start - 1), "…".to_string(), ell_w));
+        }
+        for i in start..n - 1 {
+            show.push((Some(i), short_txt[i].clone(), short_w[i]));
+        }
+        // 末段先只占一个字，剩下的宽全归它（过长就直接裁，不补省略号）。
+        show.push((Some(n - 1), segs[n - 1].0.clone(), first_w[n - 1]));
+        let last_pos = show.len() - 1;
+        let mid_base = 1 + if collapsed { 1 } else { 0 };
+        let used = widths[0]
+            + if collapsed { ell_w } else { 0 }
+            + (start..n - 1).map(|i| short_w[i]).sum::<i32>()
+            + first_w[n - 1]
+            + junc * (show.len() as i32 - 1);
+        let mut slack = (avail - used).max(0);
+        let grow = (widths[n - 1] - first_w[n - 1]).max(0).min(slack);
+        show[last_pos].2 = first_w[n - 1] + grow;
+        slack -= grow;
+        // 还有富余就把中段从「首字…」升回全文，从靠近末段的一头往前。
+        for k in (0..n - 1 - start).rev() {
+            let si = start + k;
+            let need = (widths[si] - short_w[si]).max(0);
+            if need > 0 && slack >= need {
+                show[mid_base + k].1 = segs[si].0.clone();
+                show[mid_base + k].2 = widths[si];
+                slack -= need;
+            }
         }
     }
     let mut bx = bx0;
     let mut cri = 0usize;
-    for (oi, it) in order.iter().enumerate() {
+    for (oi, (target, text, w)) in show.iter().enumerate() {
         if oi > 0 {
-            // 层级之间回到传统斜线：竖线和组间那几道分隔线同一个样，路径段一多
-            // 就被看成一条条分隔线（他 2026-11-08）。斜杠仍是淡印档那支笔，
-            // 槽宽（按斜杠量的）与两侧 `dash` 原样，段的起笔位置和命中区不动。
+            // 层级之间的斜线：颜色和段文本同一支笔、位置紧贴（两侧不再垫 dash），
+            // 根盘 `C:\` 和下层 `C:\PerfLogs` 里的斜杠就是一个样子（2026-11-29 他定）。
+            // 段的起笔位置和命中区口径不动。
             txt(
                 hdc,
                 &RECT {
@@ -10412,74 +10569,37 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
                     right: bx + sep_w,
                     bottom: p.bottom,
                 },
-                "/",
+                "\\",
                 sep_c,
                 a.font_bc,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER,
             );
-            bx += sep_w + dash;
+            bx += sep_w;
         }
-        match it {
-            Some(i) => {
-                // 整条只一档灰；指针压在哪个段，那个段才变白、加粗（2026-11-02 他定）。
-                // 首段（盘根）和末段不再常驻白字粗体——一条路径上两级都跳出来抢眼，
-                // 中间那几级反倒像断了。
-                let hot = a.crumb_hot == Some(cri);
-                let f = if hot { a.font_bc_b } else { a.font_bc };
-                // 地址本体跟正文同一支笔（`TextRole::Primary`：浅色主题黑、深色主题白），
-                // 不再固定取四支笔里的黑档——那样深色主题上几乎看不见。
-                // 指针压到这一段时换主题色本体（`accent(Base)`），离开自动回到正文那一支。
-                let c = if hot {
-                    s.skin.accent(AccentRole::Base)
-                } else {
-                    s.skin.text(TextRole::Primary)
-                };
-                // 末段拿剩下的宽（出了省略号兜底），别的段按量好的宽走
-                let room = (bc_right - arrow_w - bx).max(0);
-                let w = if *i == n - 1 {
-                    widths[*i].min(room)
-                } else {
-                    widths[*i]
-                };
-                let r = RECT {
-                    left: bx,
-                    top: p.top,
-                    right: bx + w,
-                    bottom: p.bottom,
-                };
-                txt(
-                    hdc,
-                    &r,
-                    &segs[*i].0,
-                    c,
-                    f,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-                if !segs[*i].1.is_empty() {
-                    a.crumb_ui.push_hit((cri, r));
-                    a.crumbs.push((segs[*i].1.clone(), r));
-                    cri += 1;
-                }
-                bx = r.right + dash;
-            }
-            None => {
-                let r = RECT {
-                    left: bx,
-                    top: p.top,
-                    right: bx + ell_w,
-                    bottom: p.bottom,
-                };
-                txt(
-                    hdc,
-                    &r,
-                    "…",
-                    sep_c,
-                    a.font_bc,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                );
-                bx += ell_w + dash;
+        let room = (bc_right - arrow_w - bx).max(0);
+        let r = RECT {
+            left: bx,
+            top: p.top,
+            right: bx + (*w).min(room),
+            bottom: p.bottom,
+        };
+        let hot = a.crumb_hot == Some(cri);
+        let f = if hot { a.font_bc_b } else { a.font_bc };
+        let c = if hot {
+            s.skin.accent(AccentRole::Base)
+        } else {
+            s.skin.text(TextRole::Primary)
+        };
+        // 文本里该有的 … 已经拼进去了，末段过长就照矩形裁掉，不让 GDI 再补省略号。
+        txt(hdc, &r, text, c, f, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        if let Some(ti) = target {
+            if !segs[*ti].1.is_empty() {
+                a.crumb_ui.push_hit((cri, r));
+                a.crumbs.push((segs[*ti].1.clone(), r));
+                cri += 1;
             }
         }
+        bx = r.right;
         if bx > bc_right {
             break;
         }
@@ -14687,7 +14807,8 @@ unsafe fn tree_key(hwnd: HWND, vk: u32) {
         let path = rows[to].1.clone();
         g.tsel = path.clone();
         g.tsel_row = to;
-        if !tree_virtual(&path) {
+        // 「此电脑」也跟着单击切目录的口径走（它有真实的列表层）；其余虚拟根没有。
+        if !tree_virtual(&path) || path == "此电脑" {
             // 单击切目录时就是这么做的：不替用户展开链子，行停在原地。
             g.tree_noscroll = true;
             g.goto(&path, hwnd, true);
@@ -18130,6 +18251,21 @@ fn tree_virtual(path: &str) -> bool {
     path == "此电脑" || path == NET_ROOT || path == FAV_ROOT || path == RECENT_ROOT
 }
 
+/// 盘根：`C:\`（不带尾斜杠的 `C:` 也认，大小写都行）。
+/// "此电脑"层的行、上一级判断、删/剪/改名的落点判断都用它。
+fn is_drive_root(path: &str) -> bool {
+    let b = path.trim_end_matches('\\').as_bytes();
+    b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
+}
+
+/// "此电脑"层里不许删/剪/改名的行：盘符、桌面入口。桌面是用户目录下的真文件夹，
+/// 改名/删掉都是砸自己的家，提示一句就收。
+fn is_protected_row(path: &str) -> bool {
+    is_drive_root(path)
+        || desktop_dir()
+            .is_some_and(|d| d.eq_ignore_ascii_case(path.trim_end_matches('\\')))
+}
+
 /// 把一条真实目录变成树节点（收藏夹/最近访问共用）：统一补尾斜杠，盘根不动。
 fn dir_node(path: &str) -> Node {
     let t = path.trim_end_matches('\\');
@@ -18557,6 +18693,29 @@ fn recent_root_node(recents: &[String]) -> Node {
         kids,
         pics: None,
     }
+}
+
+/// "此电脑"层的列表内容：桌面入口在最前，后面是全部逻辑盘符。盘符来源和左树
+/// `drive_nodes` 一致——位掩码一次拿全，不逐个 exists 探（断掉的映射盘会让整层拖成好几秒）。
+/// 桌面是用户目录下的真路径：双击照常进目录，只是显示名按左树根的叫法写作「桌面」
+/// （真名 Desktop 会冒英文，收藏夹/最近访问里 dir_node 也是这么改的）。
+/// 这一层的顺序就是设计序（桌面在首、盘符按字母），apply_sort 见此层直接跳过。
+fn drive_entries() -> Vec<scan::Entry> {
+    let mut out = Vec::new();
+    if let Some(d) = desktop_dir() {
+        out.push(scan::Entry {
+            path: d,
+            is_dir: true,
+            is_image: false,
+        });
+    }
+    let mask = unsafe { GetLogicalDrives() };
+    out.extend((0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| scan::Entry {
+        path: format!("{}:\\", (b'A' + i as u8) as char),
+        is_dir: true,
+        is_image: false,
+    }));
+    out
 }
 
 fn drive_nodes() -> Vec<Node> {
@@ -21580,17 +21739,19 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 a.font_sm,
                 DT_LEFT | DT_WORDBREAK,
             );
+            // 说明文字两行到 168；按钮从 174 起，槽高正好 ctrl_h，不会再往上溢半截
+            // 压住第二行。三颗并排（2026-11-28 合并）：检查 / 导出备份 / 导入备份，
+            // 后两颗发起的是菜单同一条链，只是先把这页收掉（见 D_DB_EXPORT 分发）。
+            let row174 = rect.top + (174.0 * k) as i32;
             dlg_button(
                 hdc,
                 a,
                 s,
                 RECT {
                     left: lx + (14.0 * k) as i32,
-                    // 说明文字两行到 168；按钮从 174 起，槽高正好 ctrl_h，
-                    // 不会再往上溢半截压住第二行。
-                    top: rect.top + (174.0 * k) as i32,
+                    top: row174,
                     right: lx + (118.0 * k) as i32,
-                    bottom: rect.top + (174.0 * k) as i32 + bh,
+                    bottom: row174 + bh,
                 },
                 D_DBCHECK,
                 if a.db_busy {
@@ -21599,6 +21760,34 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     "检查数据库"
                 },
                 !a.db_busy && !a.scan_busy,
+            );
+            dlg_button(
+                hdc,
+                a,
+                s,
+                RECT {
+                    left: lx + (126.0 * k) as i32,
+                    top: row174,
+                    right: lx + (230.0 * k) as i32,
+                    bottom: row174 + bh,
+                },
+                D_DB_EXPORT,
+                "导出备份…",
+                !a.db_busy,
+            );
+            dlg_button(
+                hdc,
+                a,
+                s,
+                RECT {
+                    left: lx + (238.0 * k) as i32,
+                    top: row174,
+                    right: lx + (342.0 * k) as i32,
+                    bottom: row174 + bh,
+                },
+                D_DB_IMPORT,
+                "导入备份…",
+                !a.db_busy,
             );
             txt(
                 hdc,
@@ -24092,6 +24281,16 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
     if app_lock().ren_edit.is_some() {
         return;
     }
+    // 盘符、桌面入口（"此电脑"层的行）不在改名之列：提示一句就收，别把编辑框架上去。
+    if app_lock()
+        .entries
+        .get(idx)
+        .is_some_and(|e| is_protected_row(&e.path))
+    {
+        app_lock().msg = "这一项不能改名".to_string();
+        refresh(hwnd);
+        return;
+    }
     let (z, _) = layout(hwnd);
     let (r, text, keep, center, font, band) = {
         let mut g = app_lock();
@@ -25122,7 +25321,7 @@ unsafe fn sim_intro(hwnd: HWND) {
                 看过的图会自动入库；没打开过的文件夹，要自己加进来扫一次。\n\
                 \n\
                 1. 先把文件夹加进来（做一次就够）\n\
-                \u{3000}菜单「工具 → 缩略图数据库」→ 点「添加…」，选一个文件夹。\n\
+                \u{3000}菜单「数据库 → 缩略图数据库」→ 点「添加…」，选一个文件夹。\n\
                 \u{3000}子文件夹会一起扫；选好点「开始扫描」，等进度跑完。\n\
                 \u{3000}以后这个文件夹里看过的图都会自动入库，不用再扫。\n\
                 \n\
@@ -27440,10 +27639,9 @@ unsafe fn start_db_task(hwnd: HWND, kind: u8, src: Option<PathBuf>) {
             }
             1 => match src {
                 Some(p) => match db_export(&p) {
-                    Ok(n) => (
-                        format!("分类库已导出（{n} 个文件）：\n{}", p.display()),
-                        false,
-                    ),
+                    // 只产出一个压缩包；包里 catalog.tsv 之外还带了哪个上一版/临时档
+                    // 不再逐个数（“（2 个文件）”那种写法让人以为产出了两个包）。
+                    Ok(_) => (format!("数据库已备份：\n{}", p.display()), false),
                     Err(e) => (format!("导出失败：{e}"), false),
                 },
                 None => ("没有选择导出文件。".to_string(), false),
@@ -32063,6 +32261,16 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                     refresh(hwnd);
                 }
             }
+            D_DB_EXPORT | D_DB_IMPORT => {
+                // 从维护页发起导出/导入：先把这页收掉，再走菜单同一条链。
+                // 选择器/确认框的叠层（dlg_hold）只有一层，页不收的话点完
+                // 选择器弹出的确认框会被静默吞掉（open_ask 见 hold 占用就 return）。
+                let cmd = if id == D_DB_EXPORT { M_DBBACKUP } else { M_DBIMPORT };
+                close_dlg(hwnd);
+                if !app_lock().db_busy {
+                    command(hwnd, cmd);
+                }
+            }
             D_DB_MOVE => {
                 pick_folder_dc(
                     hwnd,
@@ -33360,6 +33568,16 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 if dbl {
                     drop(g);
                     tree_toggle_keep(hwnd, k, k as i32 * rh - tscroll);
+                } else if path == "此电脑" {
+                    // 「此电脑」有真实的列表层（列全部盘符）：单击跟普通文件夹一样切目录，
+                    // 双击仍只开合节点。其余虚拟根（网络/收藏夹/最近访问）没有列表层，
+                    // 维持只选中。
+                    g.tree_noscroll = true;
+                    g.tsel_row = k;
+                    g.goto(&path, hwnd, true);
+                    drop(g);
+                    request_pv(hwnd);
+                    refresh(hwnd);
                 } else {
                     g.tsel = path.clone();
                     g.tsel_row = k;
@@ -34018,7 +34236,7 @@ unsafe fn key(hwnd: HWND, vk: u32) {
         CHAR_SWALLOW.store(true, Ordering::SeqCst);
     }
     let quick = match vk {
-        0x70 => Some(M_HELP),
+        0x70 => Some(M_ABOUT),
         0x71 => Some(M_RENAME),
         0x74 => Some(M_RESCAN),
         0x2E => Some(if shift { M_DEL_PERM } else { M_DEL }),
@@ -34282,10 +34500,20 @@ impl App {
         if self.has_up && i == 0 {
             "..".to_string()
         } else {
-            let Some(e) = self.entries.get(i) else {
-                return String::new();
-            };
-            let name = stem(&e.path);
+        let Some(e) = self.entries.get(i) else {
+            return String::new();
+        };
+        // "此电脑"层的盘符按左树同一口径显示卷标（"本地磁盘 (C:)"）；
+        // stem 只会给出 "C:"，资源管理器这一层也是卷标打头。
+        if is_drive_root(&e.path) {
+            return vol_name(&e.path);
+        }
+        // 桌面入口（"此电脑"层第一格）按左树根、收藏夹/最近访问的叫法写作「桌面」，
+        // 别冒出英文 Desktop。
+        if desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(&e.path)) {
+            return "桌面".to_string();
+        }
+        let name = stem(&e.path);
             if e.is_dir || !hide_ext_on() {
                 return name.to_string();
             }
@@ -34628,13 +34856,7 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
             vec![
                 BItem::submenu("皮肤", sk),
                 BItem::submenu("图标", ly),
-                BItem::submenu(
-                    "密度",
-                    vec![
-                        BItem::new("标准", M_DENS + 1),
-                        BItem::new("宽松", M_DENS + 2),
-                    ],
-                ),
+                // 密度撤了（2026-11-29 他定）：一档到底按标准走，注册表里的旧值也不再读。
                 // 图标互动：全软件同一档（`iconzoom::mode`），查看窗、编辑窗都跟着换。
                 BItem::submenu(
                     "图标互动",
@@ -35249,7 +35471,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
                     refresh(hwnd);
                 }
                 None => {
-                    app_lock().msg = "已经在盘根".to_string();
+                    app_lock().msg = "已经在最上层".to_string();
                     refresh(hwnd);
                 }
             }
@@ -35511,6 +35733,12 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 }
                 (false, _) => app_lock().selected_paths(),
             };
+            // 特殊行不进剪贴板的剪切账：粘不出东西，也删不掉本尊。
+            if id == M_CUT && paths.iter().any(|p| is_protected_row(p)) {
+                app_lock().msg = "这一项不能剪切".to_string();
+                refresh(hwnd);
+                return;
+            }
             let cut = id == M_CUT;
             let r = clip::copy_paths(&paths, cut);
             let ok = r.is_ok();
@@ -35709,6 +35937,12 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 refresh(hwnd);
                 return;
             }
+            // "此电脑"层的落点全是特殊行（盘符、桌面）：不进回收站，提示一句就收。
+            if paths.iter().any(|p| is_protected_row(p)) {
+                app_lock().msg = "这一项不能删除".to_string();
+                refresh(hwnd);
+                return;
+            }
             let perm = id == M_DEL_PERM;
             let res = if perm {
                 clip::delete_permanent(&paths)
@@ -35841,28 +36075,14 @@ unsafe fn command(hwnd: HWND, id: usize) {
         M_SKIN_SET => open_dlg(hwnd, DlgKind::Skin),
         M_CATDB => open_dlg(hwnd, DlgKind::CatDb),
         M_THUMBDB => open_dlg(hwnd, DlgKind::ThumbDb),
-        M_HELP => open_ask(
-            hwnd,
-            "帮助",
-            "星雨图片查看器\n\
-             \n\
-             一款 Windows 看图软件，界面照 ACDSee 3.0 那一套布局重排了一遍。\n\
-             在看图之外加了三样：图片管理（按类别把图归起来）、以图搜图（找长得像的图）、参考图画布（把图浮在别的软件上当对照）。",
-            false,
-            0,
-        ),
         M_NEWWIN => {
             if let Ok(exe) = std::env::current_exe() {
                 let d = app_lock().dir.clone();
                 let _ = std::process::Command::new(exe).arg(d).spawn();
             }
         }
-        M_REF => {
-            // 底坞那枚和右键那条是同一个动作：开这根线；再点一次收掉。
-            xsee_host::line::toggle(hwnd);
-            refresh(hwnd);
-        }
         M_HANG => {
+            // 底坞那枚、格子右键、查看窗工具条走同一条：挂上选中这几张。
             // 大图态点这三样先退回浏览页（他 2026-11-09 定）：动作结果得在主页面上看。
             if xsee_host::viewer::is_open() && !xsee_host::viewer::is_leaving() {
                 leave_viewer_now(hwnd);
@@ -36000,10 +36220,9 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 hwnd,
                 "导出数据库",
                 &init,
-                vec![
-                    ("数据库备份压缩包".to_string(), vec!["zip".to_string()]),
-                    ("所有文件".to_string(), Vec::new()),
-                ],
+                // 只留一档：备份永远是 zip，「所有文件」档只会把 catalog.tsv 这类
+                // 杂件列出来还选不得，连带把过滤器胶囊带出来占地方（两档才显示）。
+                vec![("数据库备份压缩包".to_string(), vec!["zip".to_string()])],
                 "zip",
                 &def,
                 |hwnd, p| unsafe {
@@ -36037,10 +36256,8 @@ unsafe fn command(hwnd: HWND, id: usize) {
                     hwnd,
                     "选择要导入的数据库压缩包",
                     &init,
-                    vec![
-                        ("数据库备份压缩包".to_string(), vec!["zip".to_string()]),
-                        ("所有文件".to_string(), Vec::new()),
-                    ],
+                    // 同导出：只认 zip 一档，「所有文件」选了也解不开包，纯噪音。
+                    vec![("数据库备份压缩包".to_string(), vec!["zip".to_string()])],
                     false,
                     |hwnd, files| unsafe {
                         let Some(first) = files.into_iter().next() else {
@@ -36318,6 +36535,8 @@ unsafe fn command(hwnd: HWND, id: usize) {
         i if i == M_WALL + 1 => set_wallpaper(hwnd, 1),
         i if i == M_WALL + 2 => set_wallpaper(hwnd, 2),
         M_ABOUT => {
+            // 「帮助」并进来了（2026-11-28 他定）：参考图画布原来只有帮助里提，
+            // 其余（图片管理、以图搜图）整理那一行本来就写了。
             let n = theme::skins().len();
             let ver = env!("CARGO_PKG_VERSION");
             open_ask(
@@ -36326,10 +36545,11 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 &format!(
                     "星雨图片查看器（Xsee）· 版本 {ver}\n\
                      作者：星雨文成\n\
-                     用 Rust 写的本地图片浏览与整理工具，窗口全部自绘。\n\
+                     一款 Windows 看图软件，用 Rust 写成，窗口全部自绘。\n\
                      \n\
                      · 浏览：文件夹树 + 缩略图四档视图，双击看大图\n\
                      · 整理：分类库、以图搜图、批量重命名、格式转换、文件关联\n\
+                     · 参考：参考图画布——把图浮在别的软件上当对照\n\
                      · 外观：皮肤系统（当前 {n} 套），配色和图标都能换\n\
                      · 格式：JPG PNG BMP GIF TIFF ICO WebP HEIC PSD 与常见 RAW\n\
                      \n\
@@ -36370,14 +36590,6 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 }
             }
             theme::save_layout(Some(key));
-        }
-        i if i >= M_DENS && i < M_DENS + 3 => {
-            let d = DENS[i - M_DENS];
-            let mut g = app_lock();
-            if g.density != d {
-                g.density = d.to_string();
-                g.restyle(hwnd);
-            }
         }
         // 图标互动换档：只换那个全局模式，下一帧所有窗口按新的那一档画。
         i if i >= M_IFX && i < M_IFX + M_IFX_N => {
@@ -41011,7 +41223,7 @@ mod tests {
     fn rows_of(tree: &[Node]) -> Vec<String> {
         let mut r = Vec::new();
         flat_tree(tree, 0, &mut r);
-        r.into_iter().map(|(_, p, _, _)| p).collect()
+        r.into_iter().map(|(_, p, _, _, _)| p).collect()
     }
 
     /// 顶层「桌面」和 C 盘链下的桌面路径一模一样：开合只能碰被点的那一行。

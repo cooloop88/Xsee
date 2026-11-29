@@ -15,7 +15,7 @@ use crate::glyphs::{self, Glyph};
 use crate::theme::{Skin, cref};
 use crate::ui::control::{Role, State, Ui, Variant};
 use crate::ui::paint_gdi;
-use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, StateRole, Surface, TextRole};
+use crate::ui::palette::{AccentRole, BorderRole, SkinRoles, Surface, TextRole};
 use crate::ui::tokens::{Space, Tokens};
 
 // ───────────────────────────── 滚动条 ─────────────────────────────
@@ -208,77 +208,6 @@ pub fn sort_arrow(asc: bool) -> &'static str {
     if asc { "▲" } else { "▼" }
 }
 
-/// 列头条。每列都登记命中（点列排序、拖列边界都查这张表），悬停那一列字转主文。
-/// 返回压在指针下面的那一列（给拖动列宽用）。
-// 审计留档（2026-11-04）：暂无宿主。主窗列表仍自己画表头，等列表绘制迁移后接上。
-pub unsafe fn draw_header(
-    hdc: HDC,
-    ui: &mut Ui,
-    tk: &Tokens,
-    skin: &Skin,
-    on: u32,
-    cols: &[Col],
-    hot: Option<usize>,
-    font: windows::Win32::Graphics::Gdi::HFONT,
-) -> Option<usize> {
-    for (i, c) in cols.iter().enumerate() {
-        if c.rect.right <= c.rect.left || c.rect.bottom <= c.rect.top {
-            continue;
-        }
-        let st = State {
-            hover: hot == Some(i),
-            ..State::default()
-        };
-        ui.add(c.id, Role::ListHeader, Variant::Plain, c.rect, st);
-        let spec = paint_gdi::resolve(
-            Role::ListHeader,
-            Variant::Plain,
-            &st,
-            skin,
-            tk,
-            c.rect.bottom - c.rect.top,
-            on,
-        );
-        // 表头底归宿主（它骑在面板上），这一层只管字与箭头
-        let mut rr = c.rect;
-        rr.left += tk.space(Space::Sm);
-        rr.right -= tk.space(Space::Sm);
-        // 表头悬停与列表行同一条：字取主题色本体，不按底挑黑白。
-        let ink = if st.hover {
-            skin.accent(AccentRole::Base)
-        } else {
-            spec.text
-        };
-        if let Some(asc) = c.sort {
-            let aw = tk.space(Space::Md);
-            let mut ar = rr;
-            ar.left = (ar.right - aw).max(rr.left);
-            paint_gdi::text(
-                hdc,
-                &ar,
-                sort_arrow(asc),
-                ink,
-                font,
-                windows::Win32::Graphics::Gdi::DT_RIGHT
-                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
-                    | windows::Win32::Graphics::Gdi::DT_VCENTER,
-            );
-            rr.right = ar.left - tk.space(Space::Xs);
-        }
-        paint_gdi::text(
-            hdc,
-            &rr,
-            c.label,
-            ink,
-            font,
-            windows::Win32::Graphics::Gdi::DT_SINGLELINE
-                | windows::Win32::Graphics::Gdi::DT_VCENTER
-                | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
-        );
-    }
-    hot.filter(|i| *i < cols.len())
-}
-
 // ───────────────────────────── 展开三角 ─────────────────────────────
 
 /// 三角本体占的方框：贴着行首，垂直居中。常态不铺底，只有三角自己。
@@ -308,41 +237,6 @@ pub fn expander_hit(area: RECT, tk: &Tokens) -> RECT {
         right: cx + w,
         bottom: cy + h,
     }
-}
-
-/// 实心三角：`open` 朝下、收起朝右（和原来那枚 `tri` 同一个朝向，不翻面）。
-// 审计留档（2026-11-04）：暂无宿主。目录树的三角仍由主窗自己画，等树迁移后接上。
-pub unsafe fn draw_expander(
-    hdc: HDC,
-    ui: &mut Ui,
-    id: usize,
-    tk: &Tokens,
-    skin: &Skin,
-    area: RECT,
-    open: bool,
-    hover: bool,
-) {
-    let b = expander_box(area, tk);
-    let hit = expander_hit(area, tk);
-    let st = State {
-        hover,
-        ..State::default()
-    };
-    ui.add_hit(id, Role::Expander, Variant::Plain, b, hit, st);
-    let c = if hover {
-        skin.accent(AccentRole::Base)
-    } else {
-        skin.text(TextRole::Secondary)
-    };
-    let d = (b.right - b.left) / 3;
-    tri(
-        hdc,
-        (b.left + b.right) / 2,
-        (b.top + b.bottom) / 2,
-        d,
-        c,
-        open,
-    );
 }
 
 /// 实心三角。原来树、类别、工具栏、路径栏各写一份，朝向还都靠一个 `bool` 控制。
@@ -402,42 +296,6 @@ pub fn splitter_hit(r: RECT, tk: &Tokens) -> RECT {
     }
 }
 
-/// 栏宽分隔条。**注册时用外扩后的命中带，绘制仍按调用方给的矩形**——所以把
-/// `add_hit` 用在 `add` 的位置上，别用零面积那条自己去登记（`hit()` 会直接判无效）。
-// 审计留档（2026-11-04）：暂无宿主。栏间分隔条仍自己画，等分栏改造后接上。
-pub unsafe fn draw_splitter(
-    hdc: HDC,
-    ui: &mut Ui,
-    id: usize,
-    tk: &Tokens,
-    skin: &Skin,
-    r: RECT,
-    hover: bool,
-) {
-    let hit = splitter_hit(r, tk);
-    let st = State {
-        hover,
-        ..State::default()
-    };
-    ui.add_hit(id, Role::Splitter, Variant::Plain, r, hit, st);
-    if !hover || r.bottom <= r.top {
-        return;
-    }
-    let cx = (r.left + r.right) / 2;
-    let w = tk.px(1.0).max(1);
-    let band = RECT {
-        left: cx - w / 2,
-        top: r.top,
-        right: cx - w / 2 + w,
-        bottom: r.bottom,
-    };
-    fill_solid(
-        hdc,
-        &band,
-        skin.state_bg(StateRole::Hover, skin.surface(Surface::Base)),
-    );
-}
-
 // ───────────────────────────── 三态勾选 ─────────────────────────────
 
 /// 勾选的三态。半选不再另起一支色：横杠与勾同色，只靠形状区分。
@@ -477,27 +335,6 @@ pub fn check_box(r: RECT, tk: &Tokens) -> RECT {
         right: left + d,
         bottom: top + d,
     }
-}
-
-/// 画一枚三态勾选。整行都能点，方框只是它的落笔位置。
-// 审计留档（2026-11-04）：暂无宿主。已被 `draw_checkbox_at` 取代（新版由
-// `ui::kit::checkbox` 显式给方框）；保留旧签名给"自带 4px 内衬"的历史调用点，
-// 不再新增使用者。
-pub unsafe fn draw_checkbox3(
-    hdc: HDC,
-    ui: &mut Ui,
-    id: usize,
-    tk: &Tokens,
-    skin: &Skin,
-    r: RECT,
-    st: State,
-    mark: Check3,
-) {
-    let b = check_box(r, tk);
-    if b.right <= b.left {
-        return;
-    }
-    draw_checkbox_at(hdc, ui, id, tk, skin, b, r, st, mark);
 }
 
 /// 方框落点由调用方给的那一版：`ui::kit::checkbox` 用它把方框贴在宿主行首，
@@ -559,22 +396,6 @@ pub unsafe fn draw_checkbox_at(
         }
         Check3::Off => {}
     }
-}
-
-/// 格右上角那一枚多选勾：只画，不登记（整格才是命中件）。
-// 审计留档（2026-11-04）：暂无宿主。勾形由 `draw_checkbox_at` 内联画，
-// 这里保留独立入口给表格里只有"勾/叉"一格的场景，等表格迁移后接上。
-pub unsafe fn check_mark(hdc: HDC, tk: &Tokens, cell: RECT, c: u32) {
-    let d = tk.px(16.0).max(10);
-    let inset = tk.space(Space::Xs);
-    let b = RECT {
-        left: cell.right - d - inset,
-        top: cell.top + inset,
-        right: cell.right - inset,
-        bottom: cell.top + inset + d,
-    };
-    let rad = tk.radius(d);
-    glass::card(hdc, &b, rad, c, c, 0);
 }
 
 /// 类别 / 图块左上角那一枚 pin：一个小圆点，颜色走中性档。
@@ -665,65 +486,6 @@ pub fn band_t(motion: f64, t: f64) -> f64 {
     if p < 0.0 { 0.0 } else { p }
 }
 
-/// 缩略图未就绪的占位带：一条淡光横着扫过格子。画但不登记命中。
-// 审计留档（2026-11-04）：暂无宿主。缩略图"生成中"的走马灯仍由主窗自己画，
-// 等列表卡片迁移后接上。
-pub unsafe fn pending_band(hdc: HDC, _tk: &Tokens, skin: &Skin, cell: RECT, motion: f64, t: f64) {
-    if cell.right <= cell.left || cell.bottom <= cell.top {
-        return;
-    }
-    let w = ((cell.right - cell.left) as f64 * 0.34).round().max(8.0) as i32;
-    let phase = band_t(motion, t);
-    let span = (cell.right - cell.left) + 2 * w;
-    let x = cell.left - w + (span as f64 * phase).round() as i32;
-    let band = RECT {
-        left: x,
-        top: cell.top,
-        right: x + w,
-        bottom: cell.bottom,
-    };
-    glass::blend(
-        hdc,
-        &band,
-        skin.tint_on(skin.surface(Surface::Raised), 0.10),
-        40,
-    );
-}
-
-/// 分组标题（扫描名单、文件关联那几处）：一条发丝 + 一行次文，只有一份实现。
-// 审计留档（2026-11-04）：暂无宿主。分节小标题仍由左栏/详情栏自己画，
-// 等侧栏统一绘制后接上。
-pub unsafe fn section_title(
-    hdc: HDC,
-    tk: &Tokens,
-    skin: &Skin,
-    r: RECT,
-    title: &str,
-    font: windows::Win32::Graphics::Gdi::HFONT,
-) {
-    if r.right <= r.left || r.bottom <= r.top {
-        return;
-    }
-    let mut tr = r;
-    tr.left += tk.space(Space::Sm);
-    paint_gdi::text(
-        hdc,
-        &tr,
-        title,
-        skin.text(TextRole::Secondary),
-        font,
-        windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER,
-    );
-    let w = tk.px(1.0).max(1);
-    let line = RECT {
-        left: r.left + tk.space(Space::Sm),
-        top: r.bottom - w,
-        right: r.right - tk.space(Space::Sm),
-        bottom: r.bottom,
-    };
-    fill_solid(hdc, &line, skin.border(BorderRole::Hair));
-}
-
 /// 铺一块实色矩形。控件层不存 alpha，这一支只用于实色。
 unsafe fn fill_solid(hdc: HDC, r: &RECT, c: u32) {
     if r.right <= r.left || r.bottom <= r.top {
@@ -739,6 +501,7 @@ mod tests {
     use super::*;
     use crate::theme::glass_skin;
     use crate::ui::control::{Fill, Ui};
+    use crate::ui::palette::StateRole;
 
     fn track() -> RECT {
         RECT {

@@ -98,7 +98,6 @@ enum K {
     ZoomIn,
     Fit,
     Actual,
-    Big,
     Refresh,
     /// 宿主菜单命令号：查看器自己办不了，原样交给宿主（右键菜单搬上来的那几枚）。
     Ctx(usize),
@@ -329,7 +328,6 @@ struct Cur {
 enum ZoomOp {
     By(f64),
     Actual,
-    Fit,
 }
 
 struct Zones {
@@ -1358,14 +1356,6 @@ pub fn shown() -> Option<String> {
         .and_then(|c| c.files.get(c.idx).cloned())
 }
 
-/// 当前这张图在屏幕上的矩形。编辑器从那扇窗里打开时，图要从这儿飞过去。
-pub fn image_screen_rect() -> Option<RECT> {
-    let g = app_lock();
-    g.as_ref()
-        .map(|c| c.last_img)
-        .filter(|r| r.right > r.left && r.bottom > r.top)
-}
-
 pub fn title() -> String {
     let g = app_lock();
     let Some(c) = g.as_ref() else {
@@ -2321,20 +2311,14 @@ unsafe fn paint_bar(hdc: HDC, row: u32, r: RECT, room: &RECT) {
     let isz = Tokens::new(k).icon_fit(bh);
     // 底坞按钮图标之间的缝：基准 4 设计像素，再叠 `g.icon` 超过 18 的那一截。
     let gp = Tokens::new(k).icon_gap(4.0).max(1);
-    // 分隔线一族（高、左右留白、占宽）与主窗底坞同一个判据：稿子档 .dsep 是
-    // 18 高、左右各 8；老皮肤仍是 24 高、各 5。占宽 `sepw` 必须跟实排用同一组数，
+    // 分隔线的高与左右留白全软件只有一份：`glass::vsep_metrics`（稿子档 .dsep，
+    // 18 高、左右各 8；2026-11-29 撤掉按 `sf.frame` 分的第二档 24/各 5，六张
+    // frame=1 皮肤在这里一起归队）。占宽 `sepw` 必须跟实排用同一组数，
     // 否则算总宽与实际排出来的位置对不上，整条坞会左右偏。
+    // 线宽仍是这支线自己的 1 物理像素——那不是两档口径，别并进 `rule_lw`。
     let clean = crate::frame::style().is_none();
-    let sepm = if clean {
-        (8.0 * k).round() as i32
-    } else {
-        (5.0 * k).round() as i32
-    };
-    let seph = if clean {
-        (18.0 * k).round() as i32
-    } else {
-        (24.0 * k).round() as i32
-    };
+    let (vsep_cell, vsep_lw, seph) = crate::glass::vsep_metrics(&t, false);
+    let sepm = (vsep_cell - vsep_lw) / 2;
     let sepw = (1.0 * k).round().max(1.0) as i32 + sepm * 2;
     let painter = ICON_FN.load(Ordering::SeqCst);
     let (hot_i, _bar_t, pin) = {
@@ -3125,14 +3109,6 @@ fn run(k: K) -> Act {
             show(current());
             Act::Nothing
         }
-        K::Big => {
-            if let Some(c) = app_lock().as_mut() {
-                c.mode = Mode::Fit;
-                c.pending_zoom = None;
-            }
-            show(current());
-            Act::Nothing
-        }
         K::Refresh => {
             // 刷新要真重解：内存里那几帧和手上这个记录一起抹掉。
             frame_clear();
@@ -3241,10 +3217,6 @@ fn settle_zoom(c: &mut Cur) {
             c.mode = Mode::Actual;
             c.scale = 1.0;
             center_on(c, aw, ah);
-        }
-        ZoomOp::Fit => {
-            c.mode = Mode::Fit;
-            c.scale = 1.0;
         }
     }
     // 这一下已经按新倍率摆好了，锁定翻页挂的那笔居中就不用再来一次

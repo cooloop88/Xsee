@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, EC_LEFTMARGIN, EC_RIGHTMARGIN, ES_AUTOHSCROLL, ES_CENTER, ES_MULTILINE,
     ES_NUMBER, ES_RIGHT, GetClientRect, GetParent, HMENU, PostMessageW, SWP_NOACTIVATE,
     SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_GETFONT,
-    WM_KEYDOWN, WM_PASTE, WM_SETFONT, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WM_KEYDOWN, WM_PASTE, WM_SETFONT, WM_SIZE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::HSTRING;
 
@@ -436,6 +436,14 @@ unsafe extern "system" fn edit_proc(
     if msg == WM_SETFONT {
         let r = DefSubclassProc(h, msg, wp, lp);
         // 换字体后行高变了，光标那一条得重新铺回中线。
+        apply_band(h, BAND_MARGIN.load(Ordering::Relaxed) as i32);
+        return r;
+    }
+    if msg == WM_SIZE {
+        let r = DefSubclassProc(h, msg, wp, lp);
+        // 多行框一改尺寸就把排版矩形重铺回客户区顶上（EM_SETRECT 的既定行为），
+        // 字和光标跟着一起偏上——搜索胶囊摊开那 0.16s 每一帧都在 SetWindowPos。
+        // 尺寸落定后按同一档内距把行高那一条再铺回中线，EM_SETRECTNP 不重画不闪。
         apply_band(h, BAND_MARGIN.load(Ordering::Relaxed) as i32);
         return r;
     }

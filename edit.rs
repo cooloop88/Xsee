@@ -4,98 +4,10 @@
 use image::RgbaImage;
 use image::imageops::FilterType;
 
-/// 自动调整：每个通道各自拉满直方图；本来就从 0 铺到 255 的通道不动。
-pub fn auto_adjust(img: &mut RgbaImage) {
-    let mut lo = [255u8; 3];
-    let mut hi = [0u8; 3];
-    for p in img.pixels() {
-        for c in 0..3 {
-            lo[c] = lo[c].min(p.0[c]);
-            hi[c] = hi[c].max(p.0[c]);
-        }
-    }
-    let mut keep = [false; 3];
-    for c in 0..3 {
-        keep[c] = hi[c] == lo[c] || (lo[c] == 0 && hi[c] == 255);
-    }
-    if keep.iter().all(|k| *k) {
-        return;
-    }
-    let lut = channel_lut(lo, hi, keep);
-    apply_lut(img, &lut);
-}
-
-/// 标准化：三个通道共用一组最小/最大值，只拉伸整体明暗。
-pub fn normalize(img: &mut RgbaImage) {
-    let mut lo = 255u8;
-    let mut hi = 0u8;
-    for p in img.pixels() {
-        for c in 0..3 {
-            lo = lo.min(p.0[c]);
-            hi = hi.max(p.0[c]);
-        }
-    }
-    if hi == lo || (lo == 0 && hi == 255) {
-        return;
-    }
-    let lut = channel_lut([lo; 3], [hi; 3], [false; 3]);
-    apply_lut(img, &lut);
-}
-
-fn channel_lut(lo: [u8; 3], hi: [u8; 3], keep: [bool; 3]) -> [[u8; 256]; 3] {
-    let mut lut = [[0u8; 256]; 3];
-    for c in 0..3 {
-        for v in 0..256usize {
-            lut[c][v] = if keep[c] {
-                v as u8
-            } else {
-                let d = (hi[c] as f32 - lo[c] as f32).max(1.0);
-                (255.0 * (v as f32 - lo[c] as f32) / d)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-        }
-    }
-    lut
-}
-
 fn apply_lut(img: &mut RgbaImage, lut: &[[u8; 256]; 3]) {
     for p in img.pixels_mut() {
         for c in 0..3 {
             p.0[c] = lut[c][p.0[c] as usize];
-        }
-    }
-}
-
-/// 色相/饱和度：色相加角度（-180..180），饱和度乘系数，亮度加偏移（-1..1）。
-pub fn hue_sat(img: &mut RgbaImage, hue_deg: f64, sat: f64, bright: f64) {
-    let hs = hue_deg / 360.0;
-    let bo = bright;
-    for p in img.pixels_mut() {
-        let r = p.0[0] as f64 / 255.0;
-        let g = p.0[1] as f64 / 255.0;
-        let b = p.0[2] as f64 / 255.0;
-        let (mut h, mut s, mut l) = rgb_to_hsl(r, g, b);
-        h = (h + hs).rem_euclid(1.0);
-        s = (s * sat).clamp(0.0, 1.0);
-        l = (l + bo).clamp(0.0, 1.0);
-        let (nr, ng, nb) = hsl_to_rgb(h, s, l);
-        let a = p.0[3];
-        p.0 = [
-            (nr * 255.0).round() as u8,
-            (ng * 255.0).round() as u8,
-            (nb * 255.0).round() as u8,
-            a,
-        ];
-    }
-}
-
-/// 颜色均衡：三个通道各加一个偏移，-100..100 映射到 -255..255。
-pub fn color_balance(img: &mut RgbaImage, dr: f64, dg: f64, db: f64) {
-    let sh = [dr, dg, db].map(|d| (d / 100.0 * 255.0).round() as i32);
-    for p in img.pixels_mut() {
-        for c in 0..3 {
-            p.0[c] = (p.0[c] as i32 + sh[c]).clamp(0, 255) as u8;
         }
     }
 }
@@ -334,55 +246,6 @@ pub fn flip_v(img: &RgbaImage) -> RgbaImage {
     image::imageops::flip_vertical(img)
 }
 
-/// 任意角度旋转，双线性取样，画布扩大到刚好装下，空白处透明。
-pub fn rotate_any(img: &RgbaImage, deg: f64) -> RgbaImage {
-    let a = deg.to_radians();
-    let (s, c) = (a.sin().abs(), a.cos().abs());
-    let nw = (img.width() as f64 * c + img.height() as f64 * s)
-        .ceil()
-        .max(1.0) as u32;
-    let nh = (img.width() as f64 * s + img.height() as f64 * c)
-        .ceil()
-        .max(1.0) as u32;
-    let (cx, cy) = (img.width() as f64 / 2.0, img.height() as f64 / 2.0);
-    let (ncx, ncy) = (nw as f64 / 2.0, nh as f64 / 2.0);
-    let (sin, cos) = (a.sin(), a.cos());
-    let mut out = RgbaImage::new(nw, nh);
-    for y in 0..nh {
-        for x in 0..nw {
-            let dx = x as f64 + 0.5 - ncx;
-            let dy = y as f64 + 0.5 - ncy;
-            let sx = cos * dx + sin * dy + cx - 0.5;
-            let sy = -sin * dx + cos * dy + cy - 0.5;
-            if sx < 0.0
-                || sy < 0.0
-                || sx >= img.width() as f64 - 1.0
-                || sy >= img.height() as f64 - 1.0
-            {
-                continue;
-            }
-            let x0 = sx.floor() as u32;
-            let y0 = sy.floor() as u32;
-            let fx = sx - x0 as f64;
-            let fy = sy - y0 as f64;
-            let p00 = img.get_pixel(x0, y0).0;
-            let p10 = img.get_pixel(x0 + 1, y0).0;
-            let p01 = img.get_pixel(x0, y0 + 1).0;
-            let p11 = img.get_pixel(x0 + 1, y0 + 1).0;
-            let mut q = [0u8; 4];
-            for k in 0..4 {
-                let v = p00[k] as f64 * (1.0 - fx) * (1.0 - fy)
-                    + p10[k] as f64 * fx * (1.0 - fy)
-                    + p01[k] as f64 * (1.0 - fx) * fy
-                    + p11[k] as f64 * fx * fy;
-                q[k] = v.round().clamp(0.0, 255.0) as u8;
-            }
-            out.put_pixel(x, y, image::Rgba(q));
-        }
-    }
-    out
-}
-
 pub fn resize(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
     image::imageops::resize(img, w.max(1), h.max(1), FilterType::Lanczos3)
 }
@@ -393,59 +256,6 @@ pub fn crop(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> RgbaImage {
     let w = w.max(1).min(img.width() - x);
     let h = h.max(1).min(img.height() - y);
     image::imageops::crop_imm(img, x, y, w, h).to_image()
-}
-
-fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    if (max - min).abs() < 1e-9 {
-        return (0.0, 0.0, l);
-    }
-    let d = max - min;
-    let s = if l > 0.5 {
-        d / (2.0 - max - min)
-    } else {
-        d / (max + min)
-    };
-    let h = if max == r {
-        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
-    } else if max == g {
-        ((b - r) / d + 2.0) / 6.0
-    } else {
-        ((r - g) / d + 4.0) / 6.0
-    };
-    (h, s, l)
-}
-
-fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
-    if s <= 0.0 {
-        return (l, l, l);
-    }
-    let q = if l < 0.5 {
-        l * (1.0 + s)
-    } else {
-        l + s - l * s
-    };
-    let p = 2.0 * l - q;
-    let f = |mut t: f64| {
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    (f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
 }
 
 // ---------------------------------------------------------------- 只改标记的方向旋转

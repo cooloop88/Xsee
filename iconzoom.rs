@@ -156,11 +156,7 @@ pub const GRP_RAIL: u64 = 2;
 pub const GRP_TITLE: u64 = 3;
 pub const GRP_PATH: u64 = 4;
 pub const GRP_TABS: u64 = 5;
-pub const GRP_POP: u64 = 6;
 pub const GRP_VDOCK: u64 = 7;
-pub const GRP_ETOOL: u64 = 8;
-pub const GRP_ERAIL: u64 = 9;
-
 pub fn key(group: u64, id: u64) -> u64 {
     (group << 40) | id
 }

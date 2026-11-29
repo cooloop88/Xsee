@@ -174,21 +174,6 @@ impl CamConst {
 /// 全局相机常量表。首次 `lookup` 时从 `resources/camconst.json` 懒加载。
 static STORE: OnceLock<CameraStore> = OnceLock::new();
 
-/// 显式初始化：用自定义路径加载（应在首次 `lookup` 前调用）。
-/// 返回 `Err` 表示文件读取/解析失败；成功但重复初始化时返回 `Ok(())`。
-pub fn init_file(path: impl AsRef<Path>) -> Result<(), String> {
-    let store = CameraStore::load_from_file(path.as_ref())?;
-    let _ = STORE.set(store); // 已经初始化过则保留先前的表
-    Ok(())
-}
-
-/// 从字符串初始化（测试/自定义 camconst 内容用）。重复初始化不会替换已存在的表。
-pub fn init_str(text: &str) -> Result<(), String> {
-    let store = CameraStore::from_str(text)?;
-    let _ = STORE.set(store);
-    Ok(())
-}
-
 /// ART camconst.json 原文，编译期编进二进制——单文件分发脱离源码目录也能用。
 const BUILTIN_CAMCONST: &str = include_str!("resources/camconst.json");
 
@@ -219,11 +204,6 @@ fn store() -> &'static CameraStore {
 /// 去掉 model 里的 make 前缀后再拼 `MAKE ...` 等多种键。
 pub fn lookup(make: &str, model: &str, iso: i32) -> Option<CamConst> {
     store().lookup(make, model, iso)
-}
-
-/// 同 `lookup`，但使用显式传入的 store（用于已解析好表的调用方）。
-pub fn lookup_in(store: &CameraStore, make: &str, model: &str, iso: i32) -> Option<CamConst> {
-    store.lookup(make, model, iso)
 }
 
 /// 仅供测试/诊断：解析一段 camconst JSONC 文本成 `CameraStore`。

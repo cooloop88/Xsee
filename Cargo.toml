@@ -13,8 +13,9 @@ strip = true
 # 整个巨型 bin（browse.rs 三万多行），改一行 editor.rs 全量重编实测 5 分 51 秒；
 # 而且 LTO 会把 incremental 增量编译直接废掉，cgu=1 也没法局部重编——那份
 # `incremental = true` 等于白写。改成默认 16 个 cgu、不跑 LTO，增量才真正生效。
-# 代价：运行时通常差 1~3%，exe 略大。出正式版时把这两行临时改回
-# `lto = "thin"` / `codegen-units = 1` 再编一次即可。
+# 代价：运行时通常差 1~3%，exe 略大。
+# 2026-11-29 他点名按 LTO 编：改回极限档（bin 改动实测 16 秒、lib 改动仍全量）。
+# 同日他又点名改回增量开发态：翻回下面两行（现行）。
 lto = false
 codegen-units = 16
 # 增量编译：改一个模块后只重建变了的 CGU。前提是上面两条别改回极限档。
@@ -283,14 +284,14 @@ name = "rawbench"
 path = "bin/rawbench.rs"
 
 # GPU RLD oracle：CPU artalgo_rld_sharpen vs WGSL 逐位对拍 + 计时
-[[bin]]
-name = "gpu_oracle"
-path = "bin/gpu_oracle.rs"
-
 # 横评画幅对齐探针：不同家输出尺寸不同时 SAD 搜索像素偏移
 [[bin]]
 name = "align_probe"
 path = "bin/align_probe.rs"
+
+[[bin]]
+name = "gpu_oracle"
+path = "bin/gpu_oracle.rs"
 
 
 # 缩放口径探针：查看器各态要的盒子 vs 实际出图宽高，抓"预览顶替真解码"的糊

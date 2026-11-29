@@ -16,7 +16,7 @@ use crate::glyphs;
 use crate::theme::Skin;
 use crate::ui::control::{Role, State, Ui, Variant};
 use crate::ui::paint_gdi;
-use crate::ui::palette::{BorderRole, IconRole, SkinRoles, Surface, TextRole};
+use crate::ui::palette::{BorderRole, IconRole, SkinRoles, TextRole};
 use crate::ui::tokens::{Space, Tokens};
 
 /// 标题条本体（可拖）的稳定 id。宿主自己的按钮 id 从别的段取，不与之相撞。
@@ -306,23 +306,6 @@ unsafe fn shell_face_ex<F: FnOnce(HDC)>(
     glass::ring(hdc, &rect, rad, edge);
 }
 
-/// 对话框壳：圆角 `Frame`、弹层底、一圈细边。
-// 审计留档（2026-11-04）：暂无宿主。对话框边框仍自己画，等对话框绘制迁移后接上。
-pub unsafe fn draw_frame(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT) {
-    if rect.right <= rect.left || rect.bottom <= rect.top {
-        return;
-    }
-    let rad = tk.radius(rect.bottom - rect.top);
-    glass::card(
-        hdc,
-        &rect,
-        rad,
-        skin.surface(Surface::Popup),
-        skin.border(BorderRole::Soft),
-        0,
-    );
-}
-
 /// 标题条：一条发丝 + 一行字。那条底归磨砂（三个数），这里只画线与字。
 // 审计留档（2026-11-04）：暂无宿主。标题条仍由各对话框自己画，
 // 等对话框绘制迁移到本模块后接上。
@@ -391,35 +374,11 @@ pub unsafe fn draw_close(hdc: HDC, tk: &Tokens, skin: &Skin, rect: RECT, st: Sta
     glyphs::stroke_svg(hdc, x, y, u, ink, 1.4, "M0.5 0.5 6.5 6.5 M6.5 0.5 0.5 6.5");
 }
 
-/// 按钮排的落笔与登记。返回排好的矩形，宿主按同一个顺序取 `Btn` 的 id 就能对上。
-///
-/// 这里只剩「等宽 / 右对齐 / 间距」的排列；每一颗的高度、底、边、字都调
-/// [`crate::ui::kit::action_button`] 那一处——与转换页、主窗对话框、编辑窗同源。
-pub unsafe fn draw_btn_row(
-    hdc: HDC,
-    ui: &mut Ui,
-    tk: &Tokens,
-    skin: &Skin,
-    on: u32,
-    right: i32,
-    bottom: i32,
-    btns: &[Btn],
-    pt: (i32, i32),
-    font: HFONT,
-) -> Vec<RECT> {
-    let rects = btn_rects(right, bottom, btns.len(), tk);
-    for (b, slot) in btns.iter().zip(rects.iter()) {
-        let (r, st, variant) =
-            crate::ui::kit::action_button(hdc, tk, skin, *slot, b.label, true, font, on, pt);
-        ui.add(b.id, Role::Button, variant, r, st);
-    }
-    rects
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::glass_skin;
+    use crate::ui::palette::{SkinRoles, Surface};
 
     fn bar() -> RECT {
         RECT {

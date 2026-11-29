@@ -122,13 +122,3 @@ pub fn inflate_rect(r: RECT, m: i32) -> RECT {
         bottom: r.bottom + m,
     }
 }
-
-/// 动画脏区 = 上一帧矩形 ∪ 这一帧矩形，四边再让出影子余量。
-pub fn anim_dirty(prev: Option<RECT>, cur: RECT, margin: i32) -> RECT {
-    let mut d: Option<RECT> = None;
-    if let Some(p) = prev {
-        union_rect(&mut d, inflate_rect(p, margin));
-    }
-    union_rect(&mut d, inflate_rect(cur, margin));
-    d.unwrap_or(cur)
-}

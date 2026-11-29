@@ -309,23 +309,6 @@ fn ensure(fg: u32, bg: u32, min: f64) -> u32 {
     fg
 }
 
-/// 悬浮玻璃那一版专用的配色：整套钉死成设计稿那八个值，换皮肤也不跟着走。
-/// 皮肤在这版里只管字族、字号、图标库和密度，颜色一律用它 —— 这就是"配色和稿子一致"。
-// 稿子那批几何数（面包屑字号、视图分段钮、底坞图标、条目高与圆角）全部搬进 `ui::tokens`，
-// 这一组按稿子语义起的别名（面包屑字号、分段钮、坞图标、条目高与圆角）跟着退场。
-// 留着名字，就还会留着「档位改了、窗口仍读旧数」的第二次决定；窗口一律
-// `Tokens::new(k).size / space / icon / radius_of`，改数值只改 `ui/tokens.rs` 那一张表。
-/// 「图标 + 悬停出字」这一族控件的统一色阶：浏览左栏、浏览底坞、顶条 ☰、
-/// 查看器与编辑器的底坞全部用它。同一个状态下图标与文字必须同色——
-/// 以前各处各写一档灰（0xb6bfc9 / 0xc2cad4 / ink2），摆在一起就明暗不均。
-/// 悬停不另设颜色，一律取皮肤主色 `skin.acc`，和"选中"共用同一支。
-///
-/// 原来这里钉着一支 `UI_INK = 0xbcc5cf`，和皮肤里那七支分栏笔色是同一件事两个出处。
-/// 按定案收进中性档：图标常态 = 次级文字那一档（`Skin::bar` 的回落值），符号删掉。
-/// 副作用是出厂那套深皮下图标会暗一圈（0xbcc5cf → `ink_dim`），这是减肥的预定变化，
-/// 收口拍图时单独看这一处。
-/// 禁用：图标和文字一起退到这一档，不要再单独把图标压暗。
-pub const UI_INK_OFF: u32 = Visual::DEFAULTS.ink_off();
 /// 界面上分得出来的七块地方。每块一支笔，图标和文字共用（`UI_INK` 那条规矩：
 /// 同一状态下图标与文字必须同色，所以不是一栏一对，是一栏一支）。
 /// 键写进皮肤文件（`ink_top=0x…`），中文名只给皮肤设置页看。
@@ -655,7 +638,6 @@ pub const Z_TREE: usize = 3;
 pub const Z_PV: usize = 4;
 pub const Z_GRID: usize = 5;
 pub const Z_ORG: usize = 6;
-pub const Z_STATUS: usize = 7;
 pub const Z_POPUP: usize = 8;
 pub const Z_DLG: usize = 9;
 
@@ -669,19 +651,6 @@ pub const Z_DLG: usize = 9;
 pub const FONT_STD_DEF: i32 = 12;
 pub const FONT_TITLE_DEF: i32 = 15;
 
-/// 每一块的正文平时用的是哪一支笔。状态栏、预览详情靠次文画，其余靠正文。
-/// 逐块字色退场后这张表只给 `zone_theme` 的旧路径兜底，设置页不再按它取色。
-pub const ZONE_INK: [&str; NZ] = [
-    "ink", "ink", "ink", "ink", "dim", "ink", "ink", "dim", "ink", "ink",
-];
-
-/// 缩略图下缘那枚格式牌（JPG/PNG…）不算版块：它只压在图上、不参与十块的排版，
-/// 字号和字色单独存两项。字号没单独设过就跟着「缩略图标题」那一块走，
-/// 字色默认白字（黑描边兜底，深浅底都立得住）。
-pub const BADGE_INK: u32 = Visual::DEFAULTS.badge_ink();
-/// 右栏标签页文字的统一字色。没单独设过就用玻璃调色板里那一档正文色，
-/// 和页里原来各处语义色最接近（深色纱上立得住）。
-pub const TAB_INK: u32 = 0xee_f0_f2;
 /// 皮肤里可调的视觉数值。每一项都是 `Option`：`None` = 跟 [`Visual::DEFAULTS`] 走。
 /// 默认值只写在 `DEFAULTS` 里一份，`ui::tokens` 的几何常量都由它现算。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1315,13 +1284,6 @@ pub fn visual_is_default(v: &Visual, key: &str) -> bool {
 /// 把某一组的 Visual 字段全部置 None（等价于恢复这一组的出厂值）。
 pub fn visual_reset_group(v: &mut Visual, group: &str) {
     for k in VISUAL_KEYS.iter().filter(|k| k.group == group) {
-        visual_clear(v, k.key);
-    }
-}
-
-/// 全部 Visual 字段回到「没设过」。
-pub fn visual_reset_all(v: &mut Visual) {
-    for k in VISUAL_KEYS.iter() {
         visual_clear(v, k.key);
     }
 }
