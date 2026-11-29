@@ -225,6 +225,128 @@ unsafe fn sheet_sets(path: &str) {
     );
 }
 
+
+/// 每套一张图：全部具名槽按 00 参考的顺序画。report.csv（xicon_refill 干跑产物）
+/// 在旁边就按 IoU 从低到高排（最可疑的排最前），没有就按参考序。
+/// 旁边落一个 .txt 索引：格子号 → 名字 / IoU / 上游名，目检时对着查。
+unsafe fn sheet_packs(outdir: &str) {
+    use std::collections::HashMap;
+    // 参考名序：从 00 套的 [n=] 行抽（这套必须是全的，它是 206 名的出处）
+    let mut ref_names: Vec<String> = Vec::new();
+    let skin = xsee_host::theme::skin_dir().join("图标");
+    if let Ok(text) = std::fs::read_to_string(skin.join("00-tabler_line.icons")) {
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with("[n=") && l.ends_with(']') {
+                ref_names.push(l[3..l.len() - 1].to_string());
+            }
+        }
+    }
+    // report.csv: pack,name,anchor,lib_icon,kw,iou,style → (pack,name) → iou
+    let mut iou_map: HashMap<(String, String), f64> = HashMap::new();
+    let mut icon_map: HashMap<(String, String), String> = HashMap::new();
+    let rep = outdir_parent(outdir).join("report.csv");
+    if let Ok(text) = std::fs::read_to_string(&rep) {
+        for (i, line) in text.lines().enumerate() {
+            if i == 0 {
+                continue;
+            }
+            let f: Vec<&str> = line.split(',').collect();
+            if f.len() >= 6 {
+                if let Ok(v) = f[5].parse::<f64>() {
+                    iou_map.insert((f[0].to_string(), f[1].to_string()), v);
+                    icon_map.insert((f[0].to_string(), f[1].to_string()), f[3].to_string());
+                }
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(outdir);
+    let cols = 8usize;
+    let chunk = 48usize;
+    let all = glyphs::all();
+    for set in all.iter() {
+        // 这套缺的名（report 里有的按 IoU 升序，其余按参考序）排在前面
+        let mut order: Vec<(String, f64)> = Vec::new();
+        for name in &ref_names {
+            let k = (set.key.to_string(), name.clone());
+            let v = iou_map.get(&k).copied().unwrap_or(9.0);
+            order.push((name.clone(), v));
+        }
+        let mut weak: Vec<(String, f64)> = order
+            .iter()
+            .filter(|(_, v)| *v < 9.0)
+            .map(|(n, v)| (n.clone(), *v))
+            .collect();
+        weak.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        let mut names: Vec<String> = weak.into_iter().map(|(n, _)| n).collect();
+        names.extend(order.iter().filter(|(_, v)| *v >= 9.0).map(|(n, _)| n.clone()));
+        let total = names.len();
+        for (c, part) in names.chunks(chunk).enumerate() {
+            let rows = part.len().div_ceil(cols) as i32;
+            let gut = 170;
+            let s = surf(
+                gut + cols as i32 * CELL + 2 * PAD,
+                rows * (CELL + LABEL + 8) + 2 * PAD + LABEL,
+            );
+            say(
+                &s,
+                PAD,
+                PAD / 2,
+                4000,
+                &format!("{}  分片 {}/{}  共 {}（IoU 低→高，9=原有）", set.key, c + 1, total.div_ceil(chunk), total),
+                DIM,
+            );
+            let mut idx_lines: Vec<String> = Vec::new();
+            for (i, name) in part.iter().enumerate() {
+                let cx = gut + PAD + (i % cols) as i32 * CELL;
+                let cy = PAD + LABEL + (i / cols) as i32 * (CELL + LABEL + 8);
+                let k = (set.key.to_string(), name.clone());
+                let (g, fb) = match set.glyph_named(name) {
+                    Some(g) => (Some(g), false),
+                    None => (menuicons::named(name), true),
+                };
+                match g {
+                    Some(g) => put(&s, g, cx + (CELL - 26) / 2, cy),
+                    None => {
+                        let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0050_6070));
+                        let ob = SelectObject(s.hdc, HGDIOBJ(pen.0));
+                        let _ = Rectangle(s.hdc, cx + 8, cy + 8, cx + CELL - 8, cy + CELL - 8);
+                        SelectObject(s.hdc, ob);
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                    }
+                }
+                let iou_s = iou_map
+                    .get(&k)
+                    .map(|v| format!(" iou={v:.2}"))
+                    .unwrap_or_default();
+                let ic = icon_map.get(&k).map(|v| format!(" <- {}", v)).unwrap_or_default();
+                say(&s, cx - 8, cy + 27, CELL + 16, &format!("#{}", i + c * chunk + 1), DIM);
+                idx_lines.push(format!("#{} {}{}{}", i + c * chunk + 1, name, iou_s, ic));
+            }
+            let out = format!(
+                "{}/{}-{}.png",
+                outdir,
+                set.key,
+                c + 1
+            );
+            save(&s, &out);
+            kill(&s);
+            let _ = std::fs::write(
+                format!("{}/{}-{}.txt", outdir, set.key, c + 1),
+                idx_lines.join("\n"),
+            );
+        }
+    }
+    println!("具名槽总表 {} 套 → {}", all.len(), outdir);
+}
+
+fn outdir_parent(outdir: &str) -> std::path::PathBuf {
+    std::path::Path::new(outdir)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
 /// 底坞那 8 枚功能图形：一行一套，缺这套的画 Tabler 兜底那枚并在名字前打个叹号。
 /// 分片存盘（每片 12 套），一张图三四千像素高会被压缩，看不出笔画对错。
 unsafe fn sheet_named(path: &str) {
@@ -322,6 +444,8 @@ fn main() {
             sheet_sets(&out);
         } else if args.iter().any(|a| a == "--named") {
             sheet_named(&out);
+        } else if args.iter().any(|a| a == "--packs") {
+            sheet_packs(&out);
         } else {
             sheet_menu(&out);
         }
