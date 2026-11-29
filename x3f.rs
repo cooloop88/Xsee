@@ -163,7 +163,7 @@ fn img_hdr(f: &mut File, s: &Sec) -> Option<ImgHdr> {
 /// 对齐、顶行在下标 0。后来的机型（SD14/DP1…）改成 `THUMB_JPEG`（format 18），
 /// 那段是标准 JPEG，这里顺手也认。
 pub fn preview_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     let secs = sections(&mut f)?;
     let mut plain: Option<ImgHdr> = None;
     let mut jpeg: Option<ImgHdr> = None;
@@ -365,7 +365,7 @@ fn camf_matrix(cam: &mut Cam, name: &str, e: &[u8], vo: usize) {
 
 /// 显影口径的成图尺寸（`ActiveImageArea` 含端点，SD9 是 2268×1512）。
 pub fn size(path: &str) -> Option<(u32, u32)> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     let secs = sections(&mut f)?;
     let cam = camf_of(&mut f, &secs)?;
     let mut raw = None;
@@ -439,7 +439,7 @@ fn read_sym(nodes: &[Node], br: &mut Bits) -> i16 {
 /// （高 5 位是码长，低 27 位是码字）→ 位流 → 每行 u32 行偏移表。
 /// 每行从 `[offset; 3]` 起累加，所以**行与行完全独立**，可以并行。
 pub fn intermediate(path: &str) -> Option<Intermediate> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     let secs = sections(&mut f)?;
     let mut raw: Option<ImgHdr> = None;
     for s in &secs {

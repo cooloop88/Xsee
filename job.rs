@@ -442,7 +442,7 @@ fn grow_to_full(path: &str, buf: &mut Vec<u8>) -> bool {
     if len == 0 || len > SINGLE_READ_MAX || buf.len() as u64 > len {
         return false;
     }
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Ok(mut f) = crate::fsx::open_read(path) else {
         return false;
     };
     if f.seek(SeekFrom::Start(buf.len() as u64)).is_err() {
@@ -582,7 +582,7 @@ fn image_lib_decode(path: &str) -> Option<image::DynamicImage> {
         // 扩展名不在 image 库的名单里就拒绝解（Hasselblad 的 .3FR 正是 TIFF 外壳、
         // IFD0 存着一张 218×290 的机内预览）：按字节重认一次格式再解。
         Err(_) => {
-            let f = std::fs::File::open(path).ok()?;
+            let f = crate::fsx::open_read(path).ok()?;
             let mut lim = image::Limits::default();
             lim.max_alloc = Some(4 * 1024 * 1024 * 1024);
             let mut r = image::ImageReader::new(std::io::BufReader::new(f))
@@ -938,7 +938,7 @@ fn read_all_max(path: &str, max: u64) -> Option<Vec<u8>> {
     if len > max {
         return None;
     }
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     // 预留要能失败：几百 MB 这一笔在内存吃紧时（同时六路大图）是会分配不出来的，
     // `Vec::with_capacity` 失败直接 abort，进程当场没、连 panic 日志都没有。
     // 预留失败就当"这条整份读不进来"，让调用方回落按文件名解——慢一点，但不崩。
@@ -1750,7 +1750,7 @@ pub fn decode_tier(path: &str, bw: u32, bh: u32) -> Option<View> {
     if !crate::screen::has_tier(path) {
         return None;
     }
-    let f = std::fs::File::open(path).ok()?;
+    let f = crate::fsx::open_read(path).ok()?;
     let mut d = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
     d.read_info().ok()?;
     let info = d.info()?;

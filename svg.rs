@@ -527,7 +527,7 @@ fn clamp_side(w: f32, h: f32) -> (u32, u32) {
 }
 
 fn read_text(path: &str) -> Option<String> {
-    let f = std::fs::File::open(path).ok()?;
+    let f = crate::fsx::open_read(path).ok()?;
     let mut buf = Vec::with_capacity(64 * 1024);
     f.take(HEAD).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())

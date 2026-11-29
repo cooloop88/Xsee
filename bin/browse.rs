@@ -4583,10 +4583,12 @@ impl App {
     fn apply_sort(&mut self) {
         // "此电脑"层（桌面在首、盘符按字母）的序是设计序，不进排序——
         // 跟文件选择器那一层同一个口径，点列头/选排列都不改这一层的摆法。
+        // 但 sort_fit_src 得照跑：从分类页带着「按入库时间」切过来，排序键要归位，
+        // 不然排序菜单的勾停在旧档上。
+        self.sort_fit_src();
         if self.dir == Path::new("此电脑") {
             return;
         }
-        self.sort_fit_src();
         if self.entries.is_empty() {
             return;
         }
@@ -10141,6 +10143,12 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     let full = a.label().replace('/', "\\");
     let mut segs: Vec<(String, String)> = Vec::new(); // (显示字, 跳转目标；空 = 不可跳)
     if a.src == Src::Folder {
+        // 盘符路径把「此电脑」摆在最前（他 2026-11-29 定）：这一层现在是真实存在的
+        // 列表层（列桌面+盘符），点面包屑第一段就能跳过去，跟资源管理器的地址链
+        // 同款。网络路径（\\server\…）不摆——「网络」没有对应的列表层，摆了是死段。
+        if full.len() >= 2 && full.as_bytes()[1] == b':' {
+            segs.push(("此电脑".to_string(), "此电脑".to_string()));
+        }
         let parts: Vec<&str> = full.split('\\').filter(|t| !t.is_empty()).collect();
         if let Some(first) = parts.first() {
             // 分隔符就是画出来的那道 `\`（2026-11-29 他定：斜杠一律这个方向，
@@ -34509,8 +34517,14 @@ impl App {
             return vol_name(&e.path);
         }
         // 桌面入口（"此电脑"层第一格）按左树根、收藏夹/最近访问的叫法写作「桌面」，
-        // 别冒出英文 Desktop。
-        if desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(&e.path)) {
+        // 别冒出英文 Desktop。先用零成本的后缀闸滤掉绝大多数格子，
+        // desktop_dir()（env + is_dir）只在像桌面的路径上才真正问一次。
+        if e.path.len() >= 8
+            && e.path
+                .get(e.path.len() - 7..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case("Desktop"))
+            && desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(&e.path))
+        {
             return "桌面".to_string();
         }
         let name = stem(&e.path);
@@ -35652,6 +35666,12 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 refresh(hwnd);
                 return;
             }
+            // "此电脑"层同样没有落地目录：进去得先选一个盘。
+            if app_lock().dir == Path::new("此电脑") {
+                app_lock().msg = "此电脑这一层不能新建文件夹，请先进一个盘".to_string();
+                refresh(hwnd);
+                return;
+            }
             let dir = app_lock().dir.clone();
             let mut name = "新建文件夹".to_string();
             let mut n = 2;
@@ -35843,6 +35863,12 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 refresh(hwnd);
                 return;
             }
+            // "此电脑"层没有落地目录，别让粘贴拿系统报错糊脸。
+            if app_lock().dir == Path::new("此电脑") {
+                app_lock().msg = "此电脑这一层不能粘贴，请先进一个盘或文件夹".to_string();
+                refresh(hwnd);
+                return;
+            }
             // 截图槽里那张每次粘贴都取走，不管这一趟用不用得上
             let shot_v = shot::take_slot();
             let (paths, cut) = clip::clipboard_paths();
@@ -35944,18 +35970,48 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 return;
             }
             let perm = id == M_DEL_PERM;
-            let res = if perm {
+            let mut res = if perm {
                 clip::delete_permanent(&paths)
             } else {
                 clip::delete_to_recycle(&paths)
             };
+            // 120 = 系统拒收（受保护位置/权限，C 盘根目录的文件都这样）：像资源管理器
+            // 那样给一条提权后路——问一句，同意就弹系统授权框，删除方式照旧
+            // （进回收站/彻底删）。否就到此为止，问话里已把原因说清。
+            if res
+                .as_ref()
+                .map(|_| false)
+                .unwrap_or_else(|e| e.contains("代码 120"))
+            {
+                let want = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        &windows::core::HSTRING::from(
+                            "系统不给删这个文件：它多半带着「需要管理员权限」的标记（C 盘根目录这类受保护位置的文件都这样）。\n\n要现在弹出系统授权框、用管理员权限删除吗？删除方式照旧：进回收站 / 彻底删。",
+                        ),
+                        &windows::core::HSTRING::from("删除失败"),
+                        MB_YESNO | MB_ICONWARNING,
+                    )
+                };
+                if want != IDYES {
+                    refresh(hwnd);
+                    return;
+                }
+                res = match clip::elevated_delete(&paths, perm, hwnd) {
+                    Ok(true) => Ok(paths.len()),
+                    Ok(false) => {
+                        app_lock().msg = "已取消管理员删除".to_string();
+                        refresh(hwnd);
+                        return;
+                    }
+                    Err(e2) => Err(e2),
+                };
+            }
             // 删除失败要弹一个确认框：只写状态栏一行太容易漏看。
-            // 最常见的失败是文件被占用（NTFS 把「未共享删除」报成 ACCESS_DENIED，
-            // 资源管理器就写成「需要管理员权限」），所以正文里直接给出处置办法。
+            // 文案在 clip::del_err_text 按原码分流（120=受保护位置/权限，其余=占用），
+            // 这里只管原样展示。
             if let Err(ref e) = res {
-                let body = format!(
-                    "{e}\n\n文件可能正被其他程序打开（本软件的缩略图预览也会占用）。\n关掉占用它的程序后重试；仍失败可用管理员权限删除。"
-                );
+                let body = e.clone();
                 unsafe {
                     MessageBoxW(
                         Some(hwnd),

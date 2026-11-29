@@ -2737,7 +2737,12 @@ fn scan() -> Registry {
         if f.name.is_empty() || files.iter().any(|(_, e, _)| e.name == f.name) {
             continue;
         }
-        let group = rel.split(['/', '\\']).next().unwrap_or("").to_string();
+        // 组名 = rel 首段（浅色/深色）；直接摆在皮肤/顶层（rel 不带 /）的，
+        // 按盘上同档口径归「皮肤」组——盘上扫描对 皮肤/ 本身就是取的目录名。
+        let group = match rel.split_once(['/', '\\']) {
+            Some((g, _)) => g.to_string(),
+            None => "皮肤".to_string(),
+        };
         files.push((PathBuf::new(), f, group));
     }
     // 内置那一套也混进同一份清单：排序、重名、默认三件事跟盘上的皮肤走同一条

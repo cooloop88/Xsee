@@ -2,6 +2,7 @@
 
 use std::{
   fmt::Debug,
+  os::windows::fs::OpenOptionsExt,
   fs::File,
   io::Cursor,
   iter::repeat,
@@ -27,7 +28,11 @@ enum RawSourceImpl {
 
 impl RawSource {
   pub fn new(path: &Path) -> std::io::Result<Self> {
-    let file = File::open(path)?;
+    let file = std::fs::OpenOptions::new()
+      .read(true)
+      // 回收站删除要 FILE_SHARE_DELETE：后台正显影的 RAW 也得允许删。
+      .share_mode(0x1 | 0x2 | 0x4)
+      .open(path)?;
     let mmap = unsafe { MmapOptions::new().populate().map(&file)? };
     #[cfg(unix)]
     {

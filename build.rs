@@ -214,3 +214,7 @@ fn build_skins_data(manifest: &Path) {
         println!("cargo:warning=skins_data.rs 写不出来，出厂皮肤/图标档退回盘上那套");
     }
 }
+
+// 注：内嵌皮肤的菜单分组取 rel 首段（浅色/深色）——theme.rs scan() 那头做。
+// 直接摆在 皮肤/ 顶层（rel 不带 /）的按盘上同档口径归「皮肤」组，scan() 里同一条
+// 三元逻辑管两种来源，这里不用特判。

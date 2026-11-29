@@ -18,7 +18,7 @@ fn best(run: &mut dyn FnMut() -> bool) -> f64 {
 
 /// 只读文件头 29 字节的 IHDR，不整读文件。
 fn ihdr(path: &str) -> Option<(u32, u32, u32, u32)> {
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = xsee_host::fsx::open_read(path).ok()?;
     let mut b = [0u8; 29];
     std::io::Read::read_exact(&mut f, &mut b).ok()?;
     Some((

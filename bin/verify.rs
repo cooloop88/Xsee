@@ -85,7 +85,7 @@ fn rot(path: &str) {
 }
 
 fn io(path: &str) {
-    let mut f = match std::fs::File::open(path) {
+    let mut f = match xsee_host::fsx::open_read(path) {
         Ok(f) => f,
         Err(e) => {
             println!("打不开 {path}：{e}");

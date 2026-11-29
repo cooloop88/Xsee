@@ -182,7 +182,7 @@ fn emit_band(
 /// 这么多像素，一律 None，让调用方回落到档内预览。
 pub fn decode(path: &str) -> Option<Psd> {
     let len = metadata(path).ok()?.len() as usize;
-    let mut f = BufReader::with_capacity(1 << 20, File::open(path).ok()?);
+    let mut f = BufReader::with_capacity(1 << 20, crate::fsx::open_read(path).ok()?);
     let mut head = [0u8; 26];
     f.read_exact(&mut head).ok()?;
     if head[..4] != *b"8BPS" {

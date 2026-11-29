@@ -1,7 +1,6 @@
 //! 档内预览与文件头信息：巨型文件不解全图，直接用它自带的缩略图；
 //! 尺寸和方向只读文件头，不为拿两个数字去开一次解码器。
 
-use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -88,7 +87,7 @@ pub fn is_heic(path: &str) -> bool {
 }
 
 pub fn read_head(path: &str, n: usize) -> Option<Vec<u8>> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     let mut v = vec![0u8; n];
     let mut got = 0usize;
     while got < n {
@@ -108,7 +107,7 @@ fn read_at(path: &str, off: usize, len: usize) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_PREVIEW {
         return None;
     }
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     f.seek(SeekFrom::Start(off as u64)).ok()?;
     let mut v = vec![0u8; len];
     f.read_exact(&mut v).ok()?;
@@ -121,7 +120,7 @@ fn read_upto(path: &str, off: usize, len: usize) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_PREVIEW {
         return None;
     }
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     f.seek(SeekFrom::Start(off as u64)).ok()?;
     let mut v = vec![0u8; len];
     let mut got = 0usize;

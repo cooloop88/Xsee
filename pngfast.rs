@@ -10,7 +10,6 @@
 
 use crate::View;
 use png::Decoder;
-use std::fs::File;
 use std::io::BufReader;
 use std::io::Read;
 
@@ -25,7 +24,7 @@ pub fn enabled(path: &str) -> bool {
 /// 8000×6000 的 16bit PNG WIC 整幅解要 5 秒，这条路 1.5 秒；
 /// 小图仍留给 WIC，不动它们既有的 alpha/缩放口径。
 pub fn big(path: &str) -> bool {
-    let Ok(mut f) = File::open(path) else {
+    let Ok(mut f) = crate::fsx::open_read(path) else {
         return false;
     };
     let mut h = [0u8; 33];
@@ -50,7 +49,7 @@ pub fn decode_view_emit(
     bh: u32,
     emit: &mut dyn FnMut(View),
 ) -> Option<View> {
-    let file = File::open(path).ok()?;
+    let file = crate::fsx::open_read(path).ok()?;
     let mut decoder = Decoder::new(BufReader::with_capacity(1 << 20, file));
     // 直接出 8bit：16bit 源在解码阶段就 strip，省一半内存和一遍转换。
     decoder.set_transformations(png::Transformations::normalize_to_color8());

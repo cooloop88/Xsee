@@ -13,7 +13,6 @@
 //!
 //! 出图交给 `job::tone_map`，和旧路共用同一条色调映射，保证观感一致。
 
-use std::fs::File;
 use std::io::BufReader;
 
 use exr::prelude::*;
@@ -284,7 +283,7 @@ fn decode_view_inner(
     bh: u32,
     mut emit: Option<&mut dyn FnMut(View)>,
 ) -> Option<View> {
-    let file = File::open(path).ok()?;
+    let file = crate::fsx::open_read(path).ok()?;
     let reader = exr::block::read(BufReader::with_capacity(1 << 20, file), false).ok()?;
     // 和 image 库的 OpenExrDecoder 同一个选层口径：第一个非 deep、含 R/G/B 的层。
     let hi = reader.headers().iter().position(|h| {

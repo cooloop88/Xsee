@@ -169,7 +169,7 @@ impl Default for Watermark {
 /// 解成绿色横条且不报错。CMYK 交回 image 处理，它认 Adobe 反相那套。
 fn decode_jpeg(path: &str) -> Option<RgbaImage> {
     use jpeg_decoder::PixelFormat;
-    let f = File::open(path).ok()?;
+    let f = crate::fsx::open_read(path).ok()?;
     let mut d = jpeg_decoder::Decoder::new(std::io::BufReader::new(f));
     d.read_info().ok()?;
     let px = d.decode().ok()?;
@@ -878,7 +878,7 @@ fn jpeg_exif(img: &RgbaImage, src: Option<&str>, opt: &Opt) -> Option<Vec<u8>> {
 /// 从源文件前 1 MB 里找 APP1 Exif 段，返回含 "Exif\0\0" 的整段负载。
 fn source_exif(src: &str) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut f = File::open(src).ok()?;
+    let mut f = crate::fsx::open_read(src).ok()?;
     let mut data = vec![0u8; 1024 * 1024];
     let n = f.read(&mut data).ok()?;
     data.truncate(n);

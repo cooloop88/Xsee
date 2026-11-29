@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_CANCELLED, GlobalFree, HANDLE, HGLOBAL,
+};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -21,8 +23,11 @@ use windows::Win32::UI::Shell::{
     CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, FILEOPERATION_FLAGS, FO_DELETE,
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_SILENT,
     FileOperation, HDROP, IFileOperation, IFileOperationProgressSink, IShellItem,
-    SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW,
+    SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHCreateItemFromParsingName,
+    SHFILEOPSTRUCTW, ShellExecuteExW, SHFileOperationW, SHELLEXECUTEINFOW,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{HSTRING, PCWSTR};
 
 fn wide_list(paths: &[String]) -> Vec<u16> {
@@ -451,25 +456,66 @@ pub fn paste_into(
     (done, skip + more, err)
 }
 
+/// FO_DELETE 跑一遍的结果：SHFileOperation 原码 + 有没有中途被打断。
+struct ShDelete {
+    code: i32,
+    aborted: bool,
+}
+
+/// 两个删除入口共用：只差 fFlags 上一个 ALLOWUNDO，重试也用同一把。
+unsafe fn sh_delete_once(from: &[u16], undo: bool) -> ShDelete {
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: ((if undo { FOF_ALLOWUNDO.0 } else { 0 })
+            | FOF_NOCONFIRMATION.0
+            | FOF_NOERRORUI.0
+            | FOF_SILENT.0) as u16,
+        ..Default::default()
+    };
+    let code = SHFileOperationW(&mut op);
+    ShDelete {
+        code,
+        aborted: op.fAnyOperationsAborted.as_bool(),
+    }
+}
+
+/// 删不动时的那一拍：后台解码（缩略图预热/预览，还有 WIC、LibRaw 自己开的句柄）
+/// 正读着的文件会顶回 120（DE_ACCESSDENIEDSRC）。解码窗口只有几十毫秒，等一拍
+/// 再试一次，"撞上正在解码"的失败就化掉了；真被别的程序锁着的话第二把照样失败。
+const DELETE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// 删除失败的完整提示，按原码分流。120（DE_ACCESSDENIEDSRC）最常见的原因不是
+/// 占用：直接放在 C 盘根这类受保护位置的文件会带上「需要管理员权限」的完整性
+/// 标记，文件是谁的都一样，普通权限删不动——旧文案把人往"关掉占用的程序"上引，
+/// 白折腾。这里把话说全，弹窗直接展示这一段。
+fn del_err_text(code: i32) -> String {
+    if code == 120 {
+        "删除失败，代码 120\n\n系统拒绝了这个删除，常见的两个原因：\n一是文件在受保护的位置（比如直接放在 C 盘根目录的文件会带上「需要管理员权限」的标记，跟是谁的文件无关）；\n二是真被别的程序占住了。\n在资源管理器里删一次（会弹授权确认就点掉），或把文件挪到普通文件夹后再删。".to_string()
+    } else {
+        format!(
+            "删除失败，代码 {code}\n\n文件可能正被其他程序打开（本软件的缩略图预览也会占用）。\n关掉占用它的程序后重试。"
+        )
+    }
+}
+
 /// 删除到回收站，确认框由调用方先问过。
 pub fn delete_to_recycle(paths: &[String]) -> Result<usize, String> {
     if paths.is_empty() {
         return Ok(0);
     }
     let from = wide_list(paths);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
-        ..Default::default()
-    };
-    let r = unsafe { SHFileOperationW(&mut op) };
-    if r != 0 {
-        return Err(format!("删除失败，代码 {r}"));
+    let mut res = unsafe { sh_delete_once(&from, true) };
+    if res.code != 0 {
+        std::thread::sleep(DELETE_RETRY_PAUSE);
+        res = unsafe { sh_delete_once(&from, true) };
+    }
+    if res.code != 0 {
+        return Err(del_err_text(res.code));
     }
     // 中途被打断（文件被占用跳过一类）时按失败报：宁可在库里留下几条死路径等
     // "检查数据库"清，也不能把还活着的文件从分类里摘掉。
-    if op.fAnyOperationsAborted.as_bool() {
+    if res.aborted {
         return Err("删除没有全部完成，文件可能有被占用的".to_string());
     }
     Ok(paths.len())
@@ -482,20 +528,82 @@ pub fn delete_permanent(paths: &[String]) -> Result<usize, String> {
         return Ok(0);
     }
     let from = wide_list(paths);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
-        ..Default::default()
-    };
-    let r = unsafe { SHFileOperationW(&mut op) };
-    if r != 0 {
-        return Err(format!("删除失败，代码 {r}"));
+    let mut res = unsafe { sh_delete_once(&from, false) };
+    if res.code != 0 {
+        std::thread::sleep(DELETE_RETRY_PAUSE);
+        res = unsafe { sh_delete_once(&from, false) };
     }
-    if op.fAnyOperationsAborted.as_bool() {
+    if res.code != 0 {
+        return Err(del_err_text(res.code));
+    }
+    if res.aborted {
         return Err("删除没有全部完成，文件可能有被占用的".to_string());
     }
     Ok(paths.len())
+}
+
+/// 提权删一遍（他 2026-11-29 定：删不动 120 的直接给一条 UAC 后路，学资源管理器）。
+/// 回收站语义照旧：进回收站走 VB FileIO 的 SendToRecycleBin，彻底删走
+/// Remove-Item -Force；文件夹分别用 DeleteDirectory / -Recurse。runas 起一个
+/// 隐藏的 powershell 干活，UAC 授权框由系统弹。
+/// 返回：Ok(true)=盘上已删干净；Ok(false)=授权框被取消（调用方安静收场）；
+/// Err=试了没删成。
+pub fn elevated_delete(paths: &[String], perm: bool, hwnd: windows::Win32::Foundation::HWND) -> Result<bool, String> {
+    let mut cmd = String::from("Add-Type -AssemblyName Microsoft.VisualBasic;");
+    for p in paths {
+        let q = p.replace("'", "''");
+        let dir = Path::new(p).is_dir();
+        if perm {
+            cmd.push_str(&format!(
+                "Remove-Item -LiteralPath '{q}' -Force{};",
+                if dir { " -Recurse" } else { "" }
+            ));
+        } else if dir {
+            cmd.push_str(&format!(
+                "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{q}','OnlyErrorDialogs','SendToRecycleBin');"
+            ));
+        } else {
+            cmd.push_str(&format!(
+                "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{q}','OnlyErrorDialogs','SendToRecycleBin');"
+            ));
+        }
+    }
+    let params = format!("-NoProfile -NonInteractive -Command \"{cmd}\"");
+    let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
+    let file: Vec<u16> = "powershell.exe".encode_utf16().chain([0]).collect();
+    let args: Vec<u16> = params.encode_utf16().chain([0]).collect();
+    let mut ei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NO_CONSOLE,
+        hwnd,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        if let Err(e) = ShellExecuteExW(&mut ei) {
+            return if GetLastError() == ERROR_CANCELLED {
+                Ok(false)
+            } else {
+                Err(format!("提权失败：{e}"))
+            };
+        }
+        // 等 UAC 决定 + 提权那一份删完（上限 30 秒）；完了按盘上实际状态说话。
+        if !ei.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(ei.hProcess, 30_000);
+            let _ = CloseHandle(ei.hProcess);
+        }
+    }
+    let left = paths.iter().filter(|p| Path::new(p).exists()).count();
+    if left == 0 {
+        Ok(true)
+    } else {
+        Err(format!(
+            "提权删除没删干净，盘上还剩 {left} 个。可在资源管理器里再试一次。"
+        ))
+    }
 }
 
 /// 把图片塞进剪贴板当 CF_DIB，Word/Photoshop 可以直接粘贴。

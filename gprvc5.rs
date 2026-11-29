@@ -203,7 +203,7 @@ fn head(d: &[u8]) -> Option<Head> {
 /// 只读 64KB 就够，不把 3.6MB 的压缩块也拖进内存。
 pub fn size(path: &str) -> Option<(u32, u32)> {
     use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
+    let mut f = crate::fsx::open_read(path).ok()?;
     let mut buf = vec![0u8; 64 * 1024];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
