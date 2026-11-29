@@ -1631,7 +1631,8 @@ impl Look {
     pub fn of(skin: &str) -> Look {
         let text = match skin_path(skin) {
             Some(p) => std::fs::read_to_string(&p).unwrap_or_default(),
-            None => String::new(),
+            // 编译进 exe 的出厂皮肤没有盘上文件：字体与视觉参数跟着同一份原文走。
+            None => embedded_skin_text(skin).map(str::to_string).unwrap_or_default(),
         };
         if text.trim().is_empty() {
             if skin == builtin_name() {
@@ -2644,6 +2645,24 @@ fn builtin_name() -> &'static str {
     N.get_or_init(|| parse(BUILTIN_SKIN).name)
 }
 
+/// 编译进 exe 的出厂皮肤按显示名取原文。清单在 `crate::skins_data::SKIN_FILES`
+/// （build.rs 扫 resources/skins 生成），名字以每份文件自己的 name= 为准；
+/// [`Look::of`] 在盘上找不到这一套时从这里取字体/视觉参数。
+fn embedded_skin_text(name: &str) -> Option<&'static str> {
+    static M: std::sync::OnceLock<std::collections::HashMap<String, &'static str>> =
+        std::sync::OnceLock::new();
+    let m = M.get_or_init(|| {
+        crate::skins_data::SKIN_FILES
+            .iter()
+            .filter_map(|(_, text)| {
+                let n = parse(text).name;
+                (!n.is_empty()).then_some((n, *text))
+            })
+            .collect()
+    });
+    m.get(name).copied()
+}
+
 /// 出厂默认的工具栏图标库（见 glyphs::all()）。没写过偏好就用它：
 /// 当前使用的那套 Phosphor 粗（key `ph_bold`），和内置皮肤凑成一整套外观。
 /// 图标文件同时编译进 exe（glyphs::BUILTIN_ICONS），单 exe 分发也有完整的一套。
@@ -2709,6 +2728,17 @@ fn scan() -> Registry {
             }
             files.push((p, f, group.clone()));
         }
+    }
+    // 编译进 exe 的出厂皮肤（build.rs 扫 resources/skins 生成）：盘上同名的一套
+    // 以盘上的为准——用户另存为/改过的那份才算他的，内置自动让位。
+    // 子目录名照旧做菜单分组（浅色/深色），没有盘上路径，覆盖/删除按"内置"处理。
+    for (rel, text) in crate::skins_data::SKIN_FILES {
+        let f = parse(text);
+        if f.name.is_empty() || files.iter().any(|(_, e, _)| e.name == f.name) {
+            continue;
+        }
+        let group = rel.split(['/', '\\']).next().unwrap_or("").to_string();
+        files.push((PathBuf::new(), f, group));
     }
     // 内置那一套也混进同一份清单：排序、重名、默认三件事跟盘上的皮肤走同一条
     // 规则，只是它没有盘上的路径——覆盖/删除要按"内置"处理。
@@ -4065,6 +4095,21 @@ mod tests {
         include_str!("resources/skins/皮肤/浅色/案纸·赭橙.skin"),
         [0xf4f5f7, 0x171b21, 0xb4530f, 0x794013, 0xffffff],
     )];
+
+    #[test]
+    fn builtin_skins_and_icons_are_compiled_in() {
+        // 出厂清单编进 exe（build.rs 扫 resources/skins 生成）：内置那套的字体字号
+        // 要能从清单里按名字取到，出厂默认图标档也必须在场。
+        assert!(crate::skins_data::ICON_FILES
+            .iter()
+            .any(|(p, _)| p.ends_with("05-ph_bold.icons")));
+        assert!(
+            embedded_skin_text(&builtin_name()).is_some(),
+            "内置皮肤 {} 没在出厂清单里",
+            builtin_name()
+        );
+        assert!(crate::skins_data::SKIN_FILES.len() >= 20);
+    }
 
     #[test]
     fn three_new_skins_parse_and_keep_five_bases() {

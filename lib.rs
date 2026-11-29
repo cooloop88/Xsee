@@ -55,6 +55,12 @@ pub mod scan;
 pub mod screen;
 pub mod shot;
 pub mod sim;
+/// 编译期资源表（build.rs 扫描 resources/skins 生成）：出厂皮肤与图标档的清单。
+/// 内容用 include_str! 直接编进 exe，运行时不依赖 exe 旁的 skins\ 目录；
+/// 盘上同名的文件仍以盘上为准。
+pub mod skins_data {
+    include!(concat!(env!("OUT_DIR"), "/skins_data.rs"));
+}
 pub mod svg;
 pub mod sysicon;
 pub mod theme;

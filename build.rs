@@ -146,6 +146,7 @@ fn main() {
     println!("cargo:rerun-if-changed=resources/fmt");
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    build_skins_data(&manifest);
     let resources = manifest.join("resources");
     if !resources.join("xsee.rc").is_file() || !resources.join("xsee.ico").is_file() {
         return;
@@ -168,5 +169,48 @@ fn main() {
         println!("cargo:rustc-link-arg-bins={}", out.display());
     } else {
         println!("cargo:warning=rc.exe 编译 xsee.rc 失败，图标未嵌入");
+    }
+}
+
+/// 递归收集一个资源目录下带指定扩展名的文件（相对路径，`/` 分隔）。
+fn collect_skins(dir: &Path, rel: &str, ext: &str, items: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        if p.is_dir() {
+            let rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            collect_skins(&p, &rel, ext, items);
+        } else if p.extension().and_then(|x| x.to_str()) == Some(ext) {
+            items.push(if rel.is_empty() { name } else { format!("{rel}/{name}") });
+        }
+    }
+}
+
+/// 把 resources/skins 下的出厂皮肤与图标档扫成一张编译期资源表（OUT_DIR/skins_data.rs），
+/// 表项是「相对 resources/skins 的路径 + include_str! 原文」。exe 从此自带全部皮肤与
+/// 图标档，不再依赖 exe 旁的 skins\ 目录；盘上的同名文件仍以盘上为准（用户另存为的
+/// 那份算他的）。加/删皮肤只要动这个目录再重编，不用改任何 Rust 代码。
+fn build_skins_data(manifest: &Path) {
+    println!("cargo:rerun-if-changed=resources/skins");
+    let root = manifest.join("resources").join("skins");
+    let mut out = String::from(
+        "// 本文件由 build.rs 扫描 resources/skins 生成，勿手改；加皮肤/图标档直接放文件。\n",
+    );
+    for (const_name, sub, ext) in [("SKIN_FILES", "皮肤", "skin"), ("ICON_FILES", "图标", "icons")] {
+        let mut items = Vec::new();
+        collect_skins(&root.join(sub), "", ext, &mut items);
+        items.sort();
+        out.push_str(&format!("pub static {const_name}: &[(&str, &str)] = &[\n"));
+        for rel in &items {
+            out.push_str(&format!(
+                "    ({rel:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/resources/skins/{sub}/{rel}\"))),\n"
+            ));
+        }
+        out.push_str("];\n");
+    }
+    let dst = PathBuf::from(env::var("OUT_DIR").unwrap()).join("skins_data.rs");
+    if std::fs::write(&dst, out).is_err() {
+        println!("cargo:warning=skins_data.rs 写不出来，出厂皮肤/图标档退回盘上那套");
     }
 }

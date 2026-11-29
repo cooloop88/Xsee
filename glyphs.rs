@@ -361,6 +361,22 @@ fn load_all() -> Vec<Set> {
     {
         loaded.push((2, builtin_default()));
     }
+    // 编译进 exe 的出厂图库（build.rs 扫 resources/skins/图标 生成）：盘上已有
+    // 同 key 的那套以盘上的为准，内置只补缺。序号照旧从文件名前缀取。
+    for (rel, text) in crate::skins_data::ICON_FILES {
+        let stem = rel.rsplit(['/', '\\']).next().unwrap_or(rel);
+        let ord = stem
+            .split('-')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(999);
+        if let Some(s) = parse_set_text(text) {
+            if loaded.iter().any(|(_, e)| e.key == s.key) {
+                continue;
+            }
+            loaded.push((ord, s));
+        }
+    }
     loaded.sort_by_key(|(o, _)| *o);
     loaded.into_iter().map(|(_, s)| s).collect()
 }
