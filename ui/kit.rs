@@ -763,6 +763,8 @@ pub unsafe fn tab_strip(
         0,
     );
     let field = skin.surface(Surface::Field);
+    // 选中与悬停共用同一支主题色块，不再给悬停另铺一档「深雾」，避免一排页签两种色。
+    let seg = skin.tint_on(field, 0.32);
     let ir = RECT {
         left: r.left + 1,
         top: r.top + 1,
@@ -777,14 +779,9 @@ pub unsafe fn tab_strip(
         let cl = cells[i];
         let on_tab = i == active;
         let hot_tab = i == hot && !on_tab;
-        if on_tab {
-            let seg = skin.tint_on(field, 0.32);
+        if on_tab || hot_tab {
             let cr = tk.radius(cl.bottom - cl.top);
             glass::fill_round(hdc, &cl, cr, cr, seg, 255);
-        } else if hot_tab {
-            let fog = skin.state_bg(StateRole::Hover, field);
-            let cr = tk.radius(cl.bottom - cl.top);
-            glass::fill_round(hdc, &cl, cr, cr, fog, 255);
         }
         let ink = if on_tab || hot_tab {
             skin.text(TextRole::Primary)
