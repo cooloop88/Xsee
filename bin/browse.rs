@@ -3511,6 +3511,26 @@ fn hide_ext_on() -> bool {
     HIDE_EXT.load(Ordering::Relaxed) == 1
 }
 
+/// 改名框里该显示什么：跟列表、格子同一口径。系统藏了已知后缀就只给主名，
+/// 目录、不认识的后缀、没开藏后缀都照旧整名。落盘时 `apply_rename` 再把
+/// 原来那个后缀接回去，框里看不见后缀也不会一改名就丢了文件类型。
+fn rename_show(path: &str, is_dir: bool) -> String {
+    let name = stem(path);
+    if is_dir || !hide_ext_on() {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((base, ext)) if !base.is_empty() && !ext.is_empty() => {
+            if ext_hidden(&ext.to_ascii_lowercase()) {
+                base.to_string()
+            } else {
+                name.to_string()
+            }
+        }
+        _ => name.to_string(),
+    }
+}
+
 /// 这个后缀系统认不认识。资源管理器只藏"认识的类型"，不认识的照旧带着后缀。
 /// HKCR 下注册过 ProgID 才算认识；挂了 AlwaysShowExt 的（.exe 这类）永远露着。
 /// 结果按后缀记一份，一个夹子也就几十种。
@@ -5540,6 +5560,10 @@ impl App {
     fn label(&self) -> String {
         if self.src == Src::Folder {
             self.dir.display().to_string()
+        } else if self.src == Src::Search {
+            // 搜索的详细口径挪到底坞右下角显示（他 15:40 定），顶条只留一句短标识，
+            // 不再把「搜索… · 范围 · 共 N 项」整串压在面包屑那一段上。
+            "搜索结果".to_string()
         } else {
             self.view_title.clone()
         }
@@ -10005,7 +10029,12 @@ unsafe fn paint_bar(hdc: HDC, a: &mut App, s: &Theme) {
         // 这段靠栏右端、右对齐、垂直居中；左端让空，中间仍是上面那排居中图标。
         let n = (a.entries.len() - usize::from(a.has_up)) as i32;
         let sel_n = a.marked.len();
-        let info = format!("{n} 项 · 已选 {sel_n}");
+        // 搜索页把详细口径（词 / 范围 / 命中数）摆到这里；其余页维持原来的项数+已选。
+        let info = if a.src == Src::Search && !a.view_title.is_empty() {
+            a.view_title.clone()
+        } else {
+            format!("{n} 项 · 已选 {sel_n}")
+        };
         let iw = text_w(hdc, &info, a.font_sm);
         let ir = RECT {
             left: (g.right - pad - iw).max(g.left + pad),
@@ -24789,22 +24818,29 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
             return;
         }
         let path = g.entries[idx].path.clone();
-        // 改名改的是磁盘上的整名，后缀藏不藏只是列表怎么显示；
-        // 拿显示名去填框，一按回车就把后缀改没了。
-        let name = stem(&path).to_string();
-        // 高亮只盖名字本体，扩展名原样留着，和资源管理器同一个手势。
-        // 文件夹没有扩展名，整个名字选中。
+        // 框里填的就是列表上看到的那个名字：系统开了「隐藏已知文件类型的扩展名」，
+        // 框里也只出主名（他 2026-11-30 定）。落盘时 apply_rename 会把原来的
+        // 后缀接回去，所以框里看不见后缀、按回车也不会把类型改没了。
+        let name = rename_show(&path, g.entries[idx].is_dir);
+        // 名字整段选中（他 2026-11-30 定：改名时文件名全选），直接打字就换名字。
+        // 后缀露着的时候不选后缀——和 Win 资源管理器一路，免得一敲键盘连后缀
+        // 一起敲没了；藏后缀时框里本来就只有主名，等于整框全选。
+        // EM_SETSEL 的坐标是 UTF-16 码元，不能用 chars().count()，否则名字里有
+        // emoji 之类的增补字符时选中范围会差一截。
         let stem_len = if g.entries[idx].is_dir {
-            name.chars().count()
+            name.encode_utf16().count()
         } else {
             Path::new(&path)
                 .file_stem()
-                .map(|s| s.to_string_lossy().chars().count())
-                .unwrap_or(name.chars().count())
+                .map(|s| s.to_string_lossy().encode_utf16().count())
+                .unwrap_or_else(|| name.encode_utf16().count())
         };
-        let keep = stem_len.min(name.chars().count());
-        // 格子档的名字本来就居中排，改名框跟着居中；两个列表档靠左，才靠左。
-        let center = matches!(g.mode, Mode::Grid | Mode::Small);
+        let keep = stem_len.min(name.encode_utf16().count());
+        // 改名框一律左对齐（他 2026-11-30 定：和 Win 资源管理器一样）。原来格子档
+        // 跟着常态名字居中（ES_CENTER），长名字两头都被截、光标落末尾也不会滚出来，
+        // 就看得到开头看不到尾巴。左对齐后配 ES_AUTOHSCROLL，光标落末尾自然把尾部
+        // 带进视野，框宽一个字都没动。
+        let center = false;
         // 细作卡片的格子档：名字本来就坐在卡片下缘那条实色带上，改名框就摆进
         // 这条带本身，位置、宽高和常态一模一样；其余档才按输入框标准高扩一圈。
         let band = card_band_mode(&g);
@@ -24840,7 +24876,12 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
     }
     app_lock().ren_edit = Some(ed);
     let _ = ShowWindow(ed, SW_SHOWNOACTIVATE);
-    let _ = SendMessageW(ed, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(keep as isize)));
+    let _ = SendMessageW(
+        ed,
+        EM_SETSEL,
+        Some(WPARAM(0)),
+        Some(LPARAM(keep as isize)),
+    );
     let _ = SetFocus(Some(ed));
     refresh(hwnd);
 }
@@ -24916,8 +24957,31 @@ unsafe fn end_rename(hwnd: HWND, commit: bool) {
 /// 改名落盘。名字没变或空着就是没改；改成了就把缓存、相似图指纹、类别里的旧路径一起换掉。
 /// 回报这次有没有真的搬动，树上改名还要靠它决定跟不跟后续的树节点搬移。
 unsafe fn apply_rename(hwnd: HWND, old: &str, raw: &str) -> bool {
-    let newname = raw.trim().to_string();
-    if newname.is_empty() || newname == stem(old) {
+    let name_now = stem(old).to_string();
+    let is_dir = Path::new(old).is_dir();
+    let mut newname = raw.trim().to_string();
+    if newname.is_empty() {
+        refresh(hwnd);
+        return false;
+    }
+    // 框里按「藏后缀」口径填的时候只有主名，这里把原来的后缀接回去：不然改名
+    // 后文件就成了没有类型的裸文件。和资源管理器一样：他自己打的后缀要是系统
+    // 认识的那一种（.png 之类）就照他打的来，不认识就当主名里的点，照旧补原后缀。
+    if rename_show(old, is_dir) != name_now {
+        if let Some(ext) = Path::new(old)
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+        {
+            let typed = matches!(newname.rsplit_once('.'), Some((base, e))
+                if !base.is_empty()
+                    && !e.is_empty()
+                    && (e.eq_ignore_ascii_case(&ext) || ext_hidden(&e.to_ascii_lowercase())));
+            if !typed {
+                newname = format!("{newname}.{ext}");
+            }
+        }
+    }
+    if newname == name_now {
         refresh(hwnd);
         return false;
     }
@@ -28025,7 +28089,16 @@ unsafe fn reveal_in_view(hwnd: HWND, p: &str) {
         return;
     }
     // 同一个目录的写法有好几种（尾斜杠、正斜杠、大小写），差一个字符就白重扫一趟。
-    if !same_dir(&app_lock().dir.to_string_lossy(), &dir) {
+    // 但「目录已经是它」不能当免跳的理由：类别页和查找结果页的 `src` 不是普通目录，
+    // 里面那一格只是清单里的一项，只在原地把它点亮，页面还留在类别/搜索结果上，
+    // 看着就是「点了没反应」——他 2026-11-30 报的「转到文件有时候失灵」，能用的
+    // 都是图在别的文件夹、真跳了一次的那张；图正好在当前目录时就中这一枪。
+    // 所以只有「本来就在普通目录页、且目录就是它」才免这一趟。
+    let need_go = {
+        let g = app_lock();
+        !matches!(g.src, Src::Folder) || !same_dir(&g.dir.to_string_lossy(), &dir)
+    };
+    if need_go {
         app_lock().goto(&dir, hwnd, true);
     }
     let (z, _) = layout(hwnd);
@@ -35687,20 +35760,8 @@ impl App {
         {
             return "桌面".to_string();
         }
-        let name = stem(&e.path);
-            if e.is_dir || !hide_ext_on() {
-                return name.to_string();
-            }
-            match name.rsplit_once('.') {
-                Some((base, ext)) if !base.is_empty() && !ext.is_empty() => {
-                    if ext_hidden(&ext.to_ascii_lowercase()) {
-                        base.to_string()
-                    } else {
-                        name.to_string()
-                    }
-                }
-                _ => name.to_string(),
-            }
+        // 名字口径只有一支 `rename_show`：列上看到什么、改名框里就填什么。
+        rename_show(&e.path, e.is_dir)
         }
     }
 
@@ -36436,6 +36497,10 @@ unsafe fn command(hwnd: HWND, id: usize) {
                     Some(d)
                 } else if g.tree_kb {
                     g.tree_focus_dir()
+                } else if let Some(img) = g.ctx_img.clone() {
+                    // 右键那一刻记下来的落点图最可靠：g.sel 会被预览/刷新等异步动作
+                    // 挪走，分类/搜索页里各张图又来自不同目录，取错就表现为"没反应"。
+                    Some(img)
                 } else {
                     g.entries.get(g.sel).map(|e| e.path.clone())
                 }
