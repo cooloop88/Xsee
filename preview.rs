@@ -26,6 +26,13 @@ fn ext(path: &str) -> Option<String> {
     Some(Path::new(path).extension()?.to_str()?.to_ascii_lowercase())
 }
 
+/// Fuji 的 RAF 容器。只有它会带 SuperCCD 的 45° 旋转排列
+/// （LibRaw 的 `fuji_width`，见 [`crate::libraw::fuji_info`]）：
+/// 那种档的 CFA 取色走 FCF、出图要 fuji_rotate，和普通 Bayer 完全两条路。
+pub fn is_raf(path: &str) -> bool {
+    matches!(ext(path).as_deref(), Some("raf"))
+}
+
 /// 相机 RAW 后缀。WIC 一个都不认，档里那条内嵌 JPEG 是唯一能看的东西。
 /// 这个判断只这一处，扫描器列不列它们也走它。
 /// 2026-10-26 补齐 12 个：crw/nrw/rwl/mrw/kdc/k25/dcr/erf/mos/srf/sr2/raw。

@@ -171,6 +171,32 @@ int lr_dims(const char *path, int *out_w, int *out_h) {
     return 0;
 }
 
+// SuperCCD 的 45° 旋转排列（dcraw 的 fuji_width）。
+// 这类档的 CFA 颜色不按 2×2 平铺：LibRaw 用 FCF(row,col) 把原始坐标映射回
+// 旋转坐标系再查色，所以「裸 FC(row,col)」在它们上面会把 R/G/B 认错，
+// 而且整幅图还要按 45° 重采样（fuji_rotate）。返回 fuji_width（0 = 普通 Bayer）。
+// 同时按 fuji_rotate 的公式算出旋转后的成品宽高（= dcraw_process 的输出尺寸），
+// 让调用方的 dims 与真解出来的图对得上。
+// 注意：fuji_layout 在 libraw_internal_data 里，非 LIBRAW_LIBRARY_BUILD 编译
+// 拿不到（是 stub 类型），这里只用公开的 is_fuji_rotated() 与 sizes。
+int lr_fuji_info(const char *path, int *fuji_width, int *out_w, int *out_h) {
+    *fuji_width = *out_w = *out_h = 0;
+    LibRaw p;
+    if (p.open_file(path) != LIBRAW_SUCCESS) return -1;
+    int fw = p.is_fuji_rotated();
+    *fuji_width = fw;
+    if (!fw) return 0;
+    // fuji_rotate 先做 `fuji_width = (fuji_width - 1 + shrink) >> shrink`（shrink=0），
+    // 再用它算成品尺寸；少减这个 1 会差一个像素（实测 S9500: 3461×2606 vs 3460×2607）。
+    double step = 0.7071067811865476; // sqrt(0.5)，与 fuji_rotate 同一个口径
+    int fw2 = fw - 1;
+    int wide = int(fw2 / step);
+    int high = int((p.imgdata.sizes.height - fw2) / step);
+    *out_w = wide;
+    *out_h = high;
+    return 0;
+}
+
 // 方向：直接读 IFD0 的 0x0112，和项目 preview::orient_of 完全同口径（EXIF 1~8）。
 // 不用 sizes.flip——那是 dcraw 编码，且与文件头口径实测不一致。
 // Phase One IIQ 这类把旋转记在私有元数据里的档，LibRaw open_file 已在内部

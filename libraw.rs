@@ -50,6 +50,10 @@ unsafe extern "C" {
         out_colors: *mut i32, out_size: *mut i32, out_data: *mut *mut u8,
     ) -> i32;
     fn lr_dims(path: *const c_char, out_w: *mut i32, out_h: *mut i32) -> i32;
+    // SuperCCD 的 45° 旋转排列：fuji_width 非零即命中（同时带出 layout 与 sizes）。
+    fn lr_fuji_info(
+        path: *const c_char, fuji_width: *mut i32, out_w: *mut i32, out_h: *mut i32,
+    ) -> i32;
     fn lr_orientation(path: *const c_char) -> i32;
     // ART deconvautoradius.cc 照搬：从 raw CFA 算 rld 自动半径
     fn artalgo_deconv_auto_radius(
@@ -177,6 +181,34 @@ pub fn dims(path: &str) -> Option<(u32, u32)> {
     if unsafe { lr_dims(cpath.as_ptr(), &mut w, &mut h) } != 0 { return None; }
     if w <= 0 || h <= 0 { return None; }
     Some((w as u32, h as u32))
+}
+
+/// SuperCCD 的 45° 旋转排列（dcraw 的 fuji_width/fuji_layout）。
+///
+/// 这类档（FinePix S9500/S6500fd/S20pro 等）的 CFA 颜色**不按 2×2 平铺**：
+/// LibRaw 用 `FCF(row,col)` 先把原始坐标映射回旋转坐标系再查色（libraw.h），
+/// 所以裸 `FC(row,col)` 会把 R/G/B 认错——实测 S9500 这张按裸 FC 取色，
+/// "红站"比"绿站"还亮 16%，出图整幅偏暖发灰（机内预览是正常的彩色）。
+/// 另外整幅图还要沿 45° 重采样（fuji_rotate），我们的平面链没有这一步。
+/// 两条都不是 ART rcd 能表达的（它写死 2×2 cfarray），所以这类档一律交给
+/// LibRaw 自带完整链（`develop_bgra_full`），见 `rawdev::develop_core`。
+///
+/// 返回 `Some((fuji_width, 旋转后宽, 旋转后高))`。
+pub fn fuji_info(path: &str) -> Option<(u32, u32, u32)> {
+    // 45° 旋转排列只出现在 Fuji 自己的 RAF 容器里（SuperCCD 那一代）。
+    // 先按后缀挡掉，免得目录扫描时给每个 RAW 都多开一次文件。
+    if !crate::preview::is_raf(path) {
+        return None;
+    }
+    let cpath = std::ffi::CString::new(path).ok()?;
+    let (mut fw, mut w, mut h) = (0i32, 0i32, 0i32);
+    if unsafe { lr_fuji_info(cpath.as_ptr(), &mut fw, &mut w, &mut h) } != 0 {
+        return None;
+    }
+    if fw <= 0 {
+        return None;
+    }
+    Some((fw as u32, w.max(0) as u32, h.max(0) as u32))
 }
 
 /// 接管 rawler 的方向：EXIF 1~8。

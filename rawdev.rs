@@ -211,6 +211,14 @@ fn measure(path: &str) -> Option<(u32, u32, u16)> {
         let (w, h) = crate::x3f::size(path)?;
         return Some((w, h, 1));
     }
+    // SuperCCD（fuji 45° 旋转排列）：`sizes.width/height` 是**旋转前**的包围盒
+    // （S9500 报 4292×4291，近乎正方），真解出来是 3460×2607。按前者算纵横比
+    // 查看器会把图拉扁，所以这里直接给 fuji_rotate 的成品尺寸。
+    if let Some((_, w, h)) = crate::libraw::fuji_info(path) {
+        if w > 0 && h > 0 {
+            return Some((w, h, crate::libraw::orientation(path)));
+        }
+    }
     // 接管 rawler::decode_file：尺寸取 crop 后宽高（sizes.width/height，
     // 等价原 crop_area/active_area），方向取 EXIF 1~8。
     // 只解 header（open_file），不做去马赛克，比 rawler 整档 decode 快得多。
@@ -332,6 +340,29 @@ fn develop_core(
                     _ => (w as u32, h as u32, bgra),
                 }
             };
+            // SuperCCD（FinePix S9500/S6500fd/S20pro 这一代）：传感器是 45° 旋转
+            // 排列，两条都不适用我们的平面链——
+            // ① 取色不是 2×2 平铺：LibRaw 用 `FCF(row,col)` 把原始坐标映射回旋转
+            //    坐标系再查色。我们 `prepare_cfa` 里的裸 `FC(row,col)` 会把 R/G/B
+            //    认错（实测 S9500：按裸 FC，"红站"比"绿站"还亮 16%，出图整幅偏暖
+            //    发灰，和机内预览差一截）；
+            // ② ART 的 rcd 写死 2×2 cfarray，表达不了这种 4 周期图案；而且整幅图
+            //    还要沿 45° 重采样（dcraw 的 fuji_rotate），平面链没有这一步，
+            //    出来的是躺在原始网格上的斜图（2512×3688 竖版，画面被拉长）。
+            // 这类档只有 LibRaw 自带完整链是对的（FCF 取色 + fuji_rotate + 自带
+            // 去马赛克），直接交给它；`libraw::fuji_info` 判命中，`measure` 里
+            // 也用它给尺寸，避免查看器按 4292×4291 的旋转包围盒算纵横比。
+            if crate::libraw::fuji_info(path).is_some() {
+                if let Ok((w, h, mut bgra)) = crate::libraw::develop_bgra_full(path) {
+                    // LibRaw 的出图口径偏暗（S9500 实测比机内预览低约 17%），
+                    // 和别的解码源一样过一遍"向机内预览对齐"，否则切到这张图
+                    // 会觉得颜色比格子里那张暗一截。
+                    calibrate_to_preview(&mut bgra, w as u32, h as u32, path, false);
+                    dcp_mark(path, false);
+                    art_mark(path, false);
+                    return Some(apply_libraw_dist(w, h, bgra));
+                }
+            }
             // ART 色彩链：机型表命中用表（保留 temp/arp WB），未命中则用 LibRaw
             // 的 rgb_cam 动态构造 Cam（表里矩阵本就来自 LibRaw，逐位核对一致）。
             // 这样任何机型（含 OM-5）都走真正的 ART 链，不再漏掉。
