@@ -1380,9 +1380,8 @@ fn tree_target() -> (bool, Option<String>) {
     (true, g.tree_focus_dir())
 }
 
-/// 中间列表右键：图片专用的那几条只有落点真是一张图时才亮；文件夹、非图片文件
-/// 一律画灰，点了也不执行。绘制和点击共用这一条，跟 tree_ctx_off 同一个道理。
-/// 空白处不动图片项——那几条按格子里的选区走，选区还在就该能用。
+/// 中间列表右键：凡是靠选区办事的命令，选区里没有它吃得下的东西就画灰、点不动，
+/// 不再弹提示。绘制和点击共用这一条，跟 tree_ctx_off 同一个道理。
 /// 顶栏和工具栏那些菜单也用同一个绘制函数，靠 ctx_at 把范围圈在右键弹层里。
 fn grid_ctx_off(a: &App, id: usize) -> bool {
     if a.ctx_at.is_none() || a.ctx_tree {
@@ -1393,11 +1392,18 @@ fn grid_ctx_off(a: &App, id: usize) -> bool {
     if matches!(id, M_DEL | M_DEL_PERM | M_CUT | M_RENAME) && a.sel_protected() {
         return true;
     }
-    let image_only = matches!(
-        id,
-        M_HANG | M_FINDSIM | M_EDITOR | M_CONV | M_BATCH | M_CMP_A | M_CMP_B | M_CMP_AB
-    );
-    image_only && !a.ctx_blank && a.ctx_img.is_none()
+    match id {
+        // 文件夹和文件都能吃的那几样。
+        M_CUT | M_COPYF | M_COPY | M_MOVE | M_DEL | M_DEL_PERM | M_RENAME | M_COPYPATH
+        | M_EXPL | M_PROP => a.selected_paths().is_empty(),
+        // 只吃文件：选区里只允许文件夹时也不亮。
+        M_BATCH | M_EDITOR => a.selected_files().is_empty(),
+        // 只吃图片。
+        M_HANG | M_FINDSIM | M_CONV | M_CMP_A | M_CMP_B => a.selected_images().is_empty(),
+        // AB 直达要正好两张图，少一张都不算支持的选择。
+        M_CMP_AB => a.selected_images().len() != 2,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
