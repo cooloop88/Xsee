@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Foundation::{COLORREF, ERROR_MORE_DATA};
 use windows::core::PCWSTR;
 
 use crate::ui::layout::Layout;
@@ -3020,24 +3020,45 @@ fn pref_str(name: &str) -> Option<String> {
             return None;
         }
         let wn = wide_z(name);
-        // 64 KB：整份扫描名单也走这条口（一个值装几十行路径+规则），
-        // 原来 8 KB 只够一百来行，攒超了会静默读成"没记过"，名单凭空消失。
-        let mut buf = [0u8; 65536];
-        let mut sz = buf.len() as u32;
+        // 先问长度再分配：扫描目录名单可能很长，固定 64 KB 仍会静默丢设置。
+        let mut ty = REG_SZ;
+        let mut sz = 0u32;
         let r = RegQueryValueExW(
             hk,
             PCWSTR(wn.as_ptr()),
             None,
+            Some(&mut ty),
             None,
-            Some(buf.as_mut_ptr()),
             Some(&mut sz),
         );
-        let _ = RegCloseKey(hk);
-        if r.0 != 0 || sz < 2 {
+        if r.0 != 0 || ty != REG_SZ || sz < 2 {
+            let _ = RegCloseKey(hk);
             return None;
         }
+        let mut buf = vec![0u8; sz as usize];
+        let got = loop {
+            let mut got = buf.len() as u32;
+            let r = RegQueryValueExW(
+                hk,
+                PCWSTR(wn.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut got),
+            );
+            if r.0 == 0 {
+                break got;
+            }
+            if r == ERROR_MORE_DATA && (got as usize) > buf.len() {
+                buf.resize(got as usize, 0);
+                continue;
+            }
+            let _ = RegCloseKey(hk);
+            return None;
+        };
+        let _ = RegCloseKey(hk);
         let mut wide = Vec::new();
-        for c in buf[..sz as usize].chunks_exact(2) {
+        for c in buf[..got as usize].chunks_exact(2) {
             let w = u16::from_le_bytes([c[0], c[1]]);
             if w == 0 {
                 break;

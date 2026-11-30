@@ -126,7 +126,7 @@ pub fn set_a(path: &str) {
     *A_PATH.lock().unwrap() = Some(path.to_string());
     A_IMG.lock().unwrap().take();
     let p = path.to_string();
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         job::init_com();
         let Ok(v) = job::decode_view(&p, CAP, CAP) else {
             return;
@@ -306,7 +306,7 @@ pub fn open_ab(a: &str, b: &str, tone: Tone) -> bool {
         let h = hwnd.0 as isize;
         let aa = a.to_string();
         let bb = b.to_string();
-        std::thread::spawn(move || {
+        job::spawn_decode(move || {
             job::init_com();
             let va = match cached {
                 Some(v) => Ok(v),

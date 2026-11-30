@@ -604,7 +604,7 @@ fn add_file(path: &str, at: Option<(i32, i32)>) {
     }
     let hp = hwnd.0 as isize;
     let p = path.to_string();
-    std::thread::spawn(move || decode(id, hp, &p));
+    job::spawn_decode(move || decode(id, hp, &p));
 }
 
 /// 删掉压在这一底下的那一张（叠着的只删最上面）。返回有没有删成。

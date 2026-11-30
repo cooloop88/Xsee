@@ -1,6 +1,6 @@
 // 只起画布模式那根线，用来量画面和"按住拖"那一下的开销，不碰主程序。
 // 用法：line_probe [图片路径...]            —— 挂上线，进消息循环（截图用）
-//       line_probe --float [图片路径]        —— 只起一扇摘下来的悬浮图，把关闭/缩放/旋转各打一遍
+//       line_probe --float [图片路径]        —— 只起一扇摘下来的悬浮图，把关闭/缩放/拖动各打一遍
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -49,10 +49,7 @@ fn main() {
     }
 }
 
-/// 滚轮消息的按键状态位（winuser.h 的 MK_SHIFT）
-const MK_SHIFT: u16 = 0x0004;
-
-/// 一扇悬浮图的一生：起来 → 拖右下角改尺寸 → Shift+滚轮转角度 → 滚轮放大 → 滚轮缩小
+/// 一扇悬浮图的一生：起来 → 拖右下角改尺寸 → 滚轮放大 → 滚轮缩小
 /// → 点右上角那颗关掉。全程发消息，不动指针，免得抢他在用的鼠标。
 fn float_only(args: &[String]) {
     let img = args
@@ -115,14 +112,7 @@ fn float_only(args: &[String]) {
     let (sw1, sh1) = (r1.right - r1.left, r1.bottom - r1.top);
     eprintln!("拖右下角往外 80px -> {}x{}  {}", sw1, sh1, yes(sw1 > sw0));
 
-    // —— 2. Shift+滚轮三格 = 转 9°：外框该按斜着的那圈尺寸变大 ——
-    for _ in 0..3 {
-        send(hwnd, WM_MOUSEWHEEL, wheel(120, MK_SHIFT), LPARAM(0));
-    }
-    let r2 = rect(hwnd);
-    eprintln!("转 9° -> {}x{}", r2.right - r2.left, r2.bottom - r2.top);
-
-    // —— 3. 滚轮往上四格 = 放大 ——
+    // —— 2. 滚轮往上四格 = 放大 ——
     for _ in 0..4 {
         send(hwnd, WM_MOUSEWHEEL, wheel(120, 0), LPARAM(pack(1000, 600)));
     }

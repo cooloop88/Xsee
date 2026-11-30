@@ -379,7 +379,7 @@ static LEAVE_TAG: AtomicUsize = AtomicUsize::new(0);
 /// 悬停高亮与箭头滑入共用的节拍：16ms 一格，两路都到位（或归零）就收摊。
 fn start_vanim() {
     let tag = VAN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         loop {
             std::thread::sleep(Duration::from_millis(16));
             if VAN_GEN.load(Ordering::SeqCst) != tag {
@@ -947,7 +947,7 @@ unsafe fn blend_snapshot(hdc: HDC, dst: RECT, cur: RECT, snap: (i32, i32), bmp: 
 /// 进场/退场/全屏三路共用的节拍：16ms 一格，走完就收摊，退场走完真正关掉。
 fn start_fly_anim() {
     let tag = FLY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         loop {
             std::thread::sleep(Duration::from_millis(16));
             if FLY_GEN.load(Ordering::SeqCst) != tag {
@@ -1255,7 +1255,7 @@ pub fn enter_full() {
     show(current());
     start_fly_anim();
     // 全屏里鼠标不动也把箭头亮一下：进全屏 340ms 后滑入，停 1.4 秒再收。
-    std::thread::spawn(|| {
+    job::spawn_decode(|| {
         std::thread::sleep(Duration::from_millis(340));
         if !fullscreen() {
             return;
@@ -1649,7 +1649,7 @@ fn quick_follow() {
         return;
     };
     let hp = h.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let hwnd = HWND(hp as *mut core::ffi::c_void);
         job::init_com();
         let mut done = usize::MAX;
@@ -1774,7 +1774,7 @@ fn tier_follow() {
     if TBUSY.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    job::spawn_decode(|| {
         job::init_com();
         tier_work();
         TBUSY.store(false, Ordering::SeqCst);
@@ -1846,7 +1846,7 @@ fn follow() {
         return;
     };
     let hp = h.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let hwnd = HWND(hp as *mut core::ffi::c_void);
         job::init_com();
         let mut done = usize::MAX;
@@ -2724,7 +2724,7 @@ fn nav_touch() {
     if NAV_WATCH.swap(true, Ordering::SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    job::spawn_decode(|| {
         loop {
             std::thread::sleep(Duration::from_millis(70));
             let show = app_lock()

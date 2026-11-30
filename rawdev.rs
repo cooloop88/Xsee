@@ -320,6 +320,10 @@ fn develop_core(
             // ART 色彩链：机型表命中用表（保留 temp/arp WB），未命中则用 LibRaw
             // 的 rgb_cam 动态构造 Cam（表里矩阵本就来自 LibRaw，逐位核对一致）。
             // 这样任何机型（含 OM-5）都走真正的 ART 链，不再漏掉。
+            // 表没命中的机型，动态矩阵不一定可信（Leica C Typ 112 的 RWL 就会把
+            // 红绿拉反，机内预览是正常的）；出图后按机内预览做逐通道 CDF 对齐。
+            let table_cam = crate::art::cam_for(&make, &model);
+            let known_cam = table_cam.is_some();
             let t_raw = std::time::Instant::now();
             if let Ok((planes, w, h, wb, rgb_cam, cmatrix, pm, deconv_radius)) = crate::libraw::develop_planes(path) {
                 let t_decode = t_raw.elapsed();
@@ -329,12 +333,13 @@ fn develop_core(
                         e(ew, eh, bgra);
                     }
                 };
-                let emit_arg: Option<&mut dyn FnMut(u32, u32, Vec<u8>)> = if want_emit {
+                // 未命中机型的低清帧还没做颜色对齐，先别推上去，免得先闪一张偏色再换。
+                let emit_arg: Option<&mut dyn FnMut(u32, u32, Vec<u8>)> = if want_emit && known_cam {
                     Some(&mut emit_fast as &mut dyn FnMut(u32, u32, Vec<u8>))
                 } else {
                     None
                 };
-                let bgra = if let Some(cam) = crate::art::cam_for(&make, &model) {
+                let bgra = if let Some(cam) = table_cam {
                     crate::art::render_emit(path, cam, wb, sat, &planes, w, h, Some(pm), deconv_radius, want, emit_arg)
                 } else {
                     let dyn_cam = crate::art::cam_from_libraw(&rgb_cam, &cmatrix);
@@ -347,7 +352,10 @@ fn develop_core(
                         t_raw.elapsed() - t_decode
                     );
                 }
-                if let Some(bgra) = bgra {
+                if let Some(mut bgra) = bgra {
+                    if !known_cam {
+                        calibrate_to_preview(&mut bgra, w as u32, h as u32, path, false);
+                    }
                     art_mark(path, true);
                     return Some(apply_libraw_dist(w, h, bgra));
                 }

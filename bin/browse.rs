@@ -191,7 +191,6 @@ const M_RENAME: usize = 273;
 const M_COPYIMG: usize = 274;
 const M_CONV: usize = 275;
 const M_NEWWIN: usize = 278;
-const M_EDITOR: usize = 279;
 /// 「以外部程序打开」：主菜单「工具」撤掉后（2026-11-28 他定）只剩工具栏 ▾ 一处入口。
 const M_EXTAPP: usize = 280;
 /// 外部命令名单（commands.txt）那一条：菜单项按 6000+i 排，这条单独占 6999。
@@ -504,12 +503,6 @@ const WM_DB_DONE: u32 = WM_APP + 6;
 const WM_SIM_DONE: u32 = WM_APP + 8;
 /// 大图退场补间走完：窗口脸切回浏览态、标题和格子光标跟着落位。
 const WM_VIEW_GONE: u32 = WM_APP + 11;
-/// 编辑窗保存回来的重活另起一轮做。WM_COPYDATA 是编辑线程**同步**发进来的，主线程处理它那段时间
-/// 编辑线程正卡在"等回话"上；这条栈里只要再反过来同步碰一次窗口（写标题就是一次——`SetWindowTextW`
-/// 要通知被主窗口拥有的那扇编辑窗），两边互等，整个程序钉死，只能从任务管理器强关
-/// （他 2026-11-03 报的"编辑窗口点保存软件会卡死"）。所以这里只把路径收下就返回，
-/// 重扫目录、落光标这些交给 `WM_EDIT_SAVED` 在自己那一轮里做。
-const WM_EDIT_SAVED: u32 = WM_APP + 12;
 /// 窗口标题另起一轮写。见 `TITLE_PENDING`。
 const WM_TITLE: u32 = WM_APP + 13;
 /// 那两张预览解好了，只负责重画一下；相似页的库统计算完也借它刷一帧。
@@ -859,7 +852,6 @@ const BTNS: &[BtnDef] = &[
         off: false,
         caret: false,
     },
-    // [EDIT-OFF] 编辑模式移除（2026-11-26）：底坞「编辑」按钮删除，见 git 快照 30369ddb。
     BtnDef {
         id: M_HANG,
         slot: "ref",
@@ -1241,7 +1233,6 @@ const CTX_MENU: &[MenuItem] = &[
     // 以后只从左栏进（他 2026-11-02 定）。Ctrl+Shift+E 照旧有效。
     mi("以图搜图", "", M_FINDSIM),
     msub("图片对比", CMP_MENU),
-    // [EDIT-OFF] 编辑模式移除（2026-11-26）：右键「编辑图像」删除，见 git 快照 30369ddb。
     mi("格式转换...", "Ctrl+E", M_CONV),
     msep(),
     mi("选取全部文件", "Ctrl+A", M_ALL),
@@ -1411,7 +1402,7 @@ fn grid_ctx_off(a: &App, id: usize) -> bool {
         M_CUT | M_COPYF | M_COPY | M_MOVE | M_DEL | M_DEL_PERM | M_RENAME | M_COPYPATH
         | M_EXPL | M_PROP => a.selected_paths().is_empty(),
         // 只吃文件：选区里只允许文件夹时也不亮。
-        M_BATCH | M_EDITOR => a.selected_files().is_empty(),
+        M_BATCH => a.selected_files().is_empty(),
         // 只吃图片。
         M_HANG | M_FINDSIM | M_CONV | M_CMP_A | M_CMP_B => a.selected_images().is_empty(),
         // AB 直达要正好两张图，少一张都不算支持的选择。
@@ -2728,21 +2719,46 @@ fn ui_str(name: &str) -> Option<String> {
             return None;
         }
         let wn = uw(name);
-        let mut buf = [0u8; 8192];
-        let mut sz = buf.len() as u32;
+        // 先问长度再分配：固定 8 KB 缓冲遇到更长的 REG_SZ 会回 ERROR_MORE_DATA，
+        // 旧写法把它当“没记过”，重启后上次目录/收藏名单就凭空回落。
+        let mut ty = REG_SZ;
+        let mut sz = 0u32;
         let r = RegQueryValueExW(
             hk,
             PCWSTR(wn.as_ptr()),
             None,
+            Some(&mut ty),
             None,
-            Some(buf.as_mut_ptr()),
             Some(&mut sz),
         );
-        let _ = RegCloseKey(hk);
-        if r.0 != 0 || sz < 2 {
+        if r.0 != 0 || ty != REG_SZ || sz < 2 {
+            let _ = RegCloseKey(hk);
             return None;
         }
-        let wide: Vec<u16> = buf[..sz as usize]
+        let mut buf = vec![0u8; sz as usize];
+        let got = loop {
+            let mut got = buf.len() as u32;
+            let r = RegQueryValueExW(
+                hk,
+                PCWSTR(wn.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut got),
+            );
+            if r.0 == 0 {
+                break got;
+            }
+            // 两次查询之间值又变长了：按新长度扩一次再读。
+            if r.0 == ERROR_MORE_DATA && (got as usize) > buf.len() {
+                buf.resize(got as usize, 0);
+                continue;
+            }
+            let _ = RegCloseKey(hk);
+            return None;
+        };
+        let _ = RegCloseKey(hk);
+        let wide: Vec<u16> = buf[..got as usize]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&c| c != 0)
@@ -5759,7 +5775,7 @@ static SZ_DONE: AtomicUsize = AtomicUsize::new(0);
 
 fn spawn_size(paths: Vec<String>, seq: usize) {
     SZ_WANT.store(seq, Ordering::Release);
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let mut sum: u64 = 0;
         for (i, p) in paths.iter().enumerate() {
             if i % 32 == 0 && SZ_WANT.load(Ordering::Relaxed) != seq {
@@ -7568,7 +7584,6 @@ unsafe fn view_icon(
             Some(g) => draw_glyph_box(hdc, g, x, y, w, h, col, bg),
             None => icon_box(hdc, Ik::Clock, x, y, w, h, col, bg),
         },
-        // [EDIT-OFF] 编辑模式移除（2026-11-26）：I::Edit 绘制分支删除（viewer::Icon::Edit 已删）。
         I::Move => icon_box(hdc, Ik::Move, x, y, w, h, col, bg),
         I::Copy => icon_box(hdc, Ik::Copy, x, y, w, h, col, bg),
         I::Del => icon_box(hdc, Ik::Del, x, y, w, h, col, bg),
@@ -7660,7 +7675,6 @@ unsafe fn view_icon_sq(
             Some(g) => draw_glyph(hdc, g, x, y, sz, col, bg),
             None => icon(hdc, Ik::Clock, x, y, sz, col, bg),
         },
-        // [EDIT-OFF] 编辑模式移除（2026-11-26）：I::Edit 绘制分支删除（viewer::Icon::Edit 已删）。
         I::Move => icon(hdc, Ik::Move, x, y, sz, col, bg),
         I::Copy => icon(hdc, Ik::Copy, x, y, sz, col, bg),
         I::Del => icon(hdc, Ik::Del, x, y, sz, col, bg),
@@ -12543,17 +12557,10 @@ unsafe fn paint_dock_tabs_styled(
             };
         let rad = tk.radius((r.bottom - r.top).max(1));
         // 1 档：主题色实底；2 档：与栏同色浮卡 + 1px 细边；3 档只画分隔线。
+        // 选中与按下用**同一支**主题色，不再出「按下变暗」的第二色（他 2026-11-30 定）。
         if style == 1 {
             if on || press {
-                let bg = if on {
-                    if press {
-                        s.skin.accent(AccentRole::Deep)
-                    } else {
-                        s.skin.state_bg(StateRole::Selected, s.skin.pane_head)
-                    }
-                } else {
-                    s.skin.state_bg(StateRole::Pressed, s.skin.pane_head)
-                };
+                let bg = s.skin.state_bg(StateRole::Selected, s.skin.pane_head);
                 glass::fill_round(hdc, &r, rad, rad, bg, 255);
             }
         } else if style == 2 {
@@ -12590,14 +12597,9 @@ unsafe fn paint_dock_tabs_styled(
         // 页签常态文字统一走主墨（和左栏/其它栏正文同一支），由皮肤主墨键控制；
         // 悬停仍转主题色、选中仍按底取反色，选中/悬停的反馈不变。
         let ink = if style == 1 {
-            if on {
-                let bg = if press {
-                    s.skin.accent(AccentRole::Deep)
-                } else {
-                    s.skin.state_bg(StateRole::Selected, s.skin.pane_head)
-                };
-                s.skin.ink_on(bg)
-            } else if hot || press {
+            if on || press {
+                s.skin.ink_on(s.skin.state_bg(StateRole::Selected, s.skin.pane_head))
+            } else if hot {
                 s.skin.accent(AccentRole::Base)
             } else {
                 s.skin.text(TextRole::Primary)
@@ -14810,7 +14812,7 @@ unsafe fn start_conv_panel(hwnd: HWND) {
         let err = err.clone();
         let prog_done = prog_done.clone();
         let total_n = total;
-        hs.push(std::thread::spawn(move || {
+        hs.push(job::spawn_decode(move || {
             loop {
                 if CONV_STOP.load(Ordering::SeqCst) {
                     break;
@@ -14863,7 +14865,7 @@ unsafe fn start_conv_panel(hwnd: HWND) {
             }
         }));
     }
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         for h in hs {
             let _ = h.join();
         }
@@ -18737,7 +18739,7 @@ fn net_shell_kick(hwnd: HWND) {
         st.running = true;
     }
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let v = net_shell_enum();
         if let Ok(mut st) = net_shell_state().lock() {
             st.servers = Some(v);
@@ -19223,9 +19225,9 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
     let (w, h) = match kind {
         DlgKind::Convert => (640.0, 540.0),
         DlgKind::FmtOpt => (560.0, 480.0),
-        // 460×260 装不下那两行格式提醒（RAW/HDR/EXR/PSD 要转 JPG）：加宽到 560
-        // 让提示一行写得下，高给到 300，提醒末行和底栏按钮之间还留得下一档间隙。
-        DlgKind::Slide => (560.0, 300.0),
+        // 440×190：间隔和「循环播放」并到同一行，删掉两句多余的说明，只剩两条
+        // 格式提醒；末行和底栏按钮之间还留得下一档间隙。
+        DlgKind::Slide => (440.0, 190.0),
         DlgKind::BatchRename => (660.0, 500.0),
         DlgKind::NewCat => (420.0, 170.0),
         DlgKind::RenameCat => (420.0, 170.0),
@@ -19306,13 +19308,14 @@ fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
             bottom: top + ch,
         });
     }
-    let (y, h, right_inset) = match kind {
-        DlgKind::Convert => (338.0, theme::visual().ctrl_h() as f64, 162.0),
-        DlgKind::BatchRename => (64.0, 28.0, 16.0),
-        DlgKind::Slide => (100.0, 30.0, 16.0),
-        DlgKind::NewCat => (72.0, 28.0, 16.0),
-        DlgKind::RenameCat => (72.0, 28.0, 16.0),
-        DlgKind::NetMap => (86.0, 28.0, 16.0),
+    // (顶, 高, 左退让, 右退让)。幻灯把输入框让到标签右边，好和勾选框同一行。
+    let (y, h, left_inset, right_inset) = match kind {
+        DlgKind::Convert => (338.0, theme::visual().ctrl_h() as f64, 16.0, 162.0),
+        DlgKind::BatchRename => (64.0, 28.0, 16.0, 16.0),
+        DlgKind::Slide => (50.0, 30.0, 176.0, 120.0),
+        DlgKind::NewCat => (72.0, 28.0, 16.0, 16.0),
+        DlgKind::RenameCat => (72.0, 28.0, 16.0, 16.0),
+        DlgKind::NetMap => (86.0, 28.0, 16.0, 16.0),
         // 皮肤设置窗已在上面单独处理（输入框走正页那条基线）。
         DlgKind::FmtOpt
         | DlgKind::Skin
@@ -19326,7 +19329,7 @@ fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
         | DlgKind::Pick => return None,
     };
     Some(RECT {
-        left: r.left + (16.0 * k) as i32,
+        left: r.left + (left_inset * k) as i32,
         top: r.top + (y * k) as i32,
         right: r.right - (right_inset * k) as i32,
         bottom: r.top + ((y + h) * k) as i32,
@@ -21444,19 +21447,9 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
         // 旧「查找图像」对话框整支已移除（无入口，2026-11-28）。
         DlgKind::NewCat | DlgKind::RenameCat | DlgKind::Slide => {
             let is_slide = kind == DlgKind::Slide;
-            if is_slide {
-                txt(
-                    hdc,
-                    &lab(44.0),
-                    "设置好后按「确定」开始全屏幻灯播放。",
-                    s.skin.text(TextRole::Primary),
-                    a.font_sm,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                );
-            }
             txt(
                 hdc,
-                &lab(if is_slide { 76.0 } else { 44.0 }),
+                &lab(if is_slide { 52.0 } else { 44.0 }),
                 if is_slide {
                     "每张图片播放间隔（秒）"
                 } else {
@@ -21476,32 +21469,25 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 );
             }
             if is_slide {
+                // 间隔输入框右边同一行摆「循环播放」：两句额外说明都不要。
                 dlg_check(
                     hdc,
                     a,
                     s,
                     RECT {
-                        left: lx,
-                        top: rect.top + (144.0 * k) as i32,
-                        right: lx + (300.0 * k) as i32,
-                        bottom: rect.top + (164.0 * k) as i32,
+                        left: lx + (312.0 * k) as i32,
+                        top: rect.top + (50.0 * k) as i32,
+                        right: lx + (402.0 * k) as i32,
+                        bottom: rect.top + (80.0 * k) as i32,
                     },
                     D_SLIDE_LOOP,
                     "循环播放",
                     slide_loop,
                 );
+                // 格式提醒（他 2026-11-30 要的）：两行只作说明，不登记命中。
                 txt(
                     hdc,
-                    &lab(172.0),
-                    "多张图片时，勾上后播到最后一张会从头继续；不勾则停在当前这张。",
-                    s.skin.text(TextRole::Secondary),
-                    a.font_sm,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-                );
-                // 格式提醒（他 2026-11-30 要的）：这两行只作说明，不登记命中。
-                txt(
-                    hdc,
-                    &lab(202.0),
+                    &lab(100.0),
                     "提示：RAW / HDR / EXR / PSD 请先转成 JPG 再播放。",
                     s.skin.text(TextRole::Secondary),
                     a.font_sm,
@@ -21509,8 +21495,8 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                 );
                 txt(
                     hdc,
-                    &lab(222.0),
-                    "这些格式全屏播放时要二次解码，会拖慢速度和造成画面变化、影响播放效果。",
+                    &lab(118.0),
+                    "这些格式全屏时要二次解码，会拖慢速度、影响播放效果。",
                     s.skin.text(TextRole::Secondary),
                     a.font_sm,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -21529,8 +21515,8 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     right: rect.right - (16.0 * k) as i32 - bw - (8.0 * k) as i32,
                     bottom: by + bh,
                 },
-                D_OK,
-                "确定",
+                D_CANCEL,
+                "取消",
                 true,
             );
             dlg_button(
@@ -21543,8 +21529,8 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     right: rect.right - (16.0 * k) as i32,
                     bottom: by + bh,
                 },
-                D_CANCEL,
-                "取消",
+                D_OK,
+                "确定",
                 true,
             );
         }
@@ -26682,7 +26668,7 @@ unsafe fn start_search(hwnd: HWND, kw: String, scope: SearchScope) {
     let with_dirs = app_lock().search_dirs;
     let all = cache::known_paths();
     let groups = thumb_query(kw.trim());
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let mut hits: Vec<SearchHit> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
         for p in all {
@@ -26764,7 +26750,7 @@ unsafe fn sim_previews(hwnd: HWND) {
             },
         )
     };
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let hwnd = HWND(hp as *mut core::ffi::c_void);
         job::init_com();
         let Some((bw, bh)) = sim::resolve_tier(tier) else {
@@ -26836,7 +26822,7 @@ unsafe fn start_db_prune(hwnd: HWND) {
     tk_begin(3, 0);
     refresh(hwnd);
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         sim::ensure_loaded();
         // 问盘那条线每 256 条报一次：总条数等它去重完才知道，所以分母后补。
         // 四路并行，报上来的数可能乱序到（先到 1024 再到 768），这里只认更大的，别让条往回缩。
@@ -27280,7 +27266,7 @@ unsafe fn start_thumb_pack(hwnd: HWND) {
     tk_begin(2, 0);
     refresh(hwnd);
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         // **不许进 THREAD_MODE_BACKGROUND_BEGIN**（2026-11-13 22:33 定）。那会把线程
         // IO 打到 Very Low，Windows 还主动限速：2.6GB 的顺序搬运从十几秒拖成几分钟。
         // 而 `compact` 全程攥着索引和数据段两把锁 —— 限速就是**把锁多攥几分钟**，
@@ -27735,7 +27721,7 @@ unsafe fn start_dir_scan(hwnd: HWND) {
             .collect(),
     );
     scan_ticks_set(Some(ticks.clone()));
-    let h = std::thread::spawn(move || {
+    let h = job::spawn_decode(move || {
         job::init_com();
         // 找图和出图同时跑：两路分头揽文件夹，找到一张就投进通道，几路从通道里取着出图。
         // 清点不单跑一趟：走查线程每投出一张就 `SCAN_COUNTED + 1`，两路收工那一刻
@@ -27784,7 +27770,7 @@ unsafe fn start_dir_scan(hwnd: HWND) {
                 counted.clone(),
                 ticks.clone(),
             );
-            walkers.push(std::thread::spawn(move || {
+            walkers.push(job::spawn_decode(move || {
                 // 走查是出图的**上游**：这条线被压到后台 IO（Very Low）时，整条流水线
                 // 都得等它翻目录。只降 CPU 一档，读盘保持正常优先级。
                 scan_work_priority();
@@ -27921,7 +27907,7 @@ unsafe fn start_dir_scan(hwnd: HWND) {
                 gate.clone(),
                 ticks.clone(),
             );
-            decoders.push(std::thread::spawn(move || {
+            decoders.push(job::spawn_decode(move || {
                 // 出图是重 IO + 重 CPU：只降 CPU 一档，不进后台 IO 模式。
                 scan_work_priority();
                 job::init_com();
@@ -28222,7 +28208,7 @@ unsafe fn start_sim_search(hwnd: HWND) {
     };
     let stop = app_lock().sim_stop.clone();
     refresh(hwnd);
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let hwnd = HWND(hp as *mut core::ffi::c_void);
         job::init_com();
         let t0 = Instant::now();
@@ -28531,7 +28517,7 @@ unsafe fn thumb_db_export_pkg(out: &Path) -> Result<usize, String> {
     // 完事 start_db_task 把 DB_PHASE 推到 3，它自己就退了。
     let watch = out.to_path_buf();
     let cap = total;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         while DB_PHASE.load(Ordering::Relaxed) == 1 {
             let n = std::fs::metadata(&watch)
                 .map(|m| m.len())
@@ -28814,7 +28800,7 @@ unsafe fn start_db_task(hwnd: HWND, kind: u8, src: Option<PathBuf>) {
     }
     refresh(hwnd);
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let (msg, reload) = match kind {
             0 => {
                 // 名单先在锁里取出来，逐张问硬盘在不在是四万次调用，攥着锁问会把界面冻住
@@ -28988,7 +28974,7 @@ unsafe fn start_thumb_all(hwnd: HWND) {
             gone.clone(),
             stop.clone(),
         );
-        std::thread::spawn(move || {
+        job::spawn_decode(move || {
             let hwnd = HWND(hp as *mut core::ffi::c_void);
             job::init_com();
             // 报「正在重做哪个文件夹」：只在换目录时写一次，不逐张抢锁。
@@ -29076,7 +29062,7 @@ fn overlay_note(st: catdb::OverlayLoad) -> String {
 /// categories.tsv）就一次性并成一份全量写盘，老叠加层改名留档。
 unsafe fn spawn_db_load(hwnd: HWND) {
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let cat_path = catalog_file();
         let have_catalog = cat_path.exists()
             || cat_path.with_extension("bak").exists()
@@ -29124,9 +29110,6 @@ fn retire_overlay(legacy: &Path) {
         let _ = std::fs::rename(&p, std::path::PathBuf::from(to));
     }
 }
-
-// [EDIT-OFF] 编辑窗入口移除（2026-11-26）：launch_editor 整段删除（原在 26929~26961）。
-// 原实现见 git 快照 30369ddb。保存回传链 WM_EDIT_SAVED 一并保留（无害死代码，避免牵动消息号）。
 
 /// 一批转换的结果：(成功, 跳过, 失败, 是不是中途停的)。开始下一批时重写。
 static CONV_LAST: Mutex<(usize, usize, usize, bool)> = Mutex::new((0, 0, 0, false));
@@ -29187,7 +29170,7 @@ unsafe fn start_conv(
         let skip = skip.clone();
         let err = err.clone();
         let prog_done = prog_done.clone();
-        hs.push(std::thread::spawn(move || {
+        hs.push(job::spawn_decode(move || {
             loop {
                 if CONV_STOP.load(Ordering::SeqCst) {
                     break;
@@ -29232,7 +29215,7 @@ unsafe fn start_conv(
             }
         }));
     }
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         for h in hs {
             let _ = h.join();
         }
@@ -32125,7 +32108,7 @@ unsafe fn request_pv_gen(hwnd: HWND, stamp: usize) {
         return;
     }
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         let hwnd = HWND(hp as *mut core::ffi::c_void);
         job::init_com();
         // 预览只读原图解码，绝不往缩略图库写任何记录（缩略图只有 (226,156) 一档）。
@@ -33613,7 +33596,7 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
                 drop_rule_edits();
                 close_dlg(hwnd);
                 let hp = hwnd.0 as isize;
-                std::thread::spawn(move || {
+                job::spawn_decode(move || {
                     let n = sim::purge_excluded();
                     {
                         let mut g = app_lock();
@@ -36053,7 +36036,6 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
     match btn {
         M_EDIT => {
             let mut v = vec![
-                // [EDIT-OFF] 编辑模式移除（2026-11-26）：▾「在编辑器中打开」删除，见 git 快照 30369ddb。
                 BItem::new("以外部程序打开...", M_EXTAPP),
                 BItem::new("方向右转 90°", M_REORIENT_R),
                 BItem::new("方向左转 90°", M_REORIENT_L),
@@ -37572,8 +37554,6 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 }
             }
         }
-        // [EDIT-OFF] 编辑窗命令分支移除（2026-11-26）：M_EDITOR 常量保留（供菜单/位图等索引对齐），
-        // 但不再有入口分发到这里；原实现见 git 快照 30369ddb。
         M_BATCH => open_dlg(hwnd, DlgKind::BatchRename),
         M_DBBACKUP => {
             let stamp = unsafe { stamp_now() };
@@ -38095,6 +38075,14 @@ unsafe fn ctx_menu_key(hwnd: HWND) {
             None,
         )
     };
+    // 鼠标右键 ctx_menu 在模态框期间拒绝弹菜单；键盘入口以前漏了这道检查，
+    // 能在分类库/皮肤/转换弹窗背后对选中文件执行删除、改名等命令。
+    {
+        let g = app_lock();
+        if g.dlg.is_some() && !sim_loose(&g, x, y) {
+            return;
+        }
+    }
     let mut g = app_lock();
     g.ctx_at = Some((x, y));
     g.ctx_sub = None;
@@ -40158,7 +40146,7 @@ fn drop_received(hwnd: HWND, paths: Vec<String>, x: i32, y: i32, copy: bool) {
 /// 真正的搬运交给 shell，跨盘、文件夹、撤销都按系统规则来；界面线程不等。
 fn transfer_to_folder(hwnd: HWND, paths: Vec<String>, dir: String, copy: bool) {
     let hp = hwnd.0 as isize;
-    std::thread::spawn(move || {
+    job::spawn_decode(move || {
         use windows::Win32::Foundation::HWND as H;
         let hwnd = H(hp as *mut core::ffi::c_void);
         unsafe {
@@ -40322,7 +40310,6 @@ fn cmd_of(c: xsee_host::viewer::Cmd) -> (usize, bool) {
     match c {
         Open => (M_OPEN, false),
         Explore => (M_EXPL, true),
-        // [EDIT-OFF] 编辑模式移除（2026-11-26）：viewer::Cmd::Edit 变体已删，映射同步删除。
         Delete => (M_DEL, true),
         DeletePerm => (M_DEL_PERM, true),
         Prop => (M_PROP, false),
@@ -40339,9 +40326,6 @@ fn cmd_of(c: xsee_host::viewer::Cmd) -> (usize, bool) {
 static LEAVE_GEN: AtomicUsize = AtomicUsize::new(0);
 /// 退场结束后要把格子光标落到哪一张。
 static LEAVE_PATH: Mutex<Option<String>> = Mutex::new(None);
-
-/// 编辑窗保存回来的那个路径：WM_COPYDATA 收下就存这儿，交给 `WM_EDIT_SAVED` 那一轮再处理。
-static EDIT_SAVED: Mutex<Option<String>> = Mutex::new(None);
 
 /// 攒着待写的窗口标题。标题不能攥着 app 锁写：`SetWindowTextW` 是同步的，它会派发
 /// WM_SETTEXT / WM_SETCURSOR 这一类消息回到本窗口，而那些处理里还要拿同一把锁——同线程重入
@@ -40380,7 +40364,7 @@ unsafe fn leave_viewer(hwnd: HWND) {
             start_anim(hwnd);
             let h = hwnd.0 as isize;
             // 0.22 秒的补间在查看器那边走；走完发一条消息回来收尾。
-            std::thread::spawn(move || {
+            job::spawn_decode(move || {
                 std::thread::sleep(std::time::Duration::from_millis(240));
                 unsafe {
                     let _ = PostMessageW(
@@ -41555,7 +41539,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             refresh(hwnd);
             LRESULT(0)
         }
-        // 独立编辑器保存完发回来的路径：重扫当前视图，让那张缩略图重新解码。
+        // 只认 Everything 的查询回执；其它进程的 WM_COPYDATA 交回系统。
         WM_COPYDATA => {
             let cds = lparam.0 as *const COPYDATASTRUCT;
             if cds.is_null() {
@@ -41566,36 +41550,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ev_take_results(hwnd, &*cds);
                 return LRESULT(1);
             }
-            if (*cds).dwData != (WM_APP + 9) as usize {
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            // 编辑器只回传一个路径；外来进程灌个超大 cbData 也别照单分配。
-            if (*cds).cbData > 4096 {
-                return LRESULT(0);
-            }
-            let p = if (*cds).cbData > 0 && !(*cds).lpData.is_null() {
-                String::from_utf8_lossy(std::slice::from_raw_parts(
-                    (*cds).lpData as *const u8,
-                    (*cds).cbData as usize,
-                ))
-                .to_string()
-            } else {
-                String::new()
-            };
-            let keep = {
-                let g = app_lock();
-                if p.is_empty() {
-                    g.entries.get(g.sel).map(|e| e.path.clone())
-                } else {
-                    Some(p.clone())
-                }
-            };
-            // 到这儿就收：只存下路径、转一条自己给自己的消息。重活一律不在这一栈上做。
-            *EDIT_SAVED.lock().unwrap() = keep;
-            let _ = PostMessageW(Some(hwnd), WM_EDIT_SAVED, WPARAM(0), LPARAM(0));
-            LRESULT(1)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        // 编辑窗保存的重活在这一轮做：这一栈上没有人同步等主窗口回话，可以放心写标题、重扫目录。
         WM_TITLE => {
             let t = TITLE_PENDING.lock().unwrap().take();
             if let Some(t) = t {
@@ -41603,34 +41559,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = SetWindowTextW(hwnd, &HSTRING::from(t));
                 }
             }
-            LRESULT(0)
-        }
-        WM_EDIT_SAVED => {
-            let keep = EDIT_SAVED.lock().unwrap().take();
-            let p = keep.clone().unwrap_or_default();
-            {
-                let mut g = app_lock();
-                let m = if p.is_empty() {
-                    "编辑已保存".to_string()
-                } else {
-                    format!("编辑已保存：{}", stem(&p))
-                };
-                g.msg = m.clone();
-                g.toast = Some((m, Instant::now()));
-                g.refresh_src(hwnd);
-                if let Some(k) = &keep {
-                    if let Some(i) = g
-                        .entries
-                        .iter()
-                        .position(|e| e.path.eq_ignore_ascii_case(k))
-                    {
-                        g.set_sel(i);
-                    }
-                }
-            }
-            toast_kick(hwnd);
-            request_pv(hwnd);
-            refresh(hwnd);
             LRESULT(0)
         }
         WM_NET_DONE => {
@@ -42256,8 +42184,6 @@ fn main() {
         }
     }));
     // GPU 不在这里预热：浏览路径（含 RAW 显影）已经把锐化移出实时链路，根本不用 GPU。
-    // 共享设备改到打开编辑窗时再在后台建（见 launch_editor），免得没开编辑器的人
-    // 平白为 NVIDIA 用户态驱动那 200 MB 映像和几十兆工作集买单。
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // DoDragDrop 要求发起线程是单线程套间；主线程本来就有消息循环
@@ -42430,7 +42356,6 @@ fn main() {
             // 只认得的后缀才这么办：不认得的留在格子里，走 shell 那条分支会
             // 又把 Xsee 叫起来（它就是这些格式自己），双击一下起一串进程。
             if scan::is_image(&start) {
-                // [EDIT-OFF] 编辑模式移除（2026-11-26）：XSEE_AUTO_EDIT 自测后门删除，统一走看图。
                 spawn_viewer(Path::new(&start), hwnd, None);
             }
         }
@@ -42523,7 +42448,14 @@ fn main() {
                 };
                 if let Some(p) = path {
                     let t = Instant::now();
-                    let ok = job::make(&p, THUMB_TIER.0, THUMB_TIER.1).is_ok();
+                    // 这里也必须走解码大栈：探针原来在主线程 1 MB 栈上解，
+                    // Leica M8.DNG 照样 0xC00000FD，而正式路径的池线程是 16 MB。
+                    let pp = p.clone();
+                    let ok = job::spawn_decode(move || {
+                        job::make(&pp, THUMB_TIER.0, THUMB_TIER.1).is_ok()
+                    })
+                    .join()
+                    .unwrap_or(false);
                     probe(&format!(
                         "direct {:.0} ok={}",
                         t.elapsed().as_secs_f64() * 1000.0,
@@ -42781,7 +42713,7 @@ mod scan_gate_tests {
         let mut hs = Vec::new();
         for _ in 0..LANE_MAX {
             let (gate, peak, over) = (gate.clone(), peak.clone(), over.clone());
-            hs.push(std::thread::spawn(move || {
+            hs.push(job::spawn_decode(move || {
                 for _ in 0..40 {
                     // 每张按 300MB 要：预算 256MB，单张超预算时只放它自己进闸
                     let cost: u64 = 300 << 20;

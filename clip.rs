@@ -296,6 +296,9 @@ pub fn transfer_many(
         .collect();
     let mut err = String::new();
     let mut aborted = false;
+    // 复制完成后的目标文件创建时间会落在这之后；撞名跳过时目标还是旧文件，
+    // 用这个时刻区分“这次真落了盘”和“只是原来就有一个同名文件”。
+    let op_start = std::time::SystemTime::now();
     unsafe {
         // 界面线程早就 OleInitialize 成了 STA，这里只是配个对，让后台拖放线程也能用。
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -406,12 +409,28 @@ pub fn transfer_many(
     let mut skip = 0;
     for (i, (src, dst)) in items.iter().enumerate() {
         let m = std::fs::metadata(dst).ok();
+        let fresh = m
+            .as_ref()
+            .and_then(|m| m.created().ok())
+            .map(|c| c + std::time::Duration::from_secs(2) >= op_start);
         let landed = match (&m, &stamp[i]) {
             (None, _) => false,
             // 搬走 = 源没了、目标在；源还在说明这项没动
             (Some(_), _) if cut => !Path::new(src).exists(),
-            (Some(m), Some((len, t))) => m.len() == *len && m.modified().ok().as_ref() == Some(t),
-            (Some(_), None) => true,
+            // 复制：只认这次操作之后新建的目标。旧判据（大小+修改时间和源一样）
+            // 会把“撞名跳过、但旧文件恰好同大小同时间”误算成成功。
+            (Some(_), _) => match fresh {
+                Some(v) => v,
+                // 文件系统不提供创建时间时才退回旧判据兜底。
+                None => match &stamp[i] {
+                    Some((len, t)) => {
+                        m.as_ref().is_some_and(|m| {
+                            m.len() == *len && m.modified().ok().as_ref() == Some(t)
+                        })
+                    }
+                    None => true,
+                },
+            },
         };
         if landed {
             done.push((src.clone(), dst.clone()));
@@ -542,6 +561,36 @@ pub fn delete_permanent(paths: &[String]) -> Result<usize, String> {
     Ok(paths.len())
 }
 
+/// PowerShell `-EncodedCommand` 要 UTF-16LE 字节的 Base64。
+/// 自己转不引新依赖，也避免 `-Command "..."` 那层引号/`$`/反引号解析。
+fn ps_encoded(script: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let utf16: Vec<u16> = script.encode_utf16().collect();
+    let mut bytes = Vec::with_capacity(utf16.len() * 2);
+    for u in utf16 {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | (*c.get(2).unwrap_or(&0) as u32);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// 提权删一遍（他 2026-11-29 定：删不动 120 的直接给一条 UAC 后路，学资源管理器）。
 /// 回收站语义照旧：进回收站走 VB FileIO 的 SendToRecycleBin，彻底删走
 /// Remove-Item -Force；文件夹分别用 DeleteDirectory / -Recurse。runas 起一个
@@ -568,7 +617,10 @@ pub fn elevated_delete(paths: &[String], perm: bool, hwnd: windows::Win32::Found
             ));
         }
     }
-    let params = format!("-NoProfile -NonInteractive -Command \"{cmd}\"");
+    let params = format!(
+        "-NoProfile -NonInteractive -EncodedCommand {}",
+        ps_encoded(&cmd)
+    );
     let verb: Vec<u16> = "runas".encode_utf16().chain([0]).collect();
     let file: Vec<u16> = "powershell.exe".encode_utf16().chain([0]).collect();
     let args: Vec<u16> = params.encode_utf16().chain([0]).collect();

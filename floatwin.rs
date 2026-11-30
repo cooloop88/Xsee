@@ -7,7 +7,6 @@
 //!   倍率按这张图自己的原图尺寸算，刚摘下来那一刻就是"卡片那一格对应的倍率"。
 //! - 按住图的边或角拖：改这一张的尺寸，对边（或对角）钉住不动，宽高按原图比例一起走，
 //!   感应宽 6 设计像素、压在边上换双向箭头 —— 全是 `refwin::apply_resize` 那一段。
-//! - Shift+滚轮转角度：画布那扇没有旋转，这一条是新加的，一格 3°。
 //! - 右键菜单：复制图像 / 粘贴剪贴板图片 / 删除这张（关掉这一扇），和画布那三项同名同序。
 //!   自绘玻璃浮层（2026-11-09），行字跟全软件同一支笔，不再用系统原生的 TrackPopupMenu。
 //! - 右上角一颗 ✕：关掉这一张。
@@ -42,13 +41,11 @@ const STEP: f64 = 1.1;
 /// 一张图的倍率区间（相对它自己的原图尺寸）
 const SCALE_MIN: f64 = 0.02;
 const SCALE_MAX: f64 = 40.0;
-/// Shift+滚轮一格转多少度（画布没有旋转，这条是新加的）
-const TURN_STEP: f64 = 3.0;
+
 /// 右上角关闭钮：半径、离卡片边的距离（设计像素）
 const X_R: f64 = 9.0;
 const X_PAD: f64 = 7.0;
-/// 滚轮消息的按键状态位（winuser.h 的 MK_SHIFT）
-const MK_SHIFT: u16 = 0x0004;
+
 /// 单边最长这么多像素：倍率上限按原图算，一张 8000 宽的图乘到 40 就是几十万像素宽，
 /// 那一面 DIB 根本节不出来，所以先把可见尺寸钉在这里，滚过头就当到顶了。
 const SIDE_MAX: f64 = 8192.0;
@@ -82,14 +79,13 @@ struct Float {
     /// 原图尺寸：倍率就是按它算的，和画布那张图同一口径
     nat: (i32, i32),
     scale: f64,
-    angle: f64,
     /// 绳上那一档，先顶着
     thumb: Option<Rgba>,
     /// 原图那一份，回来了就换它
     big: Option<Rgba>,
-    /// 上一次烘出来的整张（连旋转一起）：命中测试按它
+    /// 上一次烘出来的整张：命中测试按它
     spr: Option<line::Sprite>,
-    /// 现在这一张的卡片边长（未旋转），关闭钮和四条边的命中都按它算
+    /// 现在这一张的卡片边长，关闭钮和四条边的命中都按它算
     card: (i32, i32),
     /// 关闭钮在卡片自己坐标里的圆心和半径
     xbtn: (f64, f64),
@@ -97,7 +93,7 @@ struct Float {
     /// 按住挪动时：指针相对窗口左上角那一点
     grab: Option<(i32, i32)>,
     rz: Option<Rz>,
-    /// 窗口中心（屏幕坐标）：缩放、旋转、拖边都绕它算
+    /// 窗口中心（屏幕坐标）：缩放、拖边都绕它算
     center: (i32, i32),
 }
 
@@ -189,7 +185,6 @@ fn spawn_at(
                 k,
                 nat: (nw, nh),
                 scale,
-                angle: 0.0,
                 thumb,
                 big: None,
                 spr: None,
@@ -208,7 +203,7 @@ fn spawn_at(
         }
         // HWND 不是 Send：把句柄数字递过去，线程里再认一次窗口还在不在
         let key = hwnd.0 as isize;
-        std::thread::spawn(move || {
+        job::spawn_decode(move || {
             job::init_com();
             // 摘下来就是要原图（2026-11-14 他拍板）：长边照原图给，超 16MP 预算的
             // 巨档压到画布同一条为止。open_long 只读不写，thumbs.idx 里不会多出档。
@@ -253,7 +248,7 @@ fn fit(nw: i32, nh: i32, scale: f64) -> (i32, i32) {
     )
 }
 
-/// 重烘一扇：按现在的 scale/angle 烘一张，连同摆位一起推上去
+/// 重烘一扇：按现在的 scale 烘一张，连同摆位一起推上去
 unsafe fn present(hwnd: HWND) {
     let Ok(mut g) = map().lock() else { return };
     let Some(f) = g.get_mut(&(hwnd.0 as isize)) else {
@@ -272,16 +267,13 @@ unsafe fn present(hwnd: HWND) {
     let (cx, cy) = ((dw - inset) as f64 - r, inset as f64 + r);
     f.xbtn = (cx, cy);
     draw_close(flat.as_mut_ptr(), dw, dh, cx, cy, r, f.k);
-    let sp = line::rotate(
-        line::Sprite {
-            w: dw,
-            h: dh,
-            ax: (dw as f64) / 2.0,
-            ay: (dh as f64) / 2.0,
-            px: flat,
-        },
-        f.angle,
-    );
+    let sp = line::Sprite {
+        w: dw,
+        h: dh,
+        ax: (dw as f64) / 2.0,
+        ay: (dh as f64) / 2.0,
+        px: flat,
+    };
     f.card = (dw, dh);
     let (x, y) = (
         f.center.0 - sp.ax.round() as i32,
@@ -362,17 +354,13 @@ unsafe fn upload(hwnd: HWND, sp: &line::Sprite, x: i32, y: i32) {
     let _ = ReleaseDC(None, screen);
 }
 
-/// 窗口客户区里那一点回到卡片自己坐标里（先把歪掉的角度转回来）。
-/// 关闭钮和四条边的命中判定都走这一条，所以图转到任何角度都还按得准。
+/// 窗口客户区里那一点回到卡片自己坐标里。
+/// 关闭钮和四条边的命中判定都走这一条。
 fn card_pt(f: &Float, x: i32, y: i32) -> Option<(f64, f64)> {
     let sp = f.spr.as_ref()?;
-    let (s, c) = f.angle.to_radians().sin_cos();
     let dx = x as f64 + 0.5 - sp.ax;
     let dy = y as f64 + 0.5 - sp.ay;
-    Some((
-        c * dx + s * dy + (f.card.0 as f64) / 2.0,
-        -s * dx + c * dy + (f.card.1 as f64) / 2.0,
-    ))
+    Some((dx + (f.card.0 as f64) / 2.0, dy + (f.card.1 as f64) / 2.0))
 }
 
 fn hit_x(f: &Float, x: i32, y: i32) -> bool {
@@ -404,24 +392,17 @@ fn anchor_of(g: Grip, w: f64, h: f64) -> (f64, f64) {
     crate::ui::resize::anchor(g, w, h)
 }
 
-/// 卡片坐标里那一点在屏幕上落在哪儿（绕这扇窗的中心转过去）
+/// 卡片坐标里那一点在屏幕上落在哪儿
 fn to_screen(f: &Float, ux: f64, uy: f64) -> (f64, f64) {
-    let (s, c) = f.angle.to_radians().sin_cos();
     let (dx, dy) = (ux - (f.card.0 as f64) / 2.0, uy - (f.card.1 as f64) / 2.0);
-    (
-        f.center.0 as f64 + c * dx - s * dy,
-        f.center.1 as f64 + s * dx + c * dy,
-    )
+    (f.center.0 as f64 + dx, f.center.1 as f64 + dy)
 }
 
 /// 指针在按下那一刻那份框里的坐标：用记下来的那个中心算，别用正在变的那个
-fn rz_card_pt(rz: &Rz, angle: f64, sx: i32, sy: i32) -> (f64, f64) {
-    let (s, c) = angle.to_radians().sin_cos();
-    let dx = sx as f64 - rz.c0.0 as f64;
-    let dy = sy as f64 - rz.c0.1 as f64;
+fn rz_card_pt(rz: &Rz, sx: i32, sy: i32) -> (f64, f64) {
     (
-        c * dx + s * dy + (rz.w0 as f64) / 2.0,
-        -s * dx + c * dy + (rz.h0 as f64) / 2.0,
+        sx as f64 - rz.c0.0 as f64 + (rz.w0 as f64) / 2.0,
+        sy as f64 - rz.c0.1 as f64 + (rz.h0 as f64) / 2.0,
     )
 }
 
@@ -438,12 +419,11 @@ fn apply_resize(f: &mut Float, rz: Rz, ux: f64, uy: f64) -> bool {
         return false;
     }
     // 让对边/对角那一点还压在按下那一刻的位置上：从锚点反解出新中心
-    let (s, c) = f.angle.to_radians().sin_cos();
     let (ax, ay) = anchor_of(rz.grip, dw as f64, dh as f64);
     let (dx, dy) = (ax - (dw as f64) / 2.0, ay - (dh as f64) / 2.0);
     f.center = (
-        (rz.anchor.0 - (c * dx - s * dy)).round() as i32,
-        (rz.anchor.1 - (s * dx + c * dy)).round() as i32,
+        (rz.anchor.0 - dx).round() as i32,
+        (rz.anchor.1 - dy).round() as i32,
     );
     f.scale = ns;
     true
@@ -1009,7 +989,12 @@ unsafe fn center_of(hwnd: HWND) -> (i32, i32) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let key = hwnd.0 as isize;
-    let (x, y) = ((lp.0 & 0xffff) as u16 as i32, ((lp.0 >> 16) as u16) as i32);
+    // 鼠标捕获期间指针移出左/上边界会给负的客户区坐标；按 u16 解会变成 60000+，
+    // 窗口一次跳出去约 65500 像素。按有符号 16 位解，和 menu_wndproc 一致。
+    let (x, y) = (
+        (lp.0 & 0xffff) as u16 as i16 as i32,
+        ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32,
+    );
     match msg {
         WM_LBUTTONDOWN => {
             let mut act = Act::None;
@@ -1060,7 +1045,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = ClientToScreen(hwnd, &mut pt);
             if let Some(f) = map().lock().unwrap().get_mut(&key) {
                 if let Some(r) = f.rz {
-                    let (ux, uy) = rz_card_pt(&r, f.angle, pt.x, pt.y);
+                    let (ux, uy) = rz_card_pt(&r, pt.x, pt.y);
                     sized = apply_resize(f, r, ux, uy);
                 } else if let Some((gx, gy)) = f.grab {
                     // 按下那一点还在指针底下：按客户区算位移，再叠到窗口现在的位置上
@@ -1072,6 +1057,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
             if let Some((dx, dy)) = to {
+                let (dx, dy) = (dx.clamp(-32768, 32767), dy.clamp(-32768, 32767));
                 let mut rc = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rc);
                 let _ = SetWindowPos(
@@ -1126,29 +1112,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let keys = (wp.0 & 0xffff) as u16;
             // 格数在 wParam 高字（GET_WHEEL_DELTA_WPARAM），lparam 里那两点是光标位置
             let up = ((wp.0 >> 16) as u16) as i16 > 0;
             let mut redraw = false;
             if let Some(f) = map().lock().unwrap().get_mut(&key) {
-                if keys & MK_SHIFT != 0 {
-                    f.angle += if up { TURN_STEP } else { -TURN_STEP };
+                let g = if up { STEP } else { 1.0 / STEP };
+                let ns = (f.scale * g).clamp(SCALE_MIN, cap_scale(f.nat.0, f.nat.1));
+                let k = ns / f.scale;
+                if (k - 1.0).abs() > 1e-9 {
+                    // 指针压着那一点缩完还压着（和画布 zoom_all 同式）
+                    let px = ((lp.0 & 0xffff) as u16) as i16 as f64;
+                    let py = ((lp.0 >> 16) as u16) as i16 as f64;
+                    f.center = (
+                        (px + (f.center.0 as f64 - px) * k).round() as i32,
+                        (py + (f.center.1 as f64 - py) * k).round() as i32,
+                    );
+                    f.scale = ns;
                     redraw = true;
-                } else {
-                    let g = if up { STEP } else { 1.0 / STEP };
-                    let ns = (f.scale * g).clamp(SCALE_MIN, cap_scale(f.nat.0, f.nat.1));
-                    let k = ns / f.scale;
-                    if (k - 1.0).abs() > 1e-9 {
-                        // 指针压着那一点缩完还压着（和画布 zoom_all 同式）
-                        let px = ((lp.0 & 0xffff) as u16) as i16 as f64;
-                        let py = ((lp.0 >> 16) as u16) as i16 as f64;
-                        f.center = (
-                            (px + (f.center.0 as f64 - px) * k).round() as i32,
-                            (py + (f.center.1 as f64 - py) * k).round() as i32,
-                        );
-                        f.scale = ns;
-                        redraw = true;
-                    }
                 }
             }
             if redraw {

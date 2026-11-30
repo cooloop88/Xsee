@@ -188,7 +188,7 @@ impl Pool {
         let handles = (0..workers)
             .map(|_| {
                 let (q, done_tx, paths) = (q.clone(), done_tx.clone(), paths.clone());
-                std::thread::spawn(move || {
+                job::spawn_decode(move || {
                     job::init_com();
                     loop {
                         let mut guard = q.pending.lock().unwrap();

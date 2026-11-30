@@ -430,7 +430,7 @@ fn add(path: &str) -> bool {
             let _ = PostMessageW(Some(h), WM_READY, WPARAM(id), LPARAM(0));
         }
     }
-    std::thread::spawn(move || fetch(id, &p));
+    job::spawn_decode(move || fetch(id, &p));
     true
 }
 
@@ -1512,13 +1512,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_SIZE => {
+            // 最小化时 lParam 是 0×0，按 0 宽算容量会把挂图删到只剩一张。
+            if wp.0 as u32 == SIZE_MINIMIZED {
+                return LRESULT(0);
+            }
+            let (w, h) = (
+                ((lp.0 & 0xffff) as u16) as i32,
+                ((lp.0 >> 16) as u16) as i32,
+            );
+            if w <= 0 || h <= 0 {
+                return LRESULT(0);
+            }
             // 拖动时会把窗口撑到整屏高（那一下只有高度动）：这里只跟着记，不重烘卡片
             if let Some(l) = st().lock().unwrap().as_mut() {
                 l.rc = RECT {
                     left: 0,
                     top: 0,
-                    right: ((lp.0 & 0xffff) as u16) as i32,
-                    bottom: ((lp.0 >> 16) as u16) as i32,
+                    right: w,
+                    bottom: h,
                 };
                 let cap = capacity(l);
                 while l.items.len() > cap {

@@ -22,11 +22,8 @@
 **参考图画布**  
 一块置顶、背景能透的画布。图各自拖、各自缩放，剪贴板里的图或文件可以直接贴进来。做设计、选素材时把它浮在别的软件上面当对照。
 
-**编辑图像**  
-独立的编辑窗：裁剪、调整大小、旋转翻转、色阶、色调饱和度、颜色均衡、曝光、模糊与锐化、去斑点。改完可以覆盖原文件或另存。
-
 **批量**  
-JPEG / PNG / BMP / TIFF / GIF 互转，每个格式各存一份自己的质量设置；批量重命名；在当前文件夹或整库里按名字搜。
+JPEG / PNG / BMP / GIF / WebP 互转，每个格式各存一份自己的质量设置；批量重命名；在当前文件夹或整库里按名字搜。
 
 **文件关联**  
 把 Xsee 登记成图片格式的「打开方式」候选，每种格式配一张自己的图标牌（不是共用一个通用图标）。启动时会复查一遍这些登记，被别的程序或清理工具抹掉的会补回来。
@@ -46,7 +43,6 @@ JPG、PNG、BMP、GIF、TIFF、ICO、WebP、PSD、AVIF、TGA、DDS、QOI、EXR�
 ```
 xsee\
   xsee.exe          浏览窗口
-  xedit.exe         编辑窗口（浏览窗口里的编辑图像要用它，两个放同一个文件夹）
   skins\
     图标\           47 套版式图标，一套一个 .icons
     皮肤\           24 套皮肤，按色系分文件夹
@@ -148,14 +144,13 @@ Xsee 那一格给的是墙钟不是 CPU 秒，跟前两行不能直接比大小�
 
 ```
 cargo build --release --bin xsee      # 浏览窗口
-cargo build --release --bin xedit     # 编辑窗口
 ```
 
 产物在 `target/release/`。**界面用的 `skins\` 不会自动跟着编译产物走**：把仓库根目录的 `skins\` 复制到 exe 旁边，47 套版式和 24 套皮肤才会出现在菜单里；不拷也能跑，exe 里编了一套 Lucide 图标和一套兜底配色顶着。`skins\` 里的文件改了下次启动就生效，不用重编译。发布用的二进制开了 strip 和 thin LTO（见 `Cargo.toml` 的 `[profile.release]`），比默认 release 配置小一圈。
 
 `build.rs` 调 Windows SDK 自带的 `rc.exe` 把图标编进 exe；没有 `rc.exe` 时只报一条警告并跳过图标，程序照常能跑。
 
-直接依赖只有 7 个 crate：`image`、`jpeg-decoder`、`jpeg-encoder`、`tiff`、`crossbeam-channel`、`windows`、`windows-core`，其余是它们的传递依赖。界面不挂任何 UI 框架，Win32 调用全走 `windows` 这套绑定。`src\bin\` 下除了这两个正式窗口，还有一批开发期用的命令行探针（解码计时、图标生成、库检查等），不参与发布，可以忽略。
+直接依赖只有 7 个 crate：`image`、`jpeg-decoder`、`jpeg-encoder`、`tiff`、`crossbeam-channel`、`windows`、`windows-core`，其余是它们的传递依赖。界面不挂任何 UI 框架，Win32 调用全走 `windows` 这套绑定。`src\bin\` 下除了这个正式窗口，还有一批开发期用的命令行探针（解码计时、图标生成、库检查等），不参与发布，可以忽略。
 
 ---
 
@@ -177,7 +172,7 @@ cargo build --release --bin xedit     # 编辑窗口
 
 - **西西图 SEESEE**（作者 WUHAO）——浏览器形态、解码与缩略图缓存的做法
 - **ImageSearch**（作者 ldqk，MIT）——以图搜图的感知哈希 + 汉明距离思路，只借思路，未接入它的代码
-- **nomacs 3.22.4**（GPL-3.0）——图像编辑那批像素运算按它的功能和参数口径实现，`src/edit.rs` 与 `src/bin/xedit.rs` 的文件头注明了出处
+- **nomacs 3.22.4**（GPL-3.0）——`src/edit.rs` 里的像素运算参考了它的功能和参数口径，文件头注明了出处
 
 版式菜单里那 47 档工具栏图标取自 36 个开源图标库（Tabler、Lucide、Phosphor、Bootstrap Icons、Fluent、Material Symbols 等），菜单那一列固定用 Tabler 那一套。每套的上游、许可证和版权行逐条记在 [`THIRD-PARTY.md`](THIRD-PARTY.md)，许可全文在 [`LICENSES/`](LICENSES)，每枚图标对应上游哪个图标名在 `LICENSES/glyph-names.json`。仓库里带的是摊平过的 SVG 路径：47 套版式在 `skins\图标\*.icons`（一套一个文本文件），菜单那一列在 `src/menuicons.rs` 里编进 exe。不二次分发上游的原始文件。
 

@@ -17,6 +17,22 @@ pub fn init_com() {
     }
 }
 
+/// 解码线程统一栈：LibRaw 是 C/C++ 递归解析器，Rust 捕获不到 C 栈溢出
+/// （Minolta A2.MRW / Leica M8.DNG 就是这么把 1 MB 默认栈撑爆的）。
+/// 所有后台解码、显影、批量转换线程都从这里起，不要再直接 std::thread::spawn。
+pub const DECODE_STACK: usize = 16 * 1024 * 1024;
+
+pub fn spawn_decode<F, T>(f: F) -> std::thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::Builder::new()
+        .stack_size(DECODE_STACK)
+        .spawn(f)
+        .expect("创建解码线程失败")
+}
+
 thread_local! {
     static FACTORY: IWICImagingFactory = unsafe {
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)

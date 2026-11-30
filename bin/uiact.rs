@@ -5,7 +5,6 @@
 //!
 //! 用法：
 //!   uiact list <pid>                       列出该进程的可见窗口（类名/标题/客户区）
-//!   uiact edit <pid>                       给主窗发 M_EDITOR（= 点「编辑」）
 //!   uiact cmd  <pid> <id> [cls]            发 WM_COMMAND id；cls 缺省取第一个可见窗口
 //!   uiact click <pid> <cls> <x> <y>        往指定类名的窗口客户区点一下
 //!   uiact drag  <pid> <cls> <x1> <y1> <x2> <y2> [steps]
@@ -20,8 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_COMMAND, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE,
 };
-
-const M_EDITOR: usize = 279;
 
 struct Found {
     pid: u32,
@@ -66,7 +63,7 @@ fn lparam(x: i32, y: i32) -> LPARAM {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let Some(act) = a.first().map(|s| s.as_str()) else {
-        eprintln!("用法: uiact list|edit|cmd|click|drag <pid> ...");
+        eprintln!("用法: uiact list|cmd|click|drag <pid> ...");
         return;
     };
     let pid: u32 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -94,23 +91,6 @@ fn main() {
                     p.x,
                     p.y
                 );
-            }
-        }
-        "edit" => {
-            // 主窗 = 非编辑窗的第一个可见窗口
-            let l = scan(pid, "");
-            let main = l
-                .iter()
-                .find(|(_, c, _)| c != "XseeEditWnd" && !c.starts_with("Edit"))
-                .map(|(h, _, _)| *h);
-            match main {
-                Some(h) => {
-                    unsafe {
-                        let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(M_EDITOR), LPARAM(0));
-                    }
-                    println!("sent M_EDITOR to {:?}", h.0);
-                }
-                None => eprintln!("没找到主窗"),
             }
         }
         "cmd" => {

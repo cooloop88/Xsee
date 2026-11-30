@@ -82,16 +82,51 @@ pub fn write_catalog(path: &Path, text: &str) -> std::io::Result<()> {
 
 /// 先写临时文件并刷到盘，再原子替换：断电/蓝屏时要么旧文件、要么新文件，
 /// 不会出现原文件已经删掉、新文件还没改名的那一下空窗。上一版另留一份 `.bak`。
+fn tmp_path(path: &Path, tag: &str) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "catalog.tsv".to_string());
+    path.with_file_name(format!("{name}.{}.{tag}.tmp", std::process::id()))
+}
+
+/// 找上次崩溃留下的保存临时文件。旧版固定叫 `catalog.tmp`，新版带 PID。
+/// 只认 `*.save.tmp`：`*.bak.tmp` 里是上一版内容，比新内容还晚写，不能拿它顶。
+fn newest_save_tmp(path: &Path) -> Option<(std::path::PathBuf, String)> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let mut candidates = vec![path.with_extension("tmp")];
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(&format!("{name}.")) && n.ends_with(".save.tmp") {
+                candidates.push(e.path());
+            }
+        }
+    }
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf, String)> = None;
+    for p in candidates {
+        let Some(t) = read_catalog(&p) else { continue };
+        let stamp = std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(bt, _, _)| stamp >= *bt) {
+            best = Some((stamp, p, t));
+        }
+    }
+    best.map(|(_, p, t)| (p, t))
+}
+
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_path(path, "save");
     write_synced(&tmp, text.as_bytes())?;
     // 上一版留一份；主文件本身已经坏了就不要拿它去盖好备份
     if let Ok(old) = std::fs::read_to_string(path) {
         if catalog_ok(&old) {
-            let bt = path.with_extension("bak.tmp");
+            let bt = tmp_path(path, "bak");
             if write_synced(&bt, old.as_bytes()).is_ok() {
                 let _ = replace_file(&bt, &path.with_extension("bak"));
             }
@@ -149,6 +184,69 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         std::fs::rename(from, to)
+    }
+}
+
+/// 分类库的跨进程写锁。锁的是旁边的 `catalog.tsv.lock`，不是数据文件本身：
+/// 数据文件最后要 MoveFileEx 原子替换，锁在它身上会跟着旧文件一起失效。
+struct CatalogLock {
+    h: windows::Win32::Foundation::HANDLE,
+}
+
+impl CatalogLock {
+    fn acquire(path: &Path) -> std::io::Result<Self> {
+        // 首次保存时 data\ 还不存在；锁文件建不出来的话整次保存都没开始。
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, OPEN_ALWAYS,
+        };
+        use windows::Win32::System::IO::OVERLAPPED;
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "catalog.tsv".to_string());
+        let lock = path.with_file_name(format!("{name}.lock"));
+        let wide = windows::core::HSTRING::from(lock.to_string_lossy().as_ref());
+        unsafe {
+            let h = CreateFileW(
+                &wide,
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+            let mut ov = OVERLAPPED::default();
+            if let Err(e) = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, None, u32::MAX, u32::MAX, &mut ov)
+            {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+                return Err(std::io::Error::from_raw_os_error(e.code().0));
+            }
+            Ok(Self { h })
+        }
+    }
+}
+
+impl Drop for CatalogLock {
+    fn drop(&mut self) {
+        use windows::Win32::System::IO::OVERLAPPED;
+        unsafe {
+            let mut ov = OVERLAPPED::default();
+            let _ = windows::Win32::Storage::FileSystem::UnlockFileEx(
+                self.h,
+                None,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            );
+            let _ = windows::Win32::Foundation::CloseHandle(self.h);
+        }
     }
 }
 
@@ -851,11 +949,10 @@ impl CatEdit {
     /// 主文件正文行数对不上头部记的数就退到上一版；上一版也不对就把现场改名留档，从空库开始。
     pub fn load_full(path: &Path) -> (CatEdit, OverlayLoad) {
         let bak = path.with_extension("bak");
-        let tmp = path.with_extension("tmp");
         let main_text = read_catalog(path);
-        let (text, state) = if let Some(t) =
-            read_catalog(&tmp).filter(|_| main_text.is_none() || tmp_is_newer(&tmp, path))
-        {
+        let recovered = newest_save_tmp(path)
+            .filter(|(tmp, _)| main_text.is_none() || tmp_is_newer(tmp, path));
+        let (text, state) = if let Some((tmp, t)) = recovered {
             let _ = replace_file(&tmp, path);
             (t, OverlayLoad::Temp)
         } else if let Some(t) = main_text {
@@ -863,16 +960,21 @@ impl CatEdit {
         } else if let Some(t) = read_catalog(&bak) {
             let _ = write_atomic(path, &t);
             (t, OverlayLoad::Backup)
-        } else if path.exists() || tmp.exists() || bak.exists() {
+        } else if path.exists() || bak.exists() || newest_save_tmp(path).is_some() {
             // 现场每一份都留档。只改名主文件的话，主文件不在时这一步落空，
             // 坏的临时文件就原地留着，被下一次保存直接盖掉。
-            for p in [path, tmp.as_path(), bak.as_path()] {
+            for p in [path, bak.as_path()] {
                 quarantine(p);
             }
             (String::new(), OverlayLoad::Corrupt)
         } else {
             (String::new(), OverlayLoad::Empty)
         };
+        (CatEdit::from_text(&text), state)
+    }
+
+    /// 纯文本解析：不从盘上挑文件、不做恢复。落盘合并时也走这一条。
+    fn from_text(text: &str) -> CatEdit {
         let mut me = CatEdit::empty();
         let mut rows: Vec<(i64, i64, String)> = Vec::new();
         for line in text.lines().skip(1) {
@@ -962,7 +1064,7 @@ impl CatEdit {
             .max(100_001);
         me.base = me.direct.clone();
         me.rebuild_counts();
-        (me, state)
+        me
     }
 
     /// 当下这份库的全量文本。落盘和"从别的库翻译过来"共用一条序列化路径，
@@ -1033,7 +1135,122 @@ impl CatEdit {
     /// 一份自含的全量库落盘：类别、每层先后、每条归类都写进去，不依赖别的文件。
     /// 开头一行先记类别数和归类条数，读的时候数对不上就当这一份坏了，往上一版退。
     pub fn save_full(&self, path: &Path) -> std::io::Result<()> {
-        write_atomic(path, &self.dump())
+        // 多窗口各拿一份启动时的快照：先加锁，锁内重读盘上最新版本，
+        // 只把自己这一份增量并进去，再整表落盘。后来者不会覆盖前者的归类。
+        let _lock = CatalogLock::acquire(path)?;
+        let (mut disk, _) = CatEdit::load_full(path);
+        disk.merge_delta(self);
+        write_atomic(path, &disk.dump())
+    }
+
+    /// 把本实例（delta）相对它启动快照的增量并进盘上版本（self）。
+    /// 只认 adds/rems/renamed/reparented/removed/new_ids，不整表覆盖。
+    fn merge_delta(&mut self, delta: &CatEdit) {
+        // 1. 本窗口删掉的类别先落，后面的增量和路径都绕开它们。
+        for &id in &delta.removed {
+            if self.idx.contains_key(&id) {
+                self.remove_subtree(id);
+            }
+        }
+        // 2. 本窗口新建的类别。两个窗口都从 100001 起号时会撞号：
+        //    同名同父视为同一类；否则给后来者换一个新号。
+        let mut remap: HashMap<i64, i64> = HashMap::new();
+        for &id in &delta.new_ids {
+            let Some(&di) = delta.idx.get(&id) else { continue };
+            let d = &delta.cats[di];
+            if let Some(&ci) = self.idx.get(&id) {
+                let c = &self.cats[ci];
+                if c.name == d.name && c.parent == d.parent {
+                    continue;
+                }
+                let nid = self.next_id;
+                self.next_id = self.next_id.saturating_add(1);
+                remap.insert(id, nid);
+            }
+        }
+        // 先把类别壳建出来，父级第二遍再挂：父子行在 delta 里不保证先后。
+        for &id in &delta.new_ids {
+            let nid = remap.get(&id).copied().unwrap_or(id);
+            if self.idx.contains_key(&nid) {
+                continue;
+            }
+            let d = &delta.cats[delta.idx[&id]];
+            self.cats.push(Cat {
+                id: nid,
+                name: d.name.clone(),
+                parent: 0,
+            });
+            self.idx.insert(nid, self.cats.len() - 1);
+            // 先按顶层挂进 roots，第二遍有父级再摘下来挪进 children，
+            // 否则 parent 恰好为 0 的新类别永远不在任何一边，dump 时整棵丢。
+            self.roots.push(nid);
+            self.next_id = self.next_id.max(nid.saturating_add(1));
+        }
+        for &id in &delta.new_ids {
+            let nid = remap.get(&id).copied().unwrap_or(id);
+            let p0 = delta.cats[delta.idx[&id]].parent;
+            let p = remap.get(&p0).copied().unwrap_or(p0);
+            let p = if self.idx.contains_key(&p) { p } else { 0 };
+            let Some(&ci) = self.idx.get(&nid) else { continue };
+            if p == 0 {
+                if !self.roots.contains(&nid) {
+                    self.roots.push(nid);
+                }
+                continue;
+            }
+            if self.cats[ci].parent == p {
+                continue;
+            }
+            if let Some(pos) = self.roots.iter().position(|x| *x == nid) {
+                self.roots.remove(pos);
+            }
+            self.cats[ci].parent = p;
+            self.children.entry(p).or_default().push(nid);
+        }
+        // 3. 老类别上的改名与换父级。
+        for &id in &delta.renamed {
+            let Some(&di) = delta.idx.get(&id) else { continue };
+            let name = delta.cats[di].name.clone();
+            if let Some(&ci) = self.idx.get(&id) {
+                self.cats[ci].name = name;
+            }
+        }
+        for &id in &delta.reparented {
+            let Some(&di) = delta.idx.get(&id) else { continue };
+            let p = delta.cats[di].parent;
+            let _ = self.set_parent(id, p);
+        }
+        // 4. 归类增量：先加后删，最后以本窗口的 rems 为准。
+        for (&cid, set) in &delta.adds {
+            let target = remap.get(&cid).copied().unwrap_or(cid);
+            if !self.idx.contains_key(&target) {
+                continue;
+            }
+            for p in set {
+                self.raw_add(target, p);
+            }
+        }
+        // 新建类别里的路径整份都算增量（delta.adds 里也有，这里兜底）。
+        for &id in &delta.new_ids {
+            let target = remap.get(&id).copied().unwrap_or(id);
+            let Some(set) = delta.direct.get(&id) else { continue };
+            for p in set {
+                self.raw_add(target, p);
+            }
+        }
+        for (&cid, set) in &delta.rems {
+            let target = remap.get(&cid).copied().unwrap_or(cid);
+            for p in set {
+                self.raw_remove(target, p);
+            }
+        }
+        // 5. 入库时间取更早的一次；已经没有任何归属的路径不留在库里。
+        for (p, t) in &delta.times {
+            self.times.entry(p.clone()).or_insert(*t);
+        }
+        self.times.retain(|p, _| self.by_path.contains_key(p));
+        self.next_id = self.next_id.max(delta.next_id);
+        self.rebuild_counts();
     }
 
     /// 库里记着的所有图片路径（归类名单，并入入库时间名单作兜底——后者按格式
