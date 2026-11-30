@@ -176,6 +176,8 @@ const M_SORT_ADDED: usize = 276;
 const M_SORT_CRT: usize = 334;
 /// 截屏。见 shot 模块：主窗最小化、整块桌面先进剪贴板、框里双击才落定。
 const M_SHOT: usize = 335;
+/// 底坞「幻灯显示」：和原查看窗工具条那枚同一件事，开间隔/循环设置框。
+const M_SLIDE: usize = 338;
 const M_NEWDIR: usize = 269;
 /// 树右键：收藏夹与空文件夹过滤，外加网络驱动器。
 const M_FAV_ADD: usize = 340;
@@ -758,6 +760,8 @@ enum Ik {
     Tag,
     /// 稿子左栏「批量转换」那枚：上下两条对向箭头。
     Convert,
+    /// 从查看窗搬到底坞的「幻灯显示」：沿用查看窗那枚投影幕线稿。
+    Slide,
     Pic,
     File,
     Up,
@@ -804,7 +808,7 @@ struct BtnDef {
 /// 底坞不再放 查找 和 外观：查找在顶条胶囊里，外观在左栏 rail 的末端，
 /// 同一个功能在一扇窗里只出现一次。
 // 底坞 = 列表右键菜单的常驻入口（他 2026-11-09 定）：左边导航，中间是原来的
-// 功能档（截屏/搜图/编辑/参考图/格式转换），后面把右键里其余命令也摆上来——
+// 功能档（截屏/搜图/编辑/参考图/格式转换/幻灯显示），后面把右键里其余命令也摆上来——
 // 剪切/复制/粘贴/删除/重命名/批量重命名/选取全部/新建文件夹/复制路径/转到文件。
 // 查看、排列图标、过滤、刷新、属性这几条不进坞。命令号与右键同一条，点下去走
 // 同一个 `command` 分支，不另开一套转发。新加的几枚统一用 `Ik::Ctx(命令号)` 取图，
@@ -870,6 +874,15 @@ const BTNS: &[BtnDef] = &[
         slot: "conv",
         label: "格式转换",
         icon: Ik::Convert,
+        sep: false,
+        off: false,
+        caret: false,
+    },
+    BtnDef {
+        id: M_SLIDE,
+        slot: "slide",
+        label: "幻灯显示",
+        icon: Ik::Slide,
         sep: false,
         off: false,
         caret: false,
@@ -1264,6 +1277,7 @@ fn view_ctx() -> &'static [MenuItem] {
                 || it.id == M_EXPL
                 || it.id == M_PROP
                 || it.id == M_RENAME
+                || it.id == M_PASTE
                 || it.id == M_BATCH
                 || matches!(it.sub, Some(s)
                     if std::ptr::eq(s, THUMB_VIEWS)
@@ -6873,6 +6887,7 @@ fn named_icon(k: Ik) -> Option<&'static glyphs::Glyph> {
         Ik::Get => "screenshot",
         Ik::View => "canvas",
         Ik::Convert => "convert",
+        Ik::Slide => "view-slide",
         Ik::Opt => "menu",
         Ik::VThb => "view-thumb",
         Ik::VSm => "view-small",
@@ -7465,6 +7480,8 @@ unsafe fn icon_hand(hdc: HDC, k: Ik, x: i32, y: i32, sz: i32, col: u32, bg: u32)
         // 标签牌和对向箭头这两枚是左栏新加的，稿子里只有线描一档；
         // 谁按实心来要，就给同一副线描（再往下没有实心画法，别绕回 icon 自己）。
         Ik::Tag | Ik::Convert => icon_line(hdc, k, x, y, sz, col, bg),
+        // 底坞那枚和查看窗工具条上的投影幕是同一幅线稿，直接借那一支。
+        Ik::Slide => view_icon_sq(hdc, xsee_host::viewer::Icon::Slide, x, y, sz, col, bg),
         // 色彩管理：一圈色轮里三枚色点。和「外观」那四色块分开——两枚在左栏挨着，
         // 用同一个图形会被当成同一件事。
         Ik::Color => {
@@ -19177,7 +19194,7 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
     let (w, h) = match kind {
         DlgKind::Convert => (640.0, 540.0),
         DlgKind::FmtOpt => (560.0, 480.0),
-        DlgKind::Slide => (420.0, 210.0),
+        DlgKind::Slide => (460.0, 260.0),
         DlgKind::BatchRename => (660.0, 500.0),
         DlgKind::NewCat => (420.0, 170.0),
         DlgKind::RenameCat => (420.0, 170.0),
@@ -19261,7 +19278,7 @@ fn dlg_edit_rect(kind: DlgKind, r: RECT, k: f64) -> Option<RECT> {
     let (y, h, right_inset) = match kind {
         DlgKind::Convert => (338.0, theme::visual().ctrl_h() as f64, 162.0),
         DlgKind::BatchRename => (64.0, 28.0, 16.0),
-        DlgKind::Slide => (72.0, 28.0, 16.0),
+        DlgKind::Slide => (100.0, 30.0, 16.0),
         DlgKind::NewCat => (72.0, 28.0, 16.0),
         DlgKind::RenameCat => (72.0, 28.0, 16.0),
         DlgKind::NetMap => (86.0, 28.0, 16.0),
@@ -21384,15 +21401,26 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
         }
         // 旧「查找图像」对话框整支已移除（无入口，2026-11-28）。
         DlgKind::NewCat | DlgKind::RenameCat | DlgKind::Slide => {
+            let is_slide = kind == DlgKind::Slide;
+            if is_slide {
+                txt(
+                    hdc,
+                    &lab(44.0),
+                    "设置好后按「确定」开始全屏幻灯播放。",
+                    s.skin.text(TextRole::Primary),
+                    a.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+            }
             txt(
                 hdc,
-                &lab(44.0),
-                if kind == DlgKind::Slide {
-                    "播放间隔（秒）"
+                &lab(if is_slide { 76.0 } else { 44.0 }),
+                if is_slide {
+                    "每张图片播放间隔（秒）"
                 } else {
                     "类别名称(&N):"
                 },
-                s.skin.ink,
+                s.skin.text(TextRole::Primary),
                 a.font,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER,
             );
@@ -21405,20 +21433,28 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     &ui::control::State::default(),
                 );
             }
-            if kind == DlgKind::Slide {
+            if is_slide {
                 dlg_check(
                     hdc,
                     a,
                     s,
                     RECT {
                         left: lx,
-                        top: rect.top + (114.0 * k) as i32,
-                        right: lx + (200.0 * k) as i32,
-                        bottom: rect.top + (134.0 * k) as i32,
+                        top: rect.top + (144.0 * k) as i32,
+                        right: lx + (300.0 * k) as i32,
+                        bottom: rect.top + (164.0 * k) as i32,
                     },
                     D_SLIDE_LOOP,
                     "循环播放",
                     slide_loop,
+                );
+                txt(
+                    hdc,
+                    &lab(172.0),
+                    "多张图片时，勾上后播到最后一张会从头继续；不勾则停在当前这张。",
+                    s.skin.text(TextRole::Secondary),
+                    a.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                 );
             }
             let bh = Tokens::new(k).ctrl_h();
@@ -29277,6 +29313,19 @@ unsafe fn dlg_ok(hwnd: HWND) {
                 refresh(hwnd);
                 return;
             };
+            // 设置窗照弹是铁律（只要有图）。真到这一步才发现图没打开，就只收窗、
+            // 不切全屏，免得留下一个空的全屏态。
+            if !xsee_host::viewer::is_open() || xsee_host::viewer::is_leaving() {
+                close_dlg(hwnd);
+                let msg = "图片打开失败";
+                {
+                    let mut g = app_lock();
+                    g.msg = msg.to_string();
+                }
+                toast_show(hwnd, msg.to_string());
+                refresh(hwnd);
+                return;
+            }
             close_dlg(hwnd);
             if !FULL.load(Ordering::SeqCst) {
                 toggle_full(hwnd);
@@ -37235,6 +37284,60 @@ unsafe fn command(hwnd: HWND, id: usize) {
             }
             open_dlg(hwnd, DlgKind::Convert)
         }
+        M_SLIDE => {
+            // 这枚现在常驻主窗底坞：没有大图时先开一张，否则设置框确定那一步的
+            // toggle_full 只会把 FULL 置位、查看器却是空的。开哪张按他 15:25 的口径：
+            // 选中了就从光标/选中那张开始（多选时 selected_paths 会按路径排序，
+            // 不能拿它的 first 当起点），没选中才取当前文件夹列表里第一张。
+            if !xsee_host::viewer::is_open() || xsee_host::viewer::is_leaving() {
+                let p = {
+                    let g = app_lock();
+                    let on_cursor = g.entries.get(g.sel).filter(|e| {
+                        !(g.has_up && g.sel == 0)
+                            && !e.is_dir
+                            && e.is_image
+                            && (if g.marked.is_empty() {
+                                g.sel_lit
+                            } else {
+                                g.marked.contains(&e.path)
+                            })
+                    });
+                    on_cursor
+                        .map(|e| e.path.clone())
+                        .or_else(|| {
+                            // 多选但光标落在非图片上：按界面顺序取第一张被勾选的图。
+                            if g.marked.is_empty() {
+                                return None;
+                            }
+                            g.entries
+                                .iter()
+                                .find(|e| !e.is_dir && e.is_image && g.marked.contains(&e.path))
+                                .map(|e| e.path.clone())
+                        })
+                        .or_else(|| {
+                            g.entries
+                                .iter()
+                                .find(|e| !e.is_dir && e.is_image)
+                                .map(|e| e.path.clone())
+                        })
+                        .map(std::path::PathBuf::from)
+                };
+                let Some(p) = p else {
+                    let msg = "本目录没有图片";
+                    {
+                        let mut g = app_lock();
+                        g.msg = msg.to_string();
+                    }
+                    toast_show(hwnd, msg.to_string());
+                    refresh(hwnd);
+                    return;
+                };
+                spawn_viewer(&p, hwnd, None);
+            }
+            // 只要拿到了图片路径就一定要弹设置窗（选没选都一样）；图真没打开
+            // 由确定那一步兜底，不在弹窗这一步提前返回。
+            open_dlg(hwnd, DlgKind::Slide);
+        }
         M_FIND => open_sarc(hwnd),
         M_SEARCH_SCOPE => {
             {
@@ -40149,7 +40252,7 @@ fn cmd_of(c: xsee_host::viewer::Cmd) -> (usize, bool) {
         List => (M_VLIST, true),
         Detail => (M_VDETAIL, true),
         Browse => (0, true),
-        Slide => (0, false),
+        Slide => (M_SLIDE, false),
     }
 }
 
@@ -40374,8 +40477,6 @@ unsafe fn view_act(hwnd: HWND, a: xsee_host::viewer::Act) {
             }
             if id != 0 {
                 command(hwnd, id);
-            } else if c == xsee_host::viewer::Cmd::Slide {
-                open_dlg(hwnd, DlgKind::Slide);
             }
             refresh(hwnd);
         }
@@ -40727,7 +40828,7 @@ unsafe fn spawn_viewer(p: &Path, hwnd: HWND, from: Option<RECT>) {
         }
         return;
     }
-    let files: Vec<String> = {
+    let mut files: Vec<String> = {
         let g = app_lock();
         g.entries
             .iter()
@@ -40735,6 +40836,11 @@ unsafe fn spawn_viewer(p: &Path, hwnd: HWND, from: Option<RECT>) {
             .map(|e| e.path.clone())
             .collect()
     };
+    // 分类/搜索页的起点图必须就在递过去这张表里；否则 viewer::pick_files 会退回
+    // 按文件所在目录重扫一遍，幻灯播放的就成了目录里的图，而不是当前这一页的图。
+    if !is_dir && !files.iter().any(|f| Path::new(f) == p) {
+        files.insert(0, ps.clone());
+    }
     // 上栏/下栏那一记换脸：新栏淡进来 + 各往里滑一点。换脸在 `open_with` 里发生，
     // 点火放在它后面——动画每帧抠的都是"这一帧画好的栏"，所以必须是换完脸之后再点。
     xsee_host::viewer::open_with(&ps, Some(files).filter(|f| !f.is_empty()), from);

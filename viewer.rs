@@ -133,13 +133,7 @@ const BTNS: &[Btn] = &[
         sep: false,
         icon: Icon::Next,
     },
-    Btn {
-        label: "幻灯显示",
-        row: 0,
-        k: KC(C::Slide),
-        sep: false,
-        icon: Icon::Slide,
-    },
+    // 幻灯显示搬去主窗底坞了，这一枚不再留在大图工具条。
     Btn {
         label: "缩小",
         row: 0,
