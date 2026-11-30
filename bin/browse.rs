@@ -19223,7 +19223,9 @@ fn dlg_size(kind: DlgKind, k: f64) -> Option<(i32, i32)> {
     let (w, h) = match kind {
         DlgKind::Convert => (640.0, 540.0),
         DlgKind::FmtOpt => (560.0, 480.0),
-        DlgKind::Slide => (460.0, 260.0),
+        // 460×260 装不下那两行格式提醒（RAW/HDR/EXR/PSD 要转 JPG）：加宽到 560
+        // 让提示一行写得下，高给到 300，提醒末行和底栏按钮之间还留得下一档间隙。
+        DlgKind::Slide => (560.0, 300.0),
         DlgKind::BatchRename => (660.0, 500.0),
         DlgKind::NewCat => (420.0, 170.0),
         DlgKind::RenameCat => (420.0, 170.0),
@@ -20376,7 +20378,18 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
     a.dlg_ui.clear();
     a.dlg_row_ui.clear();
     let Some(d) = a.dlg.as_ref() else { return };
-    let (kind, rect, fmt, opt, scope_db, combo_open, ask_title, ask_body, ask_yes, slide_loop) = (
+    let (
+        kind,
+        rect,
+        fmt,
+        opt,
+        scope_db,
+        combo_open,
+        ask_title,
+        ask_body,
+        ask_yes,
+        slide_loop,
+    ) = (
         d.kind,
         d.rect,
         d.fmt,
@@ -21481,6 +21494,23 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     hdc,
                     &lab(172.0),
                     "多张图片时，勾上后播到最后一张会从头继续；不勾则停在当前这张。",
+                    s.skin.text(TextRole::Secondary),
+                    a.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                // 格式提醒（他 2026-11-30 要的）：这两行只作说明，不登记命中。
+                txt(
+                    hdc,
+                    &lab(202.0),
+                    "提示：RAW / HDR / EXR / PSD 请先转成 JPG 再播放。",
+                    s.skin.text(TextRole::Secondary),
+                    a.font_sm,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                txt(
+                    hdc,
+                    &lab(222.0),
+                    "这些格式全屏播放时要二次解码，会拖慢速度和造成画面变化、影响播放效果。",
                     s.skin.text(TextRole::Secondary),
                     a.font_sm,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER,
@@ -29386,10 +29416,22 @@ unsafe fn dlg_ok(hwnd: HWND) {
                 refresh(hwnd);
                 return;
             };
-            // 设置窗照弹是铁律（只要有图）。真到这一步才发现图没打开，就只收窗、
-            // 不切全屏，免得留下一个空的全屏态。
-            if !xsee_host::viewer::is_open() || xsee_host::viewer::is_leaving() {
-                close_dlg(hwnd);
+            // 图是这一刻才开的（按钮那一步只挑起点、不开窗：查看器一开，主窗改走
+            // `viewer::paint`，主窗这层对话框就整块画不出来，只剩下一个光秃秃的原生
+            // 输入框）。先收设置窗，再开图，最后切全屏起播。
+            let fresh = !xsee_host::viewer::is_open() || xsee_host::viewer::is_leaving();
+            let start = if fresh {
+                let g = app_lock();
+                slide_start_path(&g)
+            } else {
+                None
+            };
+            close_dlg(hwnd);
+            if let Some(p) = start {
+                spawn_viewer(&p, hwnd, None);
+            }
+            // 真到这一步图还没开成，就只提示一句、不切全屏，免得留下一个空的全屏态。
+            if !xsee_host::viewer::is_open() {
                 let msg = "图片打开失败";
                 {
                     let mut g = app_lock();
@@ -29399,7 +29441,6 @@ unsafe fn dlg_ok(hwnd: HWND) {
                 refresh(hwnd);
                 return;
             }
-            close_dlg(hwnd);
             if !FULL.load(Ordering::SeqCst) {
                 toggle_full(hwnd);
             }
@@ -37350,44 +37391,18 @@ unsafe fn command(hwnd: HWND, id: usize) {
             open_dlg(hwnd, DlgKind::Convert)
         }
         M_SLIDE => {
-            // 这枚现在常驻主窗底坞：没有大图时先开一张，否则设置框确定那一步的
-            // toggle_full 只会把 FULL 置位、查看器却是空的。开哪张按他 15:25 的口径：
-            // 选中了就从光标/选中那张开始（多选时 selected_paths 会按路径排序，
-            // 不能拿它的 first 当起点），没选中才取当前文件夹列表里第一张。
+            // 这枚现在常驻主窗底坞：没有大图时要先确认有图可播，否则确定那一步
+            // 只会把 FULL 置位、查看器却是空的。
+            // **查看器不能在弹设置窗之前开**：主窗一旦进了大图态就走 `viewer::paint`，
+            // 主窗这一层对话框整块画不出来，只剩系统原生的输入框浮在画面上——他
+            // 2026-11-30 报的「就是一个长条输入框外什么都没有」就是这条。所以这里
+            // 只挑起点、把关有没有图，真开图放到「确定」（见 `dlg_ok` 的 Slide 分支）。
             if !xsee_host::viewer::is_open() || xsee_host::viewer::is_leaving() {
                 let p = {
                     let g = app_lock();
-                    let on_cursor = g.entries.get(g.sel).filter(|e| {
-                        !(g.has_up && g.sel == 0)
-                            && !e.is_dir
-                            && e.is_image
-                            && (if g.marked.is_empty() {
-                                g.sel_lit
-                            } else {
-                                g.marked.contains(&e.path)
-                            })
-                    });
-                    on_cursor
-                        .map(|e| e.path.clone())
-                        .or_else(|| {
-                            // 多选但光标落在非图片上：按界面顺序取第一张被勾选的图。
-                            if g.marked.is_empty() {
-                                return None;
-                            }
-                            g.entries
-                                .iter()
-                                .find(|e| !e.is_dir && e.is_image && g.marked.contains(&e.path))
-                                .map(|e| e.path.clone())
-                        })
-                        .or_else(|| {
-                            g.entries
-                                .iter()
-                                .find(|e| !e.is_dir && e.is_image)
-                                .map(|e| e.path.clone())
-                        })
-                        .map(std::path::PathBuf::from)
+                    slide_start_path(&g)
                 };
-                let Some(p) = p else {
+                if p.is_none() {
                     let msg = "本目录没有图片";
                     {
                         let mut g = app_lock();
@@ -37396,8 +37411,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
                     toast_show(hwnd, msg.to_string());
                     refresh(hwnd);
                     return;
-                };
-                spawn_viewer(&p, hwnd, None);
+                }
             }
             // 只要拿到了图片路径就一定要弹设置窗（选没选都一样）；图真没打开
             // 由确定那一步兜底，不在弹窗这一步提前返回。
@@ -40877,6 +40891,42 @@ fn dirty_band(z: &Zones, g: &mut App, rail_settle: bool, pill_settle: bool) -> O
     }
     g.anim_dirty_prev = d;
     d
+}
+
+/// 幻灯起点：光标/选中那张 → 选区里界面顺序的第一张图 → 当前页第一张图。
+/// 开图放到「确定」之后（见 `dlg_ok`），所以按钮那一步和确定那一步都问它一次；
+/// 设置窗开着时网格点不动，两次答案一样。
+fn slide_start_path(g: &App) -> Option<std::path::PathBuf> {
+    // 多选时 selected_paths 会按路径排序，不能拿它的 first 当起点，所以先看光标那张。
+    let on_cursor = g.entries.get(g.sel).filter(|e| {
+        !(g.has_up && g.sel == 0)
+            && !e.is_dir
+            && e.is_image
+            && (if g.marked.is_empty() {
+                g.sel_lit
+            } else {
+                g.marked.contains(&e.path)
+            })
+    });
+    on_cursor
+        .map(|e| e.path.clone())
+        .or_else(|| {
+            // 多选但光标落在非图片上：按界面顺序取第一张被勾选的图。
+            if g.marked.is_empty() {
+                return None;
+            }
+            g.entries
+                .iter()
+                .find(|e| !e.is_dir && e.is_image && g.marked.contains(&e.path))
+                .map(|e| e.path.clone())
+        })
+        .or_else(|| {
+            g.entries
+                .iter()
+                .find(|e| !e.is_dir && e.is_image)
+                .map(|e| e.path.clone())
+        })
+        .map(std::path::PathBuf::from)
 }
 
 unsafe fn spawn_viewer(p: &Path, hwnd: HWND, from: Option<RECT>) {

@@ -1474,6 +1474,7 @@ fn show(idx: usize) {
 }
 
 /// 开始全屏幻灯播放。解码仍走 show() 现有的后台缓存与预取链路。
+/// 竖屏显示器上横向图的旋转是自动的，见 `paint_image` 里那条 `vert`。
 pub fn slide_start(secs: u32, cycle: bool) {
     slide_stop();
     let Some(h) = host() else { return };
@@ -2209,6 +2210,71 @@ fn disp_view(src: &Arc<View>, dw: i32, dh: i32) -> Option<Arc<View>> {
     Some(v)
 }
 
+/// 竖屏幻灯的旋转副本缓存。key 与 `disp_view` 同一档：源指针 + 量化后的目标尺寸。
+static ROT: OnceLock<Mutex<Option<DispView>>> = OnceLock::new();
+
+fn rot() -> &'static Mutex<Option<DispView>> {
+    ROT.get_or_init(|| Mutex::new(None))
+}
+
+/// 顺时针转 90°。像素是 BGRA 四字节一组，整组搬，不拆通道。
+/// 转后宽高互换；`nw`/`nh` 是整图像素尺寸，也一并换，状态栏的「原图 4000×3000」才跟着转过来。
+fn rot90(v: &View) -> View {
+    let (w, h) = (v.w as usize, v.h as usize);
+    let mut px = vec![0u8; w * h * 4];
+    // 顺时针：源 (sx,sy) → 目标 (h-1-sy, sx)。目标宽 = 源高、目标高 = 源宽。
+    for y in 0..w {
+        // y 是目标行（= 源列 sx），目标每行 h 个像素。
+        let row = y * h * 4;
+        for x in 0..h {
+            let s = ((h - 1 - x) * w + y) * 4;
+            let d = row + x * 4;
+            px[d..d + 4].copy_from_slice(&v.px[s..s + 4]);
+        }
+    }
+    View {
+        w: v.h,
+        h: v.w,
+        nw: v.nh,
+        nh: v.nw,
+        px,
+    }
+}
+
+/// 竖屏幻灯：把这张图转 90° 摆成竖向，并缩到 (dw,dh) 那块屏幕。
+/// 先缩后转——转的是屏幕那么大的一块（约两百万像素），不是原图 6000×4000；
+/// 目标尺寸同样按 128 一档取整，尺寸没跨档就直接吃缓存。
+fn rot_view(src: &Arc<View>, dw: i32, dh: i32) -> Option<Arc<View>> {
+    if dw <= 0 || dh <= 0 {
+        return None;
+    }
+    let qw = (((dw as u32).saturating_add(127)) / 128) * 128;
+    let qh = (((dh as u32).saturating_add(127)) / 128) * 128;
+    {
+        let g = rot().lock().unwrap();
+        if let Some(d) = g.as_ref() {
+            if d.w as u32 == qw && d.h as u32 == qh && Arc::ptr_eq(&d.src, src) {
+                return Some(d.view.clone());
+            }
+        }
+    }
+    // 缩图的中间尺寸是"转后尺寸的高宽互换"，且不放大小源（放大的那一步交给 dib）。
+    let (mw, mh) = (qh.min(src.h).max(1), qw.min(src.w).max(1));
+    let mid = if (src.w, src.h) == (mw, mh) {
+        src.clone()
+    } else {
+        Arc::new(job::resize_view(src, mw, mh)?)
+    };
+    let rv = Arc::new(rot90(&mid));
+    *rot().lock().unwrap() = Some(DispView {
+        src: src.clone(),
+        w: qw as i32,
+        h: qh as i32,
+        view: rv.clone(),
+    });
+    Some(rv)
+}
+
 unsafe fn dib(hdc: HDC, dst: &RECT, src: &View) {
     dib_crop(hdc, dst, src, (0, 0, src.w as i32, src.h as i32));
 }
@@ -2784,6 +2850,7 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
         full_from,
         sel,
         path,
+        slide,
     ) = {
         let g = app_lock();
         let Some(c) = g.as_ref() else { return };
@@ -2804,6 +2871,7 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
             c.full_from,
             c.sel,
             c.files.get(c.idx).cloned(),
+            c.slide,
         )
     };
     let a = z.area;
@@ -2813,7 +2881,16 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
     let _ = IntersectClipRect(hdc, a.left, a.top, a.right, a.bottom);
     let aw = (a.right - a.left) as f64;
     let ah = (a.bottom - a.top) as f64;
-    let (nw, nh) = base_size(&view);
+    let (mut nw, mut nh) = base_size(&view);
+    // 竖屏幻灯：自动看屏幕方向——全屏画布是竖的（高 > 宽，就是显示器竖着放）才把横向图
+    // 顺时针转 90° 竖着摆，竖向图原样；屏幕是横的就不转，转了只会让图更小。
+    // 他 2026-11-30 定：不设开关，竖向屏幕上自动生效，竖屏机器不该再让人勾一次。
+    // 只有全屏播放、整张内接那一路才转——放大态是他自己滚出来的倍率，转了就跟他
+    // 手上的平移对不上；播放一停（slide=false）立刻回正常摆法。
+    let vert = slide && fullscreen() && mode == Mode::Fit && nw > nh && ah > aw;
+    if vert {
+        std::mem::swap(&mut nw, &mut nh);
+    }
     let zoom = match mode {
         Mode::Fit => fit_zoom(aw, ah, nw, nh),
         Mode::Actual => scale,
@@ -2871,7 +2948,19 @@ unsafe fn paint_image(hdc: HDC, rc: RECT, z: &Zones, live: bool) {
     }
     // 飞的时候目标比例和源图不一定一样，按 cover 裁着飞；到位后整张铺。
     if anim {
-        dib_cover(hdc, &dst, &view);
+        if vert {
+            match rot_view(&view, dst.right - dst.left, dst.bottom - dst.top) {
+                Some(rv) => dib_cover(hdc, &dst, &rv),
+                None => dib_cover(hdc, &dst, &view),
+            }
+        } else {
+            dib_cover(hdc, &dst, &view);
+        }
+    } else if vert {
+        // 竖屏这一路不套 disp_view：rot_view 自己先缩后转，转的就是屏幕那么大一块。
+        if let Some(rv) = rot_view(&view, dst.right - dst.left, dst.bottom - dst.top) {
+            dib(hdc, &dst, &rv);
+        }
     } else {
         // 全尺寸帧在屏幕上缩到一半以下时，先缩一份面积平均的显示副本再贴：
         // 直接把 8000×6000 丢给 GDI 做 4 倍缩小，噪点会被采样成一片花斑。
