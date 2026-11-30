@@ -15,11 +15,11 @@ strip = true
 # `incremental = true` 等于白写。改成默认 16 个 cgu、不跑 LTO，增量才真正生效。
 # 代价：运行时通常差 1~3%，exe 略大。
 # 2026-11-30 他点名按 LTO 编：翻回极限档（bin 改动实测 16 秒、lib 改动仍全量）。
-# 同日产物出完后他又点名改回增量开发态：翻回下面两行（现行）。
-lto = false
-codegen-units = 16
+# 现行就是极限档：产物出完也保留，需要日常快速迭代时再翻回下面两行。
+lto = "thin"
+codegen-units = 1
 # 增量编译：改一个模块后只重建变了的 CGU。前提是上面两条别改回极限档。
-incremental = true
+incremental = false
 
 # 以前还有一个 [profile.fast]（opt-level 1、无 LTO、16 个 cgu）用来快速看界面，
 # 产物落在 target/fast，和 release 完全隔离。问题是两份 exe 各自更新，
