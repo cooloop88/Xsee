@@ -14,8 +14,8 @@ strip = true
 # 而且 LTO 会把 incremental 增量编译直接废掉，cgu=1 也没法局部重编——那份
 # `incremental = true` 等于白写。改成默认 16 个 cgu、不跑 LTO，增量才真正生效。
 # 代价：运行时通常差 1~3%，exe 略大。
-# 2026-11-29 他点名按 LTO 编：改回极限档（bin 改动实测 16 秒、lib 改动仍全量）。
-# 同日他又点名改回增量开发态：翻回下面两行（现行）。
+# 2026-11-30 他点名按 LTO 编：翻回极限档（bin 改动实测 16 秒、lib 改动仍全量）。
+# 同日产物出完后他又点名改回增量开发态：翻回下面两行（现行）。
 lto = false
 codegen-units = 16
 # 增量编译：改一个模块后只重建变了的 CGU。前提是上面两条别改回极限档。
@@ -277,6 +277,11 @@ path = "bin/pathcmp.rs"
 [[bin]]
 name = "rawsmoke"
 path = "bin/rawsmoke.rs"
+
+# LibRaw 解码诊断：打印 make/model/尺寸/CFA 参数或具体错误（排查「这张 RAW 看不了」）
+[[bin]]
+name = "rawinfo"
+path = "bin/rawinfo.rs"
 
 # RAW 显影横评基准：同一文件反复显影计时（decode+demosaic+ART链），不落盘只打印
 [[bin]]

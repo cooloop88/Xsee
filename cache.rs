@@ -100,6 +100,12 @@ pub fn dir() -> PathBuf {
     cache_dir().to_path_buf()
 }
 
+/// 索引是定长 80 字节一条。给导入确认框读包里那本账的条数：只看文件长度，
+/// 不打开、不锁、不改文件，也不会把包里的账当成当前库。
+pub fn idx_entries(path: &Path) -> Option<usize> {
+    Some((std::fs::metadata(path).ok()?.len() / REC as u64) as usize)
+}
+
 /// 老名字（cache4.idx / cache2.dat / cache2.name / tier.*）看不出哪本是谁的账，
 /// 换成 thumbs.* 和 bigview.*：只挪文件名，字节一个不动，缩略图一张都不用重做。
 const NAME_UP: &[(&str, &str)] = &[

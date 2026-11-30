@@ -84,15 +84,27 @@ int lr_dcraw_bgra(const char *path, int *out_w, int *out_h, unsigned char **out_
     *out_data = nullptr;
     LibRaw p;
     if (p.open_file(path) != LIBRAW_SUCCESS) return -1;
+    // dcraw_process() 要求先 unpack()：CHECK_ORDER_LOW(LIBRAW_PROGRESS_LOAD_RAW)。
+    // 少了这一步 raw2image_ex 直接 -4（OUT_OF_ORDER_CALL），整条兜底链从来没成功过。
+    // sRAW/mRAW 的 unpack 把数据放进 color4_image/color3_image，raw_image 是空的，
+    // 正好只有这条 LibRaw 全链能出图（ART 的 rcd 需要 Bayer CFA，没得喂）。
+    int rc = p.unpack();
+    if (rc != LIBRAW_SUCCESS) return -2;
     p.imgdata.params.use_camera_wb = 1;   // as-shot 白平衡，和 ART 默认一致
     p.imgdata.params.output_bps = 8;
     p.imgdata.params.no_auto_bright = 1;  // ART 不做自动提亮
     p.imgdata.params.output_color = 1;    // sRGB
-    if (p.dcraw_process() != LIBRAW_SUCCESS) return -2;
+    // 没 as-shot WB 的档（CHDK 裸传感器等）别硬要 camera WB，退到 LibRaw 自动白平衡。
+    if (p.imgdata.color.cam_mul[0] <= 0 || p.imgdata.color.cam_mul[2] <= 0) {
+        p.imgdata.params.use_camera_wb = 0;
+        p.imgdata.params.use_auto_wb = 1;
+    }
+    rc = p.dcraw_process();
+    if (rc != LIBRAW_SUCCESS) return -3;
     libraw_processed_image_t *img = p.dcraw_make_mem_image(nullptr);
     if (!img || img->type != LIBRAW_IMAGE_BITMAP || img->bits != 8 || img->colors < 3) {
         if (img) LibRaw::dcraw_clear_mem(img);
-        return -3;
+        return -4;
     }
     int w = img->width, h = img->height;
     unsigned char *bgra = (unsigned char *)std::malloc((size_t)w * h * 4);

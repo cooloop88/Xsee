@@ -460,7 +460,7 @@ unsafe extern "system" fn edit_proc(
             }
         }
     }
-    if msg == WM_KEYDOWN || msg == WM_CHAR {
+    if msg == WM_KEYDOWN {
         let vk = wp.0 as u32;
         if vk == 0x0D || vk == 0x1B {
             if let Ok(p) = GetParent(h) {
@@ -468,6 +468,12 @@ unsafe extern "system" fn edit_proc(
             }
             return LRESULT(0);
         }
+    } else if msg == WM_CHAR && matches!(wp.0, 0x0D | 0x1B) {
+        // TranslateMessage 会为同一次按键补一条 WM_CHAR。这里必须吞掉、绝不能再转：
+        // 上一轮 WM_KEYDOWN 已经让父窗把框收掉并开始查找，再来一条就会落到网格的
+        // Enter 分支——旧选中的图片被打开、或者对话框被确定两次（顶条搜索就是这么
+        // 变成"有结果却打开 G 盘根目录的图"的）。
+        return LRESULT(0);
     }
     DefSubclassProc(h, msg, wp, lp)
 }

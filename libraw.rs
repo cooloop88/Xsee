@@ -481,9 +481,20 @@ pub fn develop_planes(path: &str) -> Result<
             ];
         }
     }
-    // as-shot WB：cam_mul 归一绿（LibRaw cam_mul 通常已是 green≈1，这里强制归一）
+    // as-shot WB：cam_mul 归一绿（LibRaw cam_mul 通常已是 green≈1，这里强制归一）。
+    // CHDK 的裸传感器档（按文件大小识别的 PowerShot A620 等）没有 WB 元数据，
+    // cam_mul 全是 0；0 交给 ART 链会被 ArtPipe::new 拒掉（要求逐通道 >0），
+    // 整张图显影直接失败。这时回落到已经乘进 CFA 的统计 pm（补偿后 net=[1,1,1]），
+    // 出灰度世界白平衡的图，至少能看。
     let gm = c.cam_mul[1].max(1e-6);
-    let wb = [c.cam_mul[0] / gm, 1.0, c.cam_mul[2] / gm];
+    let mut wb = [c.cam_mul[0] / gm, 1.0, c.cam_mul[2] / gm];
+    if wb.iter().any(|v| !(*v > 0.0) || !v.is_finite()) {
+        wb = if pm[0] > 0.0 && pm[1] > 0.0 && pm[2] > 0.0 {
+            [pm[0], pm[1], pm[2]]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+    }
     Ok((planes, w, h, wb, c.rgb_cam, c.cmatrix, pm, deconv_radius))
 }
 

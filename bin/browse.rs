@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -229,6 +230,9 @@ const M_BAR_PATH: usize = 308;
 const M_BAR_STATUS: usize = 309;
 const M_DBBACKUP: usize = 310;
 const M_DBIMPORT: usize = 311;
+/// 缩略图数据库导入的确认回执：确认框点「是」重发这一条，才真解压覆盖。
+/// 和分类库那条 311 分开，免得两套库的导入互相串。
+const M_THUMBDB_IMPORT: usize = 322;
 /// 分类数据库自己的入口；缩略图数据库另有一个，两页彻底分开互不掺和。
 const M_CATDB: usize = 312;
 const M_THUMBDB: usize = 321;
@@ -290,6 +294,10 @@ const M_CONVPAGE: usize = 852;
 const C_TAB_PV: usize = 849;
 const C_TAB_SEARCH: usize = 850;
 const M_SEARCH_CLOSE: usize = 851;
+/// 顶条查找胶囊里的范围切换：缩略图数据库 ⇄ 全磁盘（Everything）。
+const M_SEARCH_SCOPE: usize = 865;
+/// 查找胶囊里那枚「目录」开关：开着时搜索连目录名一起算。
+const M_SEARCH_DIRS: usize = 866;
 /// 下面四个原来跟页签/关闭那一组撞号：conv_command 先扫这几个 id，
 /// 「按比例」会跳预览页、「允许放大」跳搜图页、「重置」吞掉搜图页的 ✕。
 /// 挪到 854 起的空档，页签那一组（846–851）各自独占。
@@ -412,6 +420,9 @@ const D_NETMAP_OK: usize = 683;
 /// 维护页上的导出/导入备份（2026-11-28 菜单两项并进页里，用户定的）。
 const D_DB_EXPORT: usize = 684;
 const D_DB_IMPORT: usize = 685;
+/// 缩略图数据库页上的整库导出/导入：上排空着的两列，接在 685 后面。
+const D_THUMB_EXPORT: usize = 686;
+const D_THUMB_IMPORT: usize = 687;
 /// 缩略图数据库页上的「缩略图库整理」（原名「整理数据段」）：把还在用的字节紧凑
 /// 重抄一遍，空着的位置还给盘。
 const D_THUMB_PACK: usize = 660;
@@ -483,6 +494,9 @@ const D_TITLEBAR: usize = 759;
 
 const WM_DB: u32 = WM_APP + 3;
 const WM_SEARCH_DONE: u32 = WM_APP + 4;
+/// Everything 把查询结果回送给我们时，COPYDATASTRUCT.dwData 用的就是这一支
+/// （写进 EVERYTHING_IPC_QUERYW.reply_copydata_message）。
+const WM_EV_RESULT: u32 = WM_APP + 21;
 const WM_CONV_DONE: u32 = WM_APP + 5;
 const WM_DB_DONE: u32 = WM_APP + 6;
 const WM_SIM_DONE: u32 = WM_APP + 8;
@@ -498,10 +512,18 @@ const WM_EDIT_SAVED: u32 = WM_APP + 12;
 const WM_TITLE: u32 = WM_APP + 13;
 /// 那两张预览解好了，只负责重画一下；相似页的库统计算完也借它刷一帧。
 const WM_SIM_PV: u32 = WM_APP + 10;
+/// 后台把「网络」里的计算机问回来了：补进左树那一支。
+const WM_NET_DONE: u32 = WM_APP + 16;
 
 /// 查找的代数：只认最后一次搜索的结果，前面慢的那条回来就丢掉。
 static SEARCH_GEN: AtomicUsize = AtomicUsize::new(0);
-static SEARCH_RES: OnceLock<Mutex<Option<(usize, String, Vec<String>)>>> = OnceLock::new();
+/// 一条搜索结果。目录命中要带标记下来，展示时按文件夹画、双击能进去。
+#[derive(Clone)]
+struct SearchHit {
+    path: String,
+    is_dir: bool,
+}
+static SEARCH_RES: OnceLock<Mutex<Option<(usize, String, Vec<SearchHit>)>>> = OnceLock::new();
 /// 找相似也只认最后一次，前面慢的那条回来就丢掉。带回来的是耗时毫秒和整条结果行。
 static SIM_GEN: AtomicUsize = AtomicUsize::new(0);
 static SIM_RES: OnceLock<Mutex<Option<(usize, u128, Vec<SimHit>, Option<String>)>>> =
@@ -1780,6 +1802,10 @@ struct App {
     /// 顶条那颗搜索胶囊就地输入用的原生框（空句柄 = 没开），和它上一次画在哪。
     sarc_ed: HWND,
     sarc_rect: RECT,
+    /// 范围切换按钮这一帧的实际画区：就地输入框要绕开它，命中表也用这一块。
+    sarc_scope_r: RECT,
+    /// 「目录」开关这一帧的实际画区：同上，输入框和命中表都得让开它。
+    sarc_dirs_r: RECT,
     /// 窗口客户区有多宽：底坞摊开标签时要按这一条判断装不装得下，
     /// 不能拿上一帧那圈胶囊自己的宽当上限（那样一摊开就"超宽"，永远打不开）。
     win_w: i32,
@@ -2069,7 +2095,11 @@ struct App {
     /// 分类库这次是从备份/临时文件恢复的，载入完成后要在状态栏说明。
     db_note: String,
     search_kw: String,
-    search_files: Vec<String>,
+    search_files: Vec<SearchHit>,
+    /// 顶条查找的范围：false = 缩略图数据库，true = 全磁盘（Everything）。
+    search_disk: bool,
+    /// 顶条「目录」开关：开着时搜索连目录名一起算，关着维持老口径只认文件名。
+    search_dirs: bool,
     /// 已经在确认框里点过"是"的命令 id；删除类命令靠它判断这次该弹框还是该执行。
     ask_go: usize,
     dlg: Option<Dlg>,
@@ -2129,14 +2159,20 @@ struct App {
     rn_case: u8,
     /// 数据库后台任务正在跑（检查/备份/导入），避免同时开两份。
     db_busy: bool,
-    /// 已经选定、正在等确认框的那份导入源。
+    /// 已经选定、正在等确认框的那份导入源。分类库和缩略图库共用这一个位置，
+    /// 两个确认框不会同时开着，不需要两份。
     db_import_src: Option<PathBuf>,
+    /// 缩略图库导入：已经解压好、正在等覆盖确认的那份目录。
+    /// 二元组的第一个是临时根目录（取消或完事时删掉），第二个是真正的库目录。
+    thumb_import_tmp: Option<(PathBuf, PathBuf)>,
     /// 维护页上最近一次检查的结果；空表示还没查过。
     db_maint: String,
     /// 缩略图数据库页上最近一次「移除无效索引」的结果，和检查各走各的页。
     db_prune: String,
     /// 同一页上最近一次「整理数据段」的结果：还了多少字节给盘，一眼看得见。
     db_pack: String,
+    /// 同一页上最近一次整库导出/导入的结果（导入后会要求重启，这句话也记在这儿）。
+    db_thumb_io: String,
     /// 维护页上最近一次缩略图动作的结果。和检查结果各记各的，不互相盖掉。
     db_thumb: String,
     /// 维护页上最近一次扫描文件夹的结果。三样各记各的。
@@ -2784,6 +2820,8 @@ fn ui_items(a: &App) -> Vec<(&'static str, u32)> {
         ("conv_open", b(a.conv_open)),
         ("pane_pv", b(a.pane_pv)),
         ("search_open", b(a.search_open)),
+        ("search_disk", b(a.search_disk)),
+        ("search_dirs", b(a.search_dirs)),
         ("sim_intro", b(a.sim_intro)),
         ("dock_tab", a.dock_tab as u32),
         (
@@ -3137,6 +3175,8 @@ fn app() -> &'static Mutex<App> {
             pill: RECT::default(),
             sarc_ed: HWND::default(),
             sarc_rect: RECT::default(),
+            sarc_scope_r: RECT::default(),
+            sarc_dirs_r: RECT::default(),
             win_w: 0,
             menu_end: 0,
             dock_w: 0,
@@ -3286,6 +3326,8 @@ fn app() -> &'static Mutex<App> {
             db_note: String::new(),
             search_kw: String::new(),
             search_files: Vec::new(),
+            search_disk: ui_flag("search_disk", false),
+            search_dirs: ui_flag("search_dirs", false),
             ask_go: 0,
             dlg: None,
             dlg_hold: None,
@@ -3319,9 +3361,11 @@ fn app() -> &'static Mutex<App> {
             rn_case: 0,
             db_busy: false,
             db_import_src: None,
+            thumb_import_tmp: None,
             db_maint: String::new(),
             db_prune: String::new(),
             db_pack: String::new(),
+            db_thumb_io: String::new(),
             db_thumb: String::new(),
             db_scan: String::new(),
             scan_dirs: load_scan_cfg(),
@@ -4537,6 +4581,11 @@ impl App {
         self.hit0 = cache::hits();
         self.restart_pool();
         self.sync_tree();
+        // 直接输 \\服务器 进来的：树里「网络」这一支可能还没问过壳枚举，
+        // 现在踢一次，问回来 WM_NET_DONE 会把树重新同步一遍。
+        if d.starts_with("\\\\") {
+            net_shell_kick(hwnd);
+        }
         self.remember_recent(&d);
         let title = format!("Xsee · 浏览 — {}", self.dir.display());
         unsafe { queue_title(hwnd, title) };
@@ -5487,13 +5536,20 @@ impl App {
     }
 
     /// 把任意来源的一组图片放进主网格（类别、搜索结果共用）。
-    fn show_files(&mut self, files: Vec<String>, title: String, src: Src, hwnd: HWND) {
+    fn show_files(&mut self, files: Vec<SearchHit>, title: String, src: Src, hwnd: HWND) {
+        // 缩略图档只收图片；图标/列表/详细档连非图片一起列（和目录页同一口径）。
+        // 目录命中不跟着这一档走：目录页 `scan::list` 在任何档都保留文件夹，
+        // 搜索页也一样，开着「目录」搜到的文件夹得能看见、能双击进去。
+        // is_image 必须按扩展名实算，不能一律 true：否则所有格式那一路会把
+        // 文档/视频当图片送进缩略图队列，图标档也画不出文件类型的占位图标。
+        let all = self.mode.all_files();
         self.entries = files
             .into_iter()
-            .map(|p| scan::Entry {
-                path: p,
-                is_dir: false,
-                is_image: true,
+            .filter(|h| h.is_dir || all || scan::is_image(&h.path))
+            .map(|h| scan::Entry {
+                is_image: !h.is_dir && scan::is_image(&h.path),
+                path: h.path,
+                is_dir: h.is_dir,
             })
             .collect();
         self.has_up = false;
@@ -5547,20 +5603,37 @@ impl App {
         let Some((files, name)) = picked else { return };
         self.org_sel = id;
         let title = format!("类别 · {name} · {} 张", files.len());
-        self.show_files(files, title, Src::Category(id), hwnd);
+        let hits = files
+            .into_iter()
+            .map(|p| SearchHit {
+                path: p,
+                is_dir: false,
+            })
+            .collect();
+        self.show_files(hits, title, Src::Category(id), hwnd);
     }
 
     /// 把搜索（含找相似）的整份结果一次列进列表。
     /// 这里以前每页只放 120 张、靠底坞那两枚 ‹ › 翻页，而点类别从来是一次全列——
     /// 同一件事两套做法（他 2026-11-03 定：翻页删掉，搜索结果也一次列全）。
     fn show_search(&mut self, hwnd: HWND) {
-        let n = self.search_files.len();
-        let title = if !self.sim_q.is_empty() {
-            format!("和“{}”相似 · 共 {n} 张", self.sim_q)
-        } else if self.search_kw.is_empty() {
-            format!("搜索 · 全部图片 · 共 {n} 张")
+        // 标题报的是这一页真正列出来的条数：图片格式档把非图片滤掉，别报原始命中数。
+        let n = if self.mode.all_files() {
+            self.search_files.len()
         } else {
-            format!("搜索“{}” · 共 {n} 张", self.search_kw)
+            self.search_files
+                .iter()
+                .filter(|h| h.is_dir || scan::is_image(&h.path))
+                .count()
+        };
+        // 结果里可能掺着目录，量词用「项」别再用「张」。
+        let title = if !self.sim_q.is_empty() {
+            format!("和“{}”相似 · 共 {n} 项", self.sim_q)
+        } else if self.search_kw.is_empty() {
+            format!("搜索 · 缩略图库 · 共 {n} 项")
+        } else {
+            let scope = if self.search_disk { "全磁盘" } else { "缩略图库" };
+            format!("搜索“{}” · {scope} · 共 {n} 项", self.search_kw)
         };
         let files = self.search_files.clone();
         self.show_files(files, title, Src::Search, hwnd);
@@ -10108,14 +10181,26 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     // 免得皮肤钉一份、设置里调不动。胶囊壳（高/圆角/内衬）照旧问槽。
     let sc_icon = Tokens::new(k).icon_fit(sh);
     let hint = "查找 · 文件名";
-    let key = "Ctrl+F";
-    let key_w = text_w(hdc, key, a.font_bc);
+    // 范围切换顶掉原来的 Ctrl+F 提示位：按钮上直接写当前范围，一眼能看出在哪一档里查。
+    let scope_label = if a.search_disk { "全磁盘" } else { "缩略图库" };
+    let scope_w = text_w(hdc, scope_label, a.font_bc) + (8.0 * u * k) as i32;
+    // 旁边那枚「目录」开关：关着灰、开着主题色，只占文字本身的宽度。
+    let dirs_label = "目录";
+    let dirs_w = text_w(hdc, dirs_label, a.font_bc) + (8.0 * u * k) as i32;
+    let btn_gap = (8.0 * u * k) as i32;
     let hint_w = text_w(hdc, hint, a.font_bc);
     let inl = sslot
         .and_then(|i| i.pad)
         .map(pxk)
         .unwrap_or((((10.0 * k) as i32 as f64) * u).round() as i32);
-    let sc_w0 = inl * 2 + sc_icon + (6.0 * u * k) as i32 + hint_w + (8.0 * u * k) as i32 + key_w;
+    let sc_w0 = inl * 2
+        + sc_icon
+        + (6.0 * u * k) as i32
+        + scope_w
+        + btn_gap
+        + dirs_w
+        + btn_gap
+        + hint_w;
     // 稿子 .sarc 收起是 min-width 150，点在框里换 .sarc.act 后**只长 20%**：
     // 原来 150→300 是一倍，撑得面包屑退一级，看着"展太开"。
     // 长出来的宽度由胶囊一并吸收（top_pill 按内容宽收、按窗口居中），
@@ -10715,26 +10800,96 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
     );
     icon(hdc, Ik::Find, ix, cy - sc_icon / 2, sc_icon, soft_i, sbg);
     a.sarc_rect = sc;
+    // 范围切换顶掉原来的 Ctrl+F 提示位：放大镜右边一段纯文字，写着当前范围。
+    let sx = ix + sc_icon + (6.0 * u * k) as i32;
+    let scope_slot = RECT {
+        left: sx,
+        top: sc.top,
+        right: sx + scope_w,
+        bottom: sc.bottom,
+    };
+    // 纯文字，不垫底块；字恒取主题色本体（他 12:34 定），不 mix、不写死色。
+    let scope_hot = over(&scope_slot, a.pt.0, a.pt.1);
+    let scope_ink = s.skin.accent(AccentRole::Base);
+    txt(
+        hdc,
+        &scope_slot,
+        scope_label,
+        scope_ink,
+        a.font_bc,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    // 指上去冒一句说明：借顶条图标那一支气泡（iconzoom），只登记名字、不画放大方块。
+    // 气泡底/字色/圆角仍由皮肤那一套出，这里不添任何颜色。顶条贴窗口上沿，只能往下冒。
+    let scope_sz = scope_slot.bottom - scope_slot.top;
+    let _ = iconzoom::hook(
+        &mut a.zoom,
+        hdc,
+        &s.skin,
+        iconzoom::GRP_PATH,
+        M_SEARCH_SCOPE as u64,
+        (
+            (scope_slot.left + scope_slot.right - scope_sz) / 2,
+            (scope_slot.top + scope_slot.bottom - scope_sz) / 2,
+            scope_sz,
+        ),
+        "切换搜索范围",
+        a.font_bc,
+        k,
+        iconzoom::Side::Below,
+        &room,
+        scope_hot,
+    );
+    let sr = scope_slot;
+    a.sarc_scope_r = sr;
+    // 「目录」开关：和范围按钮同一口径——纯文字、不垫底块。关着用灰笔，
+    // 开着用主题色本体；两档字都只走皮肤四支笔，不 mix、不写死色。
+    let dr = RECT {
+        left: sr.right + btn_gap,
+        top: sc.top,
+        right: sr.right + btn_gap + dirs_w,
+        bottom: sc.bottom,
+    };
+    let dirs_hot = over(&dr, a.pt.0, a.pt.1);
+    let dirs_ink = if a.search_dirs {
+        s.skin.accent(AccentRole::Base)
+    } else {
+        s.skin.text(TextRole::Secondary)
+    };
+    txt(
+        hdc,
+        &dr,
+        dirs_label,
+        dirs_ink,
+        a.font_bc,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+    );
+    let _ = iconzoom::hook(
+        &mut a.zoom,
+        hdc,
+        &s.skin,
+        iconzoom::GRP_PATH,
+        M_SEARCH_DIRS as u64,
+        (
+            (dr.left + dr.right - scope_sz) / 2,
+            (dr.top + dr.bottom - scope_sz) / 2,
+            scope_sz,
+        ),
+        "只搜索目录",
+        a.font_bc,
+        k,
+        iconzoom::Side::Below,
+        &room,
+        dirs_hot,
+    );
+    a.sarc_dirs_r = dr;
+    // 整颗胶囊的语法气泡已取消（他 2026-11-30 定）：查找栏不再冒"查找语法"提示，
+    // 范围/目录两枚按钮各自的气泡照旧。
     if a.sarc_ed.0.is_null() {
-        let kx = sc.right - inl - key_w;
-        let kr = RECT {
-            left: kx,
+        let hr = RECT {
+            left: dr.right + (8.0 * u * k) as i32,
             top: sc.top,
             right: sc.right - inl,
-            bottom: sc.bottom,
-        };
-        txt(
-            hdc,
-            &kr,
-            key,
-            soft,
-            a.font_bc,
-            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
-        );
-        let hr = RECT {
-            left: ix + sc_icon + (6.0 * u * k) as i32,
-            top: sc.top,
-            right: kx - (6.0 * u * k) as i32,
             bottom: sc.bottom,
         };
         txt(
@@ -10746,9 +10901,9 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
         );
     } else {
-        // 就地输入开着：原生框贴进这颗胶囊里，位置和胶囊一起走（顶条会随窗口宽挪）。
+        // 打字时原生框从两枚按钮的右缘起排，按钮露在外面，输入中也能点它们切换。
         let r = RECT {
-            left: ix + sc_icon + (6.0 * u * k) as i32,
+            left: dr.right + (6.0 * u * k) as i32,
             top: sc.top + (4.0 * u * k) as i32,
             right: sc.right - inl,
             bottom: sc.bottom - (4.0 * u * k) as i32,
@@ -10763,13 +10918,32 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
-    a.ui.add(
-        M_FIND,
-        ui::control::Role::Input,
-        ui::control::Variant::Plain,
-        sc,
-        ui::control::State::default(),
-    );
+    // 命中表两种遍历口径相反：点击走 rects()（正序，先登记者优先），悬停走
+    // id_at()（反序，后登记者优先）。整颗胶囊若单登记一条 M_FIND，按钮放在它
+    // 前面就被点击吃掉、放在后面悬停又认不出来。把 M_FIND 按两枚按钮切成三段，
+    // 按钮占的那两块留给它们，两种遍历各点各的，谁也不用压谁。
+    for seg in [
+        (sc.left, sr.left),
+        (sr.right, dr.left),
+        (dr.right, sc.right),
+    ] {
+        if seg.1 > seg.0 {
+            a.ui.add(
+                M_FIND,
+                ui::control::Role::Input,
+                ui::control::Variant::Plain,
+                RECT {
+                    left: seg.0,
+                    top: sc.top,
+                    right: seg.1,
+                    bottom: sc.bottom,
+                },
+                ui::control::State::default(),
+            );
+        }
+    }
+    reg_hit(a, M_SEARCH_SCOPE, sr);
+    reg_hit(a, M_SEARCH_DIRS, dr);
 
     // ---- 视图四档 ----
     // 整条槽不再铺底（原来是一枚掺白 7% 的胶囊，四档再在里头各自铺一块）：
@@ -14682,6 +14856,11 @@ unsafe fn tree_toggle_keep(hwnd: HWND, row: usize, y_off: i32) {
     g.tsel_row = row;
     let mut seq = 0;
     toggle_at(&mut g.tree, row, &mut seq);
+    // 展开「网络」这一下踢一次壳枚举（网络发现那一路）。壳枚举慢，不在 UI 线程上做，
+    // 结果回来由 WM_NET_DONE 补进树。
+    if g.tree.iter().any(|n| n.path == NET_ROOT && n.open) {
+        net_shell_kick(hwnd);
+    }
     let mut rows = Vec::new();
     flat_tree(&g.tree, 0, &mut rows);
     let rh = g.th.row.max(1);
@@ -14810,6 +14989,10 @@ unsafe fn tree_key(hwnd: HWND, vk: u32) {
         }
         0x0D => go = true,
         _ => {}
+    }
+    // 键盘展折也可能展开「网络」那一行：同鼠标口径踢一次壳枚举。
+    if g.tree.iter().any(|n| n.path == NET_ROOT && n.open) {
+        net_shell_kick(hwnd);
     }
     if go {
         let path = rows[to].1.clone();
@@ -18444,14 +18627,176 @@ fn net_walk(remote: &str, display: u32, usage: u32, depth: usize, out: &mut Vec<
 }
 
 /// 网络里的计算机（`\\服务器`），按名排序去重。
+///
+/// 两路来源取并集：WNet 那套只认 SMB1 的浏览列表（Win10 1709 之后浏览服务默认不装、
+/// Win11 24H2 直接删了，很多机器上一台都枚举不出来），壳的「网络」命名空间走的是
+/// WS-Discovery 那一套——资源管理器里看得到、这里却空的，就是差了这一路。
 fn net_servers() -> Vec<String> {
     let mut out = Vec::new();
     for (remote, display, usage) in net_children(None) {
         net_walk(&remote, display, usage, 0, &mut out);
     }
+    out.extend(net_shell_cached());
     out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
+}
+
+/// 壳那条路的进度：问没问过、正在问、上一次问回来的结果。
+#[derive(Default)]
+struct NetShell {
+    servers: Option<Vec<String>>,
+    at: Option<Instant>,
+    running: bool,
+}
+
+fn net_shell_state() -> &'static Mutex<NetShell> {
+    static S: OnceLock<Mutex<NetShell>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(NetShell::default()))
+}
+
+/// 已经问回来的那批（没问过就是空的，树先照 WNet 的结果摆）。
+fn net_shell_cached() -> Vec<String> {
+    net_shell_state()
+        .lock()
+        .ok()
+        .and_then(|g| g.servers.clone())
+        .unwrap_or_default()
+}
+
+/// 展开「网络」时踢一次后台枚举。壳枚举要做网络发现，耗时不定，还得走 COM
+/// （STA 里调用会抽消息），不能在攥着 app 锁的 UI 线程上做，扔后台线程问完再补。
+/// 问回来是空的就隔 30 秒允许再问一次：网络发现刚打开时头一次常常是空的。
+fn net_shell_kick(hwnd: HWND) {
+    {
+        let Ok(mut st) = net_shell_state().lock() else {
+            return;
+        };
+        if st.running {
+            return;
+        }
+        let retry = match (&st.servers, st.at) {
+            (Some(v), Some(t)) => v.is_empty() && t.elapsed() > Duration::from_secs(30),
+            _ => true,
+        };
+        if !retry {
+            return;
+        }
+        st.running = true;
+    }
+    let hp = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let v = net_shell_enum();
+        if let Ok(mut st) = net_shell_state().lock() {
+            st.servers = Some(v);
+            st.at = Some(Instant::now());
+            st.running = false;
+        }
+        let hwnd = HWND(hp as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_NET_DONE, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// 资源管理器「网络」那一层里有哪些计算机，跟着壳问一遍。
+///
+/// 走 IShellFolder 而不是 IShellItem::BindToHandler(BHID_EnumItems)：网络位置这个壳
+/// 文件夹不实现那个枚举器，BindToHandler 会直接回 E_NOINTERFACE。
+fn net_shell_enum() -> Vec<String> {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        IEnumIDList, IShellFolder, SHBindToParent, SHCONTF_FOLDERS, SHGetNameFromIDList,
+        SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING,
+    };
+
+    let mut out = Vec::new();
+    // 「网络」这个壳文件夹的 CLSID，和资源管理器左栏「网络」是同一个。
+    let clsid: Vec<u16> = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\0"
+        .encode_utf16()
+        .collect();
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(clsid.as_ptr()), None, &mut pidl, 0, None).is_ok()
+            && !pidl.is_null()
+        {
+            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
+            if let Ok(desk) = SHBindToParent::<IShellFolder>(pidl, Some(&mut child)) {
+                if let Ok(folder) = desk.BindToObject::<_, IShellFolder>(child, None) {
+                    let mut pen: Option<IEnumIDList> = None;
+                    // 只要文件夹：计算机/共享才是文件夹，媒体设备那类不在这条路上。
+                    if folder
+                        .EnumObjects(HWND::default(), SHCONTF_FOLDERS.0 as u32, &mut pen)
+                        .is_ok()
+                    {
+                        if let Some(e) = pen {
+                            loop {
+                                let mut items: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
+                                let mut got = 0u32;
+                                if e.Next(&mut items, Some(&mut got)).is_err() || got == 0 {
+                                    break;
+                                }
+                                let it = items[0];
+                                if it.is_null() {
+                                    break;
+                                }
+                                // 解析名就是 `\\服务器`；不是 UNC 的（网络基础结构、媒体设备）跳过。
+                                if let Ok(pw) =
+                                    SHGetNameFromIDList(it, SIGDN_DESKTOPABSOLUTEPARSING)
+                                {
+                                    if let Ok(s) = pw.to_string() {
+                                        let t = s.trim_end_matches('\\');
+                                        if t.len() > 2
+                                            && t.starts_with("\\\\")
+                                            && !t[2..].contains('\\')
+                                        {
+                                            out.push(t.to_string());
+                                        }
+                                    }
+                                    CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+                                }
+                                CoTaskMemFree(Some(it as *const core::ffi::c_void));
+                            }
+                        }
+                    }
+                }
+            }
+            CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
+        }
+    }
+    if com.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
+/// 后台问回来的计算机补进「网络」那一支：已有的按路径去重，补完按名排。
+fn net_merge_shell(kids: &mut Vec<Node>) {
+    let extra = net_shell_cached();
+    if extra.is_empty() {
+        return;
+    }
+    for remote in extra {
+        if kids
+            .iter()
+            .any(|n| n.path.trim_end_matches('\\').eq_ignore_ascii_case(&remote))
+        {
+            continue;
+        }
+        kids.push(Node {
+            name: remote.trim_start_matches('\\').to_string(),
+            path: remote,
+            open: false,
+            loaded: false,
+            kids: Vec::new(),
+            pics: None,
+        });
+    }
+    kids.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
 }
 
 /// `\\服务器` 这一层，但不包括下面的共享或目录。
@@ -21952,7 +22297,7 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
             // 全页按钮走同一套 6 列网格：列宽、间距、控件高度只有一个口径。
             // 整组按**对话框宽度**居中：从 lx 起排的话右边还叠了一层面板内边距，
             // 看着就是左窄右宽。居中后左右各留 (720k - 676k)/2 = 22k。
-            // 上排 4 颗从 0 列起、下排 6 颗铺满，两排左边缘和列线都对齐。
+            // 上下两排都是 6 颗铺满，两排左边缘和列线都对齐。
             // 槽高固定 40 逻辑高：皮肤把统一控件高度从 28 调到 40 也不会上下溢出压字，
             // action_button 把按钮在槽里居中，换皮肤时整排中心线不挪。
             let tk = Tokens::new(k);
@@ -22089,6 +22434,34 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     "请稍候…"
                 } else {
                     "缩略图库整理"
+                },
+                !a.db_busy && !a.scan_busy && !a.thumb_busy && !a.fix_mode && !a.sim_busy,
+            );
+            // 上排右边两列：整库打包成 zip / 从 zip 解回这个目录。
+            // 和另外四颗一样，只在库空闲时可点；忙的时候连命都不登记，点了没反应。
+            dlg_button(
+                hdc,
+                a,
+                s,
+                slot(4, 92.0),
+                D_THUMB_EXPORT,
+                if a.db_busy {
+                    "请稍候…"
+                } else {
+                    "导出数据库…"
+                },
+                !a.db_busy && !a.scan_busy && !a.thumb_busy && !a.fix_mode && !a.sim_busy,
+            );
+            dlg_button(
+                hdc,
+                a,
+                s,
+                slot(5, 92.0),
+                D_THUMB_IMPORT,
+                if a.db_busy {
+                    "请稍候…"
+                } else {
+                    "导入数据库…"
                 },
                 !a.db_busy && !a.scan_busy && !a.thumb_busy && !a.fix_mode && !a.sim_busy,
             );
@@ -22691,6 +23064,37 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     }
                     text.push_str(&a.db_pack);
                 }
+                // 整库导出/导入也在后台跑：导出按输出 zip 的字节数报数，
+                // 导入按写回的文件个数报数，两根都走同一条百分比进度条。
+                let io_kind = DB_TASK.load(Ordering::Relaxed);
+                let io_busy = a.db_busy && (io_kind == 3 || io_kind == 4);
+                if io_busy {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    let total = DB_TOTAL.load(Ordering::Relaxed);
+                    let done = DB_DONE.load(Ordering::Relaxed).min(total);
+                    let pct = if total > 0 { done * 100 / total } else { 0 };
+                    if io_kind == 3 {
+                        text.push_str(&format!(
+                            "正在导出缩略图数据库：{pct}%（{} / {}）",
+                            fmt_size(done as u64),
+                            fmt_size(total as u64)
+                        ));
+                    } else {
+                        text.push_str(&format!(
+                            "正在导入缩略图数据库：{pct}%（{} / {} 个文件）",
+                            db_num(done),
+                            db_num(total)
+                        ));
+                    }
+                }
+                if !a.db_thumb_io.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&a.db_thumb_io);
+                }
                 // 全部重建跑在后台线程上，进度就从那两个计数现读，不等它推消息。
                 if a.thumb_busy {
                     if !text.is_empty() {
@@ -22721,7 +23125,8 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                         left: res.left + (8.0 * k) as i32,
                         top: res.top + (8.0 * k) as i32,
                         right: res.right - (8.0 * k) as i32,
-                        bottom: res.bottom - (8.0 * k) as i32,
+                        // 有进度条时把文字下沿抬起来，别让最后一行压在条上。
+                        bottom: res.bottom - if io_busy { (16.0 * k) as i32 } else { (8.0 * k) as i32 },
                     },
                     // 框变矮、页变宽：一行多排点字，免得两三条结果就撑出框外。
                     &wrap_chars(if none { "还没有结果。" } else { &text }, 60),
@@ -22733,6 +23138,30 @@ unsafe fn paint_one_dlg(hdc: HDC, a: &mut App, s: &Theme, _rc: &RECT) {
                     a.font_sm,
                     DT_LEFT | DT_WORDBREAK | DT_TOP,
                 );
+                if io_busy {
+                    let total = DB_TOTAL.load(Ordering::Relaxed).max(1);
+                    let done = DB_DONE.load(Ordering::Relaxed).min(total);
+                    let bar = RECT {
+                        left: res.left + (8.0 * k) as i32,
+                        top: res.bottom - (9.0 * k) as i32,
+                        right: res.right - (8.0 * k) as i32,
+                        bottom: res.bottom - (6.0 * k) as i32,
+                    };
+                    fill(hdc, &bar, s.skin.line_soft);
+                    let w = ((bar.right - bar.left) as u64 * done as u64 / total as u64) as i32;
+                    if w > 0 {
+                        fill(
+                            hdc,
+                            &RECT {
+                                left: bar.left,
+                                top: bar.top,
+                                right: bar.left + w,
+                                bottom: bar.bottom,
+                            },
+                            s.skin.acc,
+                        );
+                    }
+                }
             }
             let bh = Tokens::new(k).ctrl_h();
             // 底栏就是面板底边（`pane` 停在 632）到对话框下沿这一段，按钮在这条带子里
@@ -24177,12 +24606,20 @@ unsafe fn open_sarc(hwnd: HWND) {
         let k = g.scale;
         // 和 paint_path 里那套一样按条高换算：u 是"这一条有多高"的系数，胶囊高 = 26u。
         let u = ((sc.bottom - sc.top) as f64 / (26.0 * k)).clamp(0.75, 1.8);
-        // 让开左边那枚放大镜，右边留一颗内边距；上下各让 4，单行框自己会垂直居中。
-        let inner = RECT {
-            left: sc.left
+        // 让开左边的放大镜和两枚切换按钮，右边留一颗内边距；上下各让 4。
+        // 按钮那块直接读绘制时记下的实际画区，免得这里再算一遍宽度对不上。
+        let left = if g.sarc_dirs_r.right > g.sarc_dirs_r.left {
+            g.sarc_dirs_r.right + (6.0 * u * k) as i32
+        } else if g.sarc_scope_r.right > g.sarc_scope_r.left {
+            g.sarc_scope_r.right + (6.0 * u * k) as i32
+        } else {
+            sc.left
                 + (10.0 * u * k) as i32 * 2
                 + (15.0 * u * k) as i32
-                + (6.0 * u * k) as i32,
+                + (6.0 * u * k) as i32
+        };
+        let inner = RECT {
+            left,
             top: sc.top + (4.0 * u * k) as i32,
             right: sc.right - (10.0 * u * k) as i32,
             bottom: sc.bottom - (4.0 * u * k) as i32,
@@ -24208,7 +24645,7 @@ unsafe fn open_sarc(hwnd: HWND) {
     start_anim(hwnd);
 }
 
-/// 收回就地搜索框。`run` = 把框里这几个字当查询发出去（默认全数据库）。
+/// 收回就地搜索框。`run` = 把框里这几个字按当前范围发出去。
 unsafe fn close_sarc(hwnd: HWND, run: bool) {
     let ed = {
         let mut g = app_lock();
@@ -24228,8 +24665,12 @@ unsafe fn close_sarc(hwnd: HWND, run: bool) {
         refresh(hwnd);
         return;
     }
-    app_lock().search_kw = kw.clone();
-    start_search(hwnd, kw, true);
+    let scope = if app_lock().search_disk {
+        SearchScope::Disk
+    } else {
+        SearchScope::ThumbDb
+    };
+    start_search(hwnd, kw, scope);
 }
 
 unsafe fn create_dlg_edit(hwnd: HWND, kind: DlgKind) {
@@ -25734,6 +26175,8 @@ unsafe fn close_dlg(hwnd: HWND) {
     }
 }
 
+// 存量实现留着：顶条查找只有"缩略图库 / 全磁盘"两档，走不到这一支了。
+#[allow(dead_code)]
 fn walk_images(dir: &Path, key: &str, depth: usize, out: &mut Vec<String>) {
     if depth > 16 || out.len() >= 50_000 {
         return;
@@ -25760,42 +26203,378 @@ fn walk_images(dir: &Path, key: &str, depth: usize, out: &mut Vec<String>) {
     }
 }
 
-unsafe fn start_search(hwnd: HWND, kw: String, scope_db: bool) {
+/// 查找范围。缩略图库 = 本软件已收录的图片；全磁盘 = 借 Everything 的索引。
+#[derive(Clone, Copy, PartialEq)]
+enum SearchScope {
+    ThumbDb,
+    Disk,
+}
+
+/// Everything IPC 的托盘窗口类名（Everything-SDK/ipc/everything_ipc.h）。
+const EV_WNDCLASS: &str = "EVERYTHING_TASKBAR_NOTIFICATION";
+/// 没检测到 Everything 时的提示正文。附官网下载页和官方编译好的直链。
+const EV_HELP: &str = "全磁盘查找要借 voidtools 的 Everything 建索引，当前没有检测到它在后台运行。\n\
+请先安装并启动 Everything（安装后让它一直留在托盘里），再回来查找。\n\
+官方下载页：https://www.voidtools.com/downloads/\n\
+64 位安装包：https://www.voidtools.com/Everything-1.4.1.1032.x64-Setup.exe\n\
+64 位便携版：https://www.voidtools.com/Everything-1.4.1.1032.x64.zip";
+/// 一次全磁盘查询最多带回多少条，防止一个空泛关键词把内存吃光。
+const EV_MAX_RESULTS: u32 = 200_000;
+/// 当前发出去的 Everything 查询代数；回包时对不上就丢，跟 SEARCH_GEN 一起防旧结果。
+static EV_GEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Everything 的 IPC 窗口在不在。没装 / 没启动都拿不到。
+unsafe fn ev_ipc_window() -> Option<HWND> {
+    let cls: Vec<u16> = EV_WNDCLASS.encode_utf16().chain([0]).collect();
+    let h = FindWindowW(PCWSTR(cls.as_ptr()), None).ok()?;
+    (!h.is_invalid()).then_some(h)
+}
+
+/// 回包里的宽字符串。`off` 是相对整个 LIST 起始的字节偏移。
+unsafe fn ev_wstr(base: *const u8, size: usize, off: usize) -> String {
+    if off + 2 > size || off % 2 != 0 {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    let mut p = base.add(off) as *const u16;
+    let mut pos = off;
+    while pos + 2 <= size {
+        let c = std::ptr::read_unaligned(p);
+        if c == 0 {
+            break;
+        }
+        out.push(c);
+        p = p.add(1);
+        pos += 2;
+    }
+    String::from_utf16_lossy(&out)
+}
+
+/// 发一次查询给 Everything。EVERYTHING_IPC_QUERYW 是 #pragma pack(1)，没有对齐填充。
+unsafe fn ev_send_query(hwnd: HWND, ev: HWND, kw: &str) -> bool {
+    let mut data: Vec<u8> = Vec::with_capacity(20 + kw.len() * 2 + 2);
+    // reply_hwnd 只占 32 位（SDK 注释：even on x64）。
+    data.extend_from_slice(&(hwnd.0 as usize as u32).to_le_bytes());
+    data.extend_from_slice(&(WM_EV_RESULT as u32).to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes()); // search_flags：按 Everything 自己的语法
+    data.extend_from_slice(&0u32.to_le_bytes()); // offset
+    data.extend_from_slice(&EV_MAX_RESULTS.to_le_bytes());
+    for u in kw.encode_utf16() {
+        data.extend_from_slice(&u.to_le_bytes());
+    }
+    data.extend_from_slice(&0u16.to_le_bytes()); // 空结尾
+    let mut cds = COPYDATASTRUCT {
+        dwData: 2, // EVERYTHING_IPC_COPYDATAQUERYW
+        cbData: data.len() as u32,
+        lpData: data.as_mut_ptr() as *mut core::ffi::c_void,
+    };
+    let r = SendMessageW(
+        ev,
+        WM_COPYDATA,
+        Some(WPARAM(hwnd.0 as usize)),
+        Some(LPARAM(&mut cds as *mut COPYDATASTRUCT as isize)),
+    );
+    r.0 != 0
+}
+
+/// 解析 Everything 回送的 EVERYTHING_IPC_LISTW，接回原有的搜索结果链路。
+unsafe fn ev_take_results(hwnd: HWND, cds: &COPYDATASTRUCT) {
+    // 被更新的查询顶掉了：这一包是旧的，不碰结果。
+    if EV_GEN.load(Ordering::SeqCst) != SEARCH_GEN.load(Ordering::SeqCst) {
+        return;
+    }
+    // 「目录」开关关着时维持老口径：文件夹不进结果。开着才把目录命中带下去。
+    let with_dirs = app_lock().search_dirs;
+    let base = cds.lpData as *const u8;
+    let size = cds.cbData as usize;
+    let u32at = |off: usize| -> u32 {
+        if off + 4 > size {
+            0
+        } else {
+            unsafe { std::ptr::read_unaligned(base.add(off) as *const u32) }
+        }
+    };
+    if size < 28 {
+        return;
+    }
+    // LIST 头 7 个 DWORD：totfolders / totfiles / totitems / numfolders / numfiles / numitems / offset。
+    let n = u32at(20) as usize;
+    let mut files = Vec::with_capacity(n.min(EV_MAX_RESULTS as usize));
+    for i in 0..n {
+        let it = 28 + i * 12; // ITEMW：flags / filename_offset / path_offset
+        if it + 12 > size {
+            break;
+        }
+        let is_dir = u32at(it) & 1 != 0; // EVERYTHING_IPC_FOLDER
+        // 「目录」开着只收目录，关着只收文件（老口径）。
+        if is_dir != with_dirs {
+            continue;
+        }
+        let name = ev_wstr(base, size, u32at(it + 4) as usize);
+        let dir = ev_wstr(base, size, u32at(it + 8) as usize);
+        if name.is_empty() {
+            continue;
+        }
+        let full = if dir.is_empty() || dir.ends_with('\\') {
+            format!("{dir}{name}")
+        } else {
+            format!("{dir}\\{name}")
+        };
+        files.push(SearchHit {
+            path: full,
+            is_dir,
+        });
+    }
+    let gid = SEARCH_GEN.load(Ordering::SeqCst);
+    let kw = app_lock().search_kw.clone();
+    let slot = SEARCH_RES.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = Some((gid, kw, files));
+    let _ = PostMessageW(Some(hwnd), WM_SEARCH_DONE, WPARAM(gid), LPARAM(0));
+}
+
+/// 缩略图库那一档支持的查询项。只做内存过滤：没有大小/日期索引，那些不碰。
+#[derive(Clone)]
+enum ThumbTerm {
+    /// 文件名。`glob` 为真时按 * ? 整名匹配，否则按小写子串包含。
+    Name {
+        pat: String,
+        glob: bool,
+        neg: bool,
+    },
+    /// `ext:jpg;png`，扩展名（不带点）。
+    Ext { exts: Vec<String>, neg: bool },
+}
+
+/// 大小写不敏感的 * / ? 整名匹配。文件名很短，二维 DP 足够，不引依赖。
+fn thumb_glob(name: &str, pat: &str) -> bool {
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let p: Vec<char> = pat.to_lowercase().chars().collect();
+    let mut dp = vec![false; n.len() + 1];
+    dp[0] = true;
+    for &pc in &p {
+        let mut next = vec![false; n.len() + 1];
+        if pc == '*' {
+            next[0] = dp[0];
+            for j in 1..=n.len() {
+                next[j] = dp[j] || next[j - 1];
+            }
+        } else if pc == '?' {
+            for j in 1..=n.len() {
+                next[j] = dp[j - 1];
+            }
+        } else {
+            for j in 1..=n.len() {
+                next[j] = dp[j - 1] && n[j - 1] == pc;
+            }
+        }
+        dp = next;
+    }
+    dp[n.len()]
+}
+
+fn thumb_term(s: &str) -> ThumbTerm {
+    let (body, neg) = if let Some(rest) = s.strip_prefix('!') {
+        (rest, true)
+    } else {
+        (s, false)
+    };
+    if let Some(rest) = body.strip_prefix("ext:") {
+        let exts = rest
+            .split([';', ','])
+            .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        return ThumbTerm::Ext { exts, neg };
+    }
+    ThumbTerm::Name {
+        glob: body.contains('*') || body.contains('?'),
+        pat: body.to_lowercase(),
+        neg,
+    }
+}
+
+/// 按 Everything 的常用口径切成「AND 组 → 组内 OR 项」：
+/// 空格是 AND，`|` 是 OR，`!` 取反，双引号里的空格不当分隔符。
+fn thumb_query(q: &str) -> Vec<Vec<ThumbTerm>> {
+    let mut groups = vec![Vec::new()];
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in q.chars() {
+        if c == '"' {
+            quoted = !quoted;
+            continue;
+        }
+        if !quoted && (c.is_whitespace() || c == '|') {
+            if !cur.is_empty() {
+                groups.last_mut().unwrap().push(thumb_term(&cur));
+                cur.clear();
+            }
+            if c.is_whitespace() {
+                groups.push(Vec::new());
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        groups.last_mut().unwrap().push(thumb_term(&cur));
+    }
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+fn thumb_match(path: &str, groups: &[Vec<ThumbTerm>]) -> bool {
+    let p = Path::new(path);
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    groups.iter().all(|alts| {
+        alts.iter().any(|t| {
+            let hit = match t {
+                ThumbTerm::Name { pat, glob, .. } => {
+                    if *glob {
+                        thumb_glob(&name, pat)
+                    } else {
+                        name.contains(pat)
+                    }
+                }
+                ThumbTerm::Ext { exts, .. } => exts.iter().any(|e| e == &ext),
+            };
+            match t {
+                ThumbTerm::Name { neg, .. } | ThumbTerm::Ext { neg, .. } => {
+                    if *neg { !hit } else { hit }
+                }
+            }
+        })
+    })
+}
+
+/// 目录名套同一套查询。目录没有扩展名：ext:xxx 对目录不成立，!ext:xxx 成立。
+fn thumb_dir_name_hit(name: &str, groups: &[Vec<ThumbTerm>]) -> bool {
+    groups.iter().all(|alts| {
+        alts.iter().any(|t| match t {
+            ThumbTerm::Name { pat, glob, neg } => {
+                let hit = if *glob {
+                    thumb_glob(name, pat)
+                } else {
+                    name.contains(pat)
+                };
+                if *neg { !hit } else { hit }
+            }
+            ThumbTerm::Ext { neg, .. } => *neg,
+        })
+    })
+}
+
+/// 「目录」开关开着时，从一条已知图片的绝对路径里挑出名字命中的各级父目录。
+fn thumb_dir_hits(path: &str, groups: &[Vec<ThumbTerm>], out: &mut Vec<String>) {
+    let mut cur = Path::new(path).parent();
+    while let Some(d) = cur {
+        if let Some(n) = d.file_name() {
+            let name = n.to_string_lossy().to_lowercase();
+            // 盘符根（`G:`）不算项目目录，免得搜单字母把整个盘都翻出来。
+            let drive_root = name.len() == 2 && name.ends_with(':');
+            if !drive_root && !name.is_empty() && thumb_dir_name_hit(&name, groups) {
+                out.push(d.to_string_lossy().to_string());
+            }
+        }
+        cur = d.parent();
+    }
+}
+
+/// 空关键词 + 目录档：把已知图片涉及的父目录全列出来，仍是只出目录。
+fn thumb_all_dirs(path: &str, out: &mut Vec<String>) {
+    let mut cur = Path::new(path).parent();
+    while let Some(d) = cur {
+        if let Some(n) = d.file_name() {
+            let name = n.to_string_lossy().to_lowercase();
+            let drive_root = name.len() == 2 && name.ends_with(':');
+            if !drive_root && !name.is_empty() {
+                out.push(d.to_string_lossy().to_string());
+            }
+        }
+        cur = d.parent();
+    }
+}
+
+unsafe fn start_search(hwnd: HWND, kw: String, scope: SearchScope) {
     let hp = hwnd.0 as isize;
     let gid = SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    // 全库那一路现在查自己的分类库：名单在锁里取出来，比对在锁外面做
-    let all = app_lock()
-        .cat
-        .as_ref()
-        .map(|c| c.known_paths())
-        .unwrap_or_default();
-    let dir = app_lock().dir.clone();
-    app_lock().msg = "正在查找…".to_string();
+    {
+        let mut a = app_lock();
+        a.search_kw = kw.clone();
+        a.msg = "正在查找…".to_string();
+    }
     refresh(hwnd);
-    std::thread::spawn(move || {
-        let mut files = Vec::new();
-        if scope_db {
-            let key = kw.trim().to_lowercase();
-            files = if key.is_empty() {
-                all
-            } else {
-                all.into_iter()
-                    .filter(|p| {
-                        Path::new(p)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_lowercase().contains(&key))
-                            .unwrap_or(false)
-                    })
-                    .collect()
-            };
-            files.sort_by_key(|p| p.to_ascii_lowercase());
-        } else {
-            let key = kw.trim().to_lowercase();
-            walk_images(&dir, &key, 0, &mut files);
-            files.sort_by_key(|p| p.to_ascii_lowercase());
+
+    if scope == SearchScope::Disk {
+        // Everything 的 IPC 窗口拿不到就是没装 / 没启动，给一页说明和官方下载。
+        let Some(ev) = ev_ipc_window() else {
+            app_lock().msg.clear();
+            open_ask(hwnd, "全磁盘查找 · 需要 Everything", EV_HELP, false, 0);
+            return;
+        };
+        // 空串在 Everything 里等于"列出磁盘上所有文件"，几十万条没有意义。
+        if kw.trim().is_empty() {
+            app_lock().msg.clear();
+            open_ask(
+                hwnd,
+                "全磁盘查找",
+                "请输入要查找的文件名，也可以用 Everything 的查询语法（例如 *.dng、风景）。",
+                false,
+                0,
+            );
+            return;
         }
+        EV_GEN.store(gid, Ordering::SeqCst);
+        if !ev_send_query(hwnd, ev, kw.trim()) {
+            app_lock().msg.clear();
+            open_ask(hwnd, "全磁盘查找 · 需要 Everything", EV_HELP, false, 0);
+        }
+        // 结果由 WM_COPYDATA 回送，接到 ev_take_results 再走同一条结果链路。
+        return;
+    }
+
+    // 缩略图库：名单取自缓存数据库的 NAME_FILE，不看分类库的归类关系。
+    // 在锁里只取名单，比对放到后台线程。「目录」开着只出命中的父目录——
+    // 数据库本身没有目录索引，只能从已知图片的绝对路径反推。
+    let with_dirs = app_lock().search_dirs;
+    let all = cache::known_paths();
+    let groups = thumb_query(kw.trim());
+    std::thread::spawn(move || {
+        let mut hits: Vec<SearchHit> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        for p in all {
+            if with_dirs {
+                if groups.is_empty() {
+                    thumb_all_dirs(&p, &mut dirs);
+                } else {
+                    thumb_dir_hits(&p, &groups, &mut dirs);
+                }
+            } else if groups.is_empty() || thumb_match(&p, &groups) {
+                hits.push(SearchHit {
+                    path: p,
+                    is_dir: false,
+                });
+            }
+        }
+        if with_dirs {
+            let mut seen = std::collections::HashSet::new();
+            dirs.retain(|d| seen.insert(d.to_ascii_lowercase()));
+            dirs.sort_by_key(|p| p.to_ascii_lowercase());
+            hits.extend(dirs.into_iter().map(|p| SearchHit {
+                path: p,
+                is_dir: true,
+            }));
+        }
+        hits.sort_by_key(|h| h.path.to_ascii_lowercase());
         let slot = SEARCH_RES.get_or_init(|| Mutex::new(None));
-        *slot.lock().unwrap() = Some((gid, kw, files));
+        *slot.lock().unwrap() = Some((gid, kw, hits));
         let hwnd = HWND(hp as *mut core::ffi::c_void);
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_SEARCH_DONE, WPARAM(gid), LPARAM(0));
@@ -26329,6 +27108,12 @@ unsafe fn thumb_help(hwnd: HWND) {
         暂停：手上这张做完就停，进度记下来，下次点「继续扫描」接着来。\
         停止：这一趟结束，已经做好的小图照样留着。\
         暂停中「停止」变成「放弃」，按它就不要这一趟了，顺便清掉续扫的记录。\n\
+        \n\
+        导出数据库… / 导入数据库…\n\
+        导出把整个缩略图数据库目录打成一个 zip，随便存哪儿都行。\
+        导入挑这个 zip 回来，确认框会把新旧两边的条数摆出来，\
+        点「是」才解回数据库存放的位置，覆盖现有文件。\
+        导入后要重启一次软件，让新账本生效。\n\
         \n\
         查找之前先补齐\n\
         勾上之后，每次以图搜图前先把还没记过特征的图补一遍，头一次搜会慢一点。\n\
@@ -27393,6 +28178,14 @@ unsafe fn start_sim_search(hwnd: HWND) {
 
 const DB_TAR: &str = r"C:\Windows\System32\tar.exe";
 
+/// 所有 tar 调用都走这一支：本程序是 GUI 子系统，直接 spawn 控制台程序会
+/// 弹出一个黑窗口（打包大目录时它能停好几分钟，看着像卡死）。CREATE_NO_WINDOW。
+fn tar_cmd() -> std::process::Command {
+    let mut c = std::process::Command::new(DB_TAR);
+    c.creation_flags(0x0800_0000);
+    c
+}
+
 /// 备份和导出打包的就是分类库那一份文件，连带上一版 `.bak` 一起，回退还有余地。
 /// `.tmp` 也带上：写入是"临时文件→同步→原子替换"，崩在替换前时载入认的就是它，
 /// 备份里少了这一份，恢复回来就少最后那一笔。
@@ -27417,7 +28210,7 @@ fn db_export(out: &Path) -> Result<usize, String> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
-    let mut cmd = std::process::Command::new(DB_TAR);
+    let mut cmd = tar_cmd();
     cmd.arg("--format")
         .arg("zip")
         .arg("-cf")
@@ -27495,7 +28288,7 @@ fn db_import_pkg(pkg: &Path) -> Result<String, String> {
     let tmp = parent.join(format!(".import_pkg_{}", unsafe { stamp_now() }));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("建临时解压目录失败：{e}"))?;
-    let r = std::process::Command::new(DB_TAR)
+    let r = tar_cmd()
         .arg("-xf")
         .arg(pkg)
         .arg("-C")
@@ -27557,6 +28350,285 @@ fn db_import(src: &Path) -> Result<String, String> {
     })
 }
 
+/// 目录里所有文件的字节数，只用来给导出进度报分母，读元数据不读内容。
+fn thumb_db_size(dir: &Path) -> u64 {
+    let mut n = 0u64;
+    if let Ok(all) = std::fs::read_dir(dir) {
+        for e in all.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                n += thumb_db_size(&p);
+            } else if let Ok(m) = e.metadata() {
+                n += m.len();
+            }
+        }
+    }
+    n
+}
+
+/// 缩略图数据库就是 `cache::dir()` 这一个文件夹（thumbs.idx / thumbs.dat /
+/// thumbs.paths / bigview.* 全在里面），所以导出就是把整个文件夹原样打成 zip。
+/// 和分类库那套用同一支系统 tar，不在进程里再引一套压缩库。
+/// zip 用 store 模式（只打包不压缩）：JPEG 本来就是压过的，deflate 再压一遍
+/// 省不下多少，却能让几百 MB 的库从几分钟变成几秒。
+unsafe fn thumb_db_export_pkg(out: &Path) -> Result<usize, String> {
+    let dir = cache::dir();
+    if !dir.is_dir() {
+        return Err("缩略图数据库目录还不存在。".into());
+    }
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    let leaf = dir.file_name().and_then(|s| s.to_str()).unwrap_or("thumbs");
+    let total = thumb_db_size(&dir);
+    DB_TOTAL.store(total.min(usize::MAX as u64) as usize, Ordering::Relaxed);
+    DB_DONE.store(0, Ordering::Relaxed);
+    DB_PHASE.store(1, Ordering::Relaxed);
+    // 看输出 zip 的长度当进度：tar 跑在后台线程，这里再开一根轻量线轮询，
+    // 完事 start_db_task 把 DB_PHASE 推到 3，它自己就退了。
+    let watch = out.to_path_buf();
+    let cap = total;
+    std::thread::spawn(move || {
+        while DB_PHASE.load(Ordering::Relaxed) == 1 {
+            let n = std::fs::metadata(&watch)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .min(cap);
+            DB_DONE.store(n as usize, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    });
+    let r = tar_cmd()
+        .arg("--format")
+        .arg("zip")
+        .arg("--options")
+        .arg("zip:compression=store")
+        .arg("-cf")
+        .arg(out)
+        .arg("-C")
+        .arg(parent)
+        .arg(leaf)
+        .output()
+        .map_err(|e| format!("调用系统压缩工具失败：{e}"))?;
+    if !r.status.success() {
+        return Err(format!(
+            "打包失败：{}",
+            String::from_utf8_lossy(&r.stderr).trim()
+        ));
+    }
+    if !out.is_file() {
+        return Err("打包没有生成文件。".into());
+    }
+    Ok(1)
+}
+
+/// 这一眼用来认包：只要能看见任意一本账就当它是缩略图库。
+fn thumb_db_files(p: &Path) -> bool {
+    [
+        "thumbs.idx",
+        "thumbs.dat",
+        "thumbs.paths",
+        "bigview.idx",
+        "bigview.dat",
+    ]
+    .iter()
+    .any(|n| p.join(n).is_file())
+}
+
+/// 包里一共有几个文件：导入进度按「写回几个 / 一共几个」报，不按字节猜。
+fn thumb_db_file_count(dir: &Path) -> usize {
+    let mut n = 0usize;
+    if let Ok(all) = std::fs::read_dir(dir) {
+        for e in all.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                n += thumb_db_file_count(&p);
+            } else if p.is_file() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// 覆盖时先写临时名再原子换掉：cache 那两本账攥着追加句柄，直接往目标写会失败。
+/// `done` 是进度计数：每写完一个文件就 +1，导入页按它画进度条。
+fn thumb_db_copy_tree(src: &Path, dst: &Path, done: &AtomicUsize) -> Result<usize, String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("建目录失败：{e}"))?;
+    let mut n = 0usize;
+    let entries = std::fs::read_dir(src).map_err(|e| format!("读目录失败：{e}"))?;
+    for e in entries.flatten() {
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        if from.is_dir() {
+            n += thumb_db_copy_tree(&from, &to, done)?;
+        } else if from.is_file() {
+            let tmp = dst.join(format!(".xsee_imp_{n}"));
+            std::fs::copy(&from, &tmp)
+                .map_err(|e| format!("写入 {} 失败：{e}", to.display()))?;
+            if let Err(e) = std::fs::rename(&tmp, &to) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("替换 {} 失败：{e}", to.display()));
+            }
+            n += 1;
+            done.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(n)
+}
+
+/// 解包 + 校验，返回 (临时根目录, 真正的库目录, 包内账本摘要)。
+/// 摘要给覆盖确认框用：两边各报一次条数和占盘，点「是」才真覆盖。
+/// 两份路径先留在 App 里，确认后交给后台任务；取消/换包时由下一次导入清掉。
+unsafe fn thumb_db_unpack(pkg: &Path) -> Result<(PathBuf, PathBuf, String), String> {
+    let dir = cache::dir();
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    let leaf = dir.file_name().and_then(|s| s.to_str()).unwrap_or("thumbs");
+    let tmp = parent.join(format!(".thumbs_imp_{}", stamp_now()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("建临时解压目录失败：{e}"))?;
+    let r = tar_cmd()
+        .arg("-xf")
+        .arg(pkg)
+        .arg("-C")
+        .arg(&tmp)
+        .output()
+        .map_err(|e| format!("调用系统解压工具失败：{e}"))?;
+    if !r.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!(
+            "解压失败：{}",
+            String::from_utf8_lossy(&r.stderr).trim()
+        ));
+    }
+    // 自己导出的包是 thumbs/...；也认「直接把目录里那些文件压进包」的写法。
+    let nested = tmp.join(leaf);
+    let root = if nested.is_dir() && thumb_db_files(&nested) {
+        nested
+    } else if thumb_db_files(&tmp) {
+        tmp.clone()
+    } else {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("压缩包里找不到 thumbs.idx / thumbs.paths，不像是缩略图数据库备份。".into());
+    };
+    let info = {
+        let cnt = cache::idx_entries(&root.join("thumbs.idx")).unwrap_or(0);
+        let big = cache::idx_entries(&root.join("bigview.idx")).unwrap_or(0);
+        let bytes = |f: &str| std::fs::metadata(root.join(f)).map(|m| m.len()).unwrap_or(0);
+        format!(
+            "包内数据库：缩略图 {} 条（{}）· 屏幕档 {} 条（{}）",
+            db_num(cnt),
+            fmt_size(bytes("thumbs.dat")),
+            db_num(big),
+            fmt_size(bytes("bigview.dat"))
+        )
+    };
+    Ok((tmp, root, info))
+}
+
+/// 把验过的那份账覆盖回数据库目录，并清掉临时目录。
+/// 导入期间把缓存这条线关掉（不读不写），本进程就不会再往刚换掉的账本上补字节；
+/// 内存里那本旧索引也留到重启才重新载，所以完事要请他重启一次。
+unsafe fn thumb_db_import_root(root: &Path, tmp: &Path) -> Result<String, String> {
+    let dir = cache::dir();
+    DB_TOTAL.store(thumb_db_file_count(root), Ordering::Relaxed);
+    DB_DONE.store(0, Ordering::Relaxed);
+    DB_PHASE.store(1, Ordering::Relaxed);
+    cache::set_enabled(false);
+    let res = thumb_db_copy_tree(root, &dir, &DB_DONE);
+    let _ = std::fs::remove_dir_all(tmp);
+    match res {
+        Ok(n) => Ok(format!(
+            "缩略图数据库已导入：{} 个文件写回 {}。\n\n本轮已暂停缩略图缓存，请重启软件后使用新库。",
+            n,
+            dir.display()
+        )),
+        Err(e) => {
+            cache::set_enabled(true);
+            Err(e)
+        }
+    }
+}
+
+/// 缩略图数据库页「导出数据库…」：挑一个 zip 路径，后台把整个库目录打进去。
+unsafe fn thumb_db_export(hwnd: HWND) {
+    let stamp = stamp_now();
+    let def = format!("XseeThumbs_{stamp}.zip");
+    let init = db_dir().to_string_lossy().to_string();
+    pick_save_file(
+        hwnd,
+        "导出缩略图数据库",
+        &init,
+        vec![("缩略图数据库压缩包".to_string(), vec!["zip".to_string()])],
+        "zip",
+        &def,
+        |hwnd, p| unsafe {
+            start_db_task(hwnd, 3, Some(PathBuf::from(p)));
+        },
+    );
+}
+
+/// 「导入数据库…」：挑包 → 解包验包 → 弹两边信息对照的覆盖确认 → 后台写入。
+unsafe fn thumb_db_import(hwnd: HWND) {
+    let go = {
+        let mut g = app_lock();
+        let c = g.ask_go == M_THUMBDB_IMPORT;
+        if c {
+            g.ask_go = 0;
+        }
+        c
+    };
+    if go {
+        if app_lock().thumb_import_tmp.is_some() {
+            start_db_task(hwnd, 4, None);
+        } else {
+            app_lock().db_thumb_io = "没有选好要导入的压缩包".to_string();
+            refresh(hwnd);
+        }
+        return;
+    }
+    // 上一回选了包却没确认（或确认时正忙）：那份解压目录先清掉，再解新的。
+    if let Some((old, _)) = app_lock().thumb_import_tmp.take() {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    let init = db_dir().to_string_lossy().to_string();
+    pick_open_files(
+        hwnd,
+        "选择要导入的缩略图数据库压缩包",
+        &init,
+        vec![("缩略图数据库压缩包".to_string(), vec!["zip".to_string()])],
+        false,
+        |hwnd, files| unsafe {
+            let Some(first) = files.into_iter().next() else {
+                return;
+            };
+            let pkg = PathBuf::from(first);
+            match thumb_db_unpack(&pkg) {
+                Ok((tmp, root, info)) => {
+                    let (tn, tb) = cache::stats();
+                    let (en, eb) = cache::tier_stats();
+                    let body = format!(
+                        "导入会用\n{}\n里的文件覆盖当前缩略图数据库，不是合并。\n\n\
+                         当前数据库：缩略图 {} 条（{}）· 屏幕档 {} 条（{}）\n\
+                         {}\n\n\
+                         导入后请重启软件，让新库生效。\n\n要继续吗？",
+                        pkg.display(),
+                        db_num(tn),
+                        fmt_size(tb),
+                        db_num(en),
+                        fmt_size(eb),
+                        info
+                    );
+                    app_lock().thumb_import_tmp = Some((tmp, root));
+                    open_ask(hwnd, "导入缩略图数据库", &body, true, M_THUMBDB_IMPORT);
+                }
+                Err(e) => {
+                    app_lock().db_thumb_io = format!("导入失败：{e}");
+                    refresh(hwnd);
+                }
+            }
+        },
+    );
+}
+
 /// 进度里显示的条数加千分位，纯展示用（Rust 的格式串没有这一档）。
 fn db_num(n: usize) -> String {
     let s = n.to_string();
@@ -27570,7 +28642,8 @@ fn db_num(n: usize) -> String {
     out
 }
 
-/// 数据库检查/备份/导入都在后台跑。kind: 0 检查 1 备份 2 导入。
+/// 数据库检查/备份/导入都在后台跑。
+/// kind: 0 分类库检查 1 分类库导出 2 分类库导入 3 缩略图库导出 4 缩略图库导入。
 unsafe fn start_db_task(hwnd: HWND, kind: u8, src: Option<PathBuf>) {
     {
         let mut g = app_lock();
@@ -27588,7 +28661,9 @@ unsafe fn start_db_task(hwnd: HWND, kind: u8, src: Option<PathBuf>) {
         g.msg = match kind {
             0 => "正在检查数据库（扫描全部资产路径）…",
             1 => "正在导出数据库…",
-            _ => "正在导入数据库…",
+            2 => "正在导入数据库…",
+            3 => "正在导出缩略图数据库…",
+            _ => "正在导入缩略图数据库…",
         }
         .to_string();
     }
@@ -27654,6 +28729,34 @@ unsafe fn start_db_task(hwnd: HWND, kind: u8, src: Option<PathBuf>) {
                 },
                 None => ("没有选择导出文件。".to_string(), false),
             },
+            3 => match src {
+                Some(p) => match thumb_db_export_pkg(&p) {
+                    Ok(_) => {
+                        // 导出完顺手把包所在的文件夹打开，省得他再去翻路径。
+                        // 只开父目录不选中文件：zip 里的名字是时间戳，选中没意义。
+                        if let Some(parent) = p.parent() {
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(parent)
+                                .creation_flags(0x0800_0000)
+                                .spawn();
+                        }
+                        (format!("缩略图数据库已导出：\n{}", p.display()), false)
+                    }
+                    Err(e) => (format!("导出缩略图数据库失败：{e}"), false),
+                },
+                None => ("没有选择导出文件。".to_string(), false),
+            },
+            4 => {
+                // 包在弹确认框那一步就解好、验过了，这里只拿那份现成的目录覆盖。
+                let pending = app_lock().thumb_import_tmp.take();
+                match pending {
+                    Some((tmp, root)) => match thumb_db_import_root(&root, &tmp) {
+                        Ok(s) => (s, false),
+                        Err(e) => (format!("导入缩略图数据库失败：{e}"), false),
+                    },
+                    None => ("没有选择要导入的压缩包。".to_string(), false),
+                }
+            }
             _ => match src {
                 Some(p) => match db_import_pkg(&p) {
                     Ok(b) => (format!("数据库已覆盖导入。\n\n{b}"), true),
@@ -32297,6 +33400,8 @@ unsafe fn mouse_down(hwnd: HWND, lparam: LPARAM, keys: usize, dbl: bool) {
             }
             D_DB_PRUNE => unsafe { start_db_prune(hwnd) },
             D_THUMB_PACK => unsafe { start_thumb_pack(hwnd) },
+            D_THUMB_EXPORT => unsafe { thumb_db_export(hwnd) },
+            D_THUMB_IMPORT => unsafe { thumb_db_import(hwnd) },
             D_THUMB_HELP => unsafe { thumb_help(hwnd) },
             D_SCAN_ADD => {
                 pick_folder(hwnd, "挑一个要扫的文件夹", "", |hwnd, d| unsafe {
@@ -36125,6 +37230,20 @@ unsafe fn command(hwnd: HWND, id: usize) {
             open_dlg(hwnd, DlgKind::Convert)
         }
         M_FIND => open_sarc(hwnd),
+        M_SEARCH_SCOPE => {
+            {
+                let mut a = app_lock();
+                a.search_disk = !a.search_disk;
+            }
+            refresh(hwnd);
+        }
+        M_SEARCH_DIRS => {
+            {
+                let mut a = app_lock();
+                a.search_dirs = !a.search_dirs;
+            }
+            refresh(hwnd);
+        }
         M_ASSOC => open_dlg(hwnd, DlgKind::Assoc),
         M_COLOR => open_dlg(hwnd, DlgKind::Color),
         M_PROP => show_props(hwnd),
@@ -36331,6 +37450,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 );
             }
         }
+        M_THUMBDB_IMPORT => unsafe { thumb_db_import(hwnd) },
         M_EXTAPP => {
             let p = app_lock().selected_paths().into_iter().next();
             if let Some(p) = p {
@@ -36669,14 +37789,20 @@ unsafe fn set_mode(hwnd: HWND, m: Mode) {
         } else {
             let rescope = g.mode.all_files() != m.all_files();
             g.mode = m;
-            if rescope && matches!(g.src, Src::Folder) {
-                // 缩略图档只列图片，其余三档连非图片一起列：文件范围变了要重列目录
-                let d = g.dir.display().to_string();
-                // goto 会清选区，但换视图不是换目录，原来框住的那几张切过去还得是框住的。
+            if rescope {
+                // 缩略图档只列图片，其余三档连非图片一起列：文件范围变了要按当前来源重列。
+                // 之前只有目录页重列、搜索结果原样留着，切到缩略图档还会留着
+                // 一堆非图片；类别页和搜索页都从各自那份名单重建。
                 let keep = g.entries.get(g.sel).map(|e| e.path.clone());
                 let keep_marked = g.marked.clone();
                 let was_lit = g.sel_lit;
-                g.goto(&d, hwnd, false);
+                match g.src {
+                    Src::Folder => {
+                        let d = g.dir.display().to_string();
+                        g.goto(&d, hwnd, false);
+                    }
+                    Src::Search | Src::Category(_) => g.refresh_src(hwnd),
+                }
                 g.marked = keep_marked;
                 // 光标先认原来那一项；它被新档滤掉了（比如缩略图档里的 .txt 切去列表档）
                 // 就落到还亮着的第一项上，别让光标和选区各指一处。
@@ -36694,8 +37820,6 @@ unsafe fn set_mode(hwnd: HWND, m: Mode) {
                     None => g.sel_lit = was_lit && g.marked.is_empty(),
                 }
             } else {
-                // 类别视图、查找结果是不归目录管的一份清单：重扫目录只会把它换成 dir 那一层
-                // （整页变样、选区跟着丢），这两处换档只换画法，列表原样留着。
                 g.restart_pool();
             }
             true
@@ -40184,14 +41308,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             let to_page = {
                 let mut g = app_lock();
-                let open = g.dlg.as_ref().is_some_and(|d| d.kind == DlgKind::CatDb);
-                if open && kind == 0 {
+                let cat_open = g.dlg.as_ref().is_some_and(|d| d.kind == DlgKind::CatDb);
+                let thumb_open = g.dlg.as_ref().is_some_and(|d| d.kind == DlgKind::ThumbDb);
+                if cat_open && kind == 0 {
                     g.db_maint = msg.clone();
                 }
+                // 缩略图库的整库导出/导入从那一页发起，结果也回那一页的结果框。
+                if thumb_open && (kind == 3 || kind == 4) {
+                    g.db_thumb_io = msg.clone();
+                }
                 g.msg = msg.lines().next().unwrap_or("数据库任务完成").to_string();
-                open && kind == 0
+                (cat_open && kind == 0) || (thumb_open && (kind == 3 || kind == 4))
             };
-            // 检查从维护页发起就回到页面里显示；页面已关或导出/导入仍用提示框。
+            // 检查/整库导出导入从各自页面发起就回到页面里显示；页面已关或分类库
+            // 导出/导入仍用提示框。
             if !to_page {
                 open_ask(hwnd, "数据库", &msg, false, 0);
             }
@@ -40201,7 +41331,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // 独立编辑器保存完发回来的路径：重扫当前视图，让那张缩略图重新解码。
         WM_COPYDATA => {
             let cds = lparam.0 as *const COPYDATASTRUCT;
-            if cds.is_null() || (*cds).dwData != (WM_APP + 9) as usize {
+            if cds.is_null() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            // Everything 的全磁盘查询结果：dwData 是我们在查询里填的回执号。
+            if (*cds).dwData == WM_EV_RESULT as usize {
+                ev_take_results(hwnd, &*cds);
+                return LRESULT(1);
+            }
+            if (*cds).dwData != (WM_APP + 9) as usize {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             // 编辑器只回传一个路径；外来进程灌个超大 cbData 也别照单分配。
@@ -40268,6 +41406,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             refresh(hwnd);
             LRESULT(0)
         }
+        WM_NET_DONE => {
+            // 壳那条（网络发现）问回来了：左树「网络」这一支要是已经加载过，就地补上。
+            // 加载标记为假（用户还没展开过）就不用动，下次展开自己会带上缓存。
+            let mut hint = false;
+            {
+                let mut g = app_lock();
+                if let Some(net) = g.tree.iter_mut().find(|n| n.path == NET_ROOT) {
+                    if net.loaded {
+                        net_merge_shell(&mut net.kids);
+                    }
+                    hint = net.open && net.kids.is_empty();
+                }
+                if hint {
+                    g.msg = "没有发现网络计算机：确认本机和对方都开了「网络发现」，或在地址栏直接输入 \\\\计算机名".to_string();
+                }
+                // 地址栏直接进了 \\服务器：问回来之前树里没有这一行，现在补上再展一次。
+                let unc = g.dir.display().to_string().starts_with("\\\\");
+                if unc {
+                    g.sync_tree();
+                }
+            }
+            refresh(hwnd);
+            LRESULT(0)
+        }
         WM_SEARCH_DONE => {
             let gid = wparam.0 as usize;
             if SEARCH_GEN.load(Ordering::SeqCst) != gid {
@@ -40277,13 +41439,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let got = slot.lock().unwrap().take();
             if let Some((g, kw, files)) = got {
                 if g == gid {
-                    let n = files.len();
-                    {
+                    let no_hit: Option<String> = {
                         let mut a = app_lock();
-                        a.search_kw = kw;
+                        a.search_kw = kw.clone();
                         a.search_files = files;
-                        a.show_search(hwnd);
-                        a.msg = format!("找到 {n} 张");
+                        // 先按"这一趟最终会用的档"算可显示的条数：全磁盘要切图标档
+                        // （所有文件都列），缩略图库保持现档（图片档会滤掉非图片）。
+                        // 一条都没有就原地不动——不换视图档、不把当前目录换成空结果页、
+                        // 不动光标/滚动/右格预览，只报一句（他 13:00 定）。
+                        let all = a.search_disk || a.mode.all_files();
+                        let shown = if all {
+                            a.search_files.len()
+                        } else {
+                            a.search_files
+                                .iter()
+                                .filter(|h| h.is_dir || scan::is_image(&h.path))
+                                .count()
+                        };
+                        if shown == 0 {
+                            // 零结果仍遵守「原地不动」：状态栏带两档各自能用的写法，
+                            // 同时按软件统一的 toast2 胶囊亮一句短提示（长篇塞不进胶囊）。
+                            let toast_msg = if kw.trim().is_empty() {
+                                "没有找到匹配的文件或目录".to_string()
+                            } else {
+                                format!("没找到“{}”", kw.trim())
+                            };
+                            a.msg = if kw.trim().is_empty() {
+                                "没有可显示的文件，当前文件夹没有变化".to_string()
+                            } else if a.search_disk {
+                                format!(
+                                    "没找到“{}”，当前文件夹没有变化 · 试试 *.jpg|*.png、!草稿、d:\\项目\\",
+                                    kw.trim()
+                                )
+                            } else {
+                                format!(
+                                    "没找到“{}”，当前文件夹没有变化 · 试试 *.jpg|*.png、!草稿、ext:jpg;png",
+                                    kw.trim()
+                                )
+                            };
+                            Some(toast_msg)
+                        } else {
+                            // 全磁盘那一路由 Everything 搜出来，结果里不全是图片，
+                            // 一律按图标档列（他 12:44 定）；缩略图库本来就是图片，不碰视图档。
+                            if a.search_disk {
+                                a.mode = Mode::Small;
+                            }
+                            a.show_search(hwnd);
+                            // 报这一页实际列出来的条数（缩略图档会滤掉非图片）。
+                            a.msg = format!("找到 {} 项", a.entries.len());
+                            None
+                        }
+                    };
+                    if let Some(msg) = no_hit {
+                        toast_show(hwnd, msg);
+                        refresh(hwnd);
+                        return LRESULT(0);
+                    }
+                    if app_lock().search_disk {
+                        check_menu(hwnd);
                     }
                     request_pv(hwnd);
                 }
