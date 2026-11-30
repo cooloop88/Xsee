@@ -299,11 +299,6 @@ name = "gpu_oracle"
 path = "bin/gpu_oracle.rs"
 
 
-# 缩放口径探针：查看器各态要的盒子 vs 实际出图宽高，抓"预览顶替真解码"的糊
-[[bin]]
-name = "zoomprobe"
-path = "bin/zoomprobe.rs"
-
 # 显影落图探针：按看图解码路径出 PNG，看 GPU/CPU 锐化各自的帧长什么样
 [[bin]]
 name = "dumpdev"

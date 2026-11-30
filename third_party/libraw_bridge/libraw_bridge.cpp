@@ -90,6 +90,10 @@ int lr_dcraw_bgra(const char *path, int *out_w, int *out_h, unsigned char **out_
     // 正好只有这条 LibRaw 全链能出图（ART 的 rcd 需要 Bayer CFA，没得喂）。
     int rc = p.unpack();
     if (rc != LIBRAW_SUCCESS) return -2;
+    // 输出保持**存储方向**（与 ART 链、WIC 预览同一口径）：查看器末尾统一按 EXIF
+    // 摆正一次。dcraw_process 默认 user_flip=-1 会按 sizes.flip 先把图转好，
+    // 调用方再转一遍就是两遍——竖拍的 sRAW/四色这类兜底档会横躺。
+    p.imgdata.params.user_flip = 0;
     p.imgdata.params.use_camera_wb = 1;   // as-shot 白平衡，和 ART 默认一致
     p.imgdata.params.output_bps = 8;
     p.imgdata.params.no_auto_bright = 1;  // ART 不做自动提亮
