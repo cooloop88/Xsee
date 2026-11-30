@@ -64,6 +64,102 @@ pub fn is_raw(path: &str) -> bool {
     )
 }
 
+/// DNG 的机型字符串（TIFF IFD0 的 110h Model），读不到返回 `None`。
+///
+/// 只为 Ricoh 这一家的一个坑：GXR 和 GR 的容器布局一模一样（IFD0 = 160×120 的
+/// 小预览，SubIFD0 = raw，SubIFD1 = 640×480 的 JPEG），但只有 GXR 那张 640×480
+/// 是**测试条纹**，GR 那张是真预览。"扫字节取最大 JPEG"对 GR 是对的、对 GXR 是错的，
+/// 只能按机型区别对待（2026-11-30 用户指出）。
+///
+/// 非 DNG 不读（其它厂没这个坑，也别为此多开一次文件）。
+pub fn dng_model(path: &str) -> Option<String> {
+    if !matches!(ext(path).as_deref(), Some("dng")) {
+        return None;
+    }
+    let head = read_head(path, SNIFF)?;
+    let (e, base) = tiff_at(&head)?;
+    let ifd = ifd_at(&head, e, base)?;
+    let n = e.u16(&head, ifd)?;
+    for k in 0..n {
+        let en = ifd + 2 + k * 12;
+        // 110h Model，ASCII。
+        if e.u16(&head, en)? != 0x0110 || e.u16(&head, en + 2)? != 2 {
+            continue;
+        }
+        let cnt = e.u32(&head, en + 4)?.min(128);
+        if cnt == 0 {
+            return None;
+        }
+        let raw = if cnt <= 4 {
+            head.get(en + 8..en + 8 + cnt)?.to_vec()
+        } else {
+            let off = e.u32(&head, en + 8)?;
+            head.get(off..off + cnt)?.to_vec()
+        };
+        let s = String::from_utf8_lossy(&raw)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        return if s.is_empty() { None } else { Some(s) };
+    }
+    None
+}
+
+/// DNG 的 IFD0 预览**像素**（只有 Ricoh GXR 这条路会用）。
+///
+/// GXR 的 SubIFD 里那张 640×480 是测试条纹，不能当缩略图；IFD0 这张 160×120 才是
+/// 相机给的真画面。正常情况下缩略图会走低精度显影（更好看），只有显影关着/失败时
+/// 才退回这张——小是小，但至少是同一幅画。
+///
+/// 只认**未压缩、单条带、8 位 RGB** 这一种形态（GXR 就是）；其它形态返回 `None`，
+/// 免得为极少数档写一套通用 TIFF 读像素。
+pub fn dng_ifd0_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if !matches!(ext(path).as_deref(), Some("dng")) {
+        return None;
+    }
+    let head = read_head(path, SNIFF)?;
+    let (e, base) = tiff_at(&head)?;
+    let ifd = ifd_at(&head, e, base)?;
+    let w = ifd_val(&head, e, ifd, 0x0100)?;
+    let h = ifd_val(&head, e, ifd, 0x0101)?;
+    if w == 0 || h == 0 || w > 20_000 || h > 20_000 {
+        return None;
+    }
+    // 106h Photometric：2 = RGB；32803/34892 说明 IFD0 自己就是 raw，不碰。
+    if ifd_val(&head, e, ifd, 0x0106)? != 2 {
+        return None;
+    }
+    // 103h Compression：1 = 未压缩。
+    if ifd_val(&head, e, ifd, 0x0103).unwrap_or(1) != 1 {
+        return None;
+    }
+    // 102h BitsPerSample 有三个分量、写成了偏移（GXR 就是这样），不去解数组：
+    // 直接用条带字节数当口径——单条带、整幅正好 3 字节/像素，就是 8 位 RGB。
+    // 16 位那种会翻倍，被下面的 `cnt != need` 挡掉。
+    if ifd_val(&head, e, ifd, 0x0115).unwrap_or(3) != 3 {
+        return None;
+    }
+    // 116h RowsPerStrip：小于图高就是多条带，StripOffsets 变成数组，这里不处理。
+    if ifd_val(&head, e, ifd, 0x0116).is_some_and(|r| r != 0 && r < h) {
+        return None;
+    }
+    let off = ifd_val(&head, e, ifd, 0x0111)?;
+    let cnt = ifd_val(&head, e, ifd, 0x0117)?;
+    let need = w.checked_mul(h)?.checked_mul(3)?;
+    if cnt != need {
+        return None;
+    }
+    let raw = read_at(path, off, need)?;
+    let mut bgra = vec![0u8; need / 3 * 4];
+    for i in 0..need / 3 {
+        bgra[i * 4] = raw[i * 3 + 2];
+        bgra[i * 4 + 1] = raw[i * 3 + 1];
+        bgra[i * 4 + 2] = raw[i * 3];
+        bgra[i * 4 + 3] = 255;
+    }
+    Some((w as u32, h as u32, bgra))
+}
+
 /// Photoshop 档。WIC 不认，全尺寸只能自己解合成图（psd.rs）。
 pub fn is_psd(path: &str) -> bool {
     matches!(ext(path).as_deref(), Some("psd") | Some("psb"))

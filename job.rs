@@ -63,10 +63,79 @@ fn stale_fit(path: &str, bw: u32, bh: u32, img: &Rgba) -> bool {
     (dw as i64 - img.w as i64).abs() > 1 || (dh as i64 - img.h as i64).abs() > 1
 }
 
+/// 一张图是不是占位灰块（`placeholder` 那组固定色 56/60/68、不透明）。
+/// 抽样看几百个点就够：真照片不可能整片都是这组值。
+fn is_placeholder(img: &Rgba) -> bool {
+    let n = img.px.len() / 4;
+    if n == 0 {
+        return false;
+    }
+    let step = (n / 400).max(1);
+    let mut i = 0usize;
+    while i < n {
+        let o = i * 4;
+        if o + 3 >= img.px.len() {
+            break;
+        }
+        // 缓存里那份是 JPEG 重编码过的，平坦灰也会漂一两级，按 ±4 认。
+        let near = |v: u8, t: u8| (v as i16 - t as i16).abs() <= 4;
+        if !near(img.px[o], 56) || !near(img.px[o + 1], 60) || !near(img.px[o + 2], 68) {
+            return false;
+        }
+        i += step;
+    }
+    true
+}
+
+/// 本进程里已经为哪几张「缓存里的旧账」重解过（占位灰块、DNG 里那张别的画）。
+/// 重解一次还是老样子就先记下来，别每刷一次界面又解一遍；下次启动再试。
+static PH_TRIED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn ph_retry(path: &str, bw: u32, bh: u32) -> bool {
+    let key = format!("{bw}x{bh}|{path}");
+    let slot = PH_TRIED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    match slot.lock() {
+        Ok(mut m) => {
+            if m.len() > 4096 {
+                m.clear();
+            }
+            m.insert(key)
+        }
+        Err(_) => true,
+    }
+}
+
+/// 这张 DNG 是不是 Ricoh **GXR** 拍的？
+///
+/// 只有 GXR 需要绕开"扫字节取最大 JPEG"：它的 SubIFD 里塞的是 640×480 测试条纹，
+/// 不是原图那幅画；IFD0 那张 160×120 才是相机给的真预览。GR 的容器布局一模一样，
+/// 但那张 640×480 就是真预览，老路没问题——所以按机型区别对待（2026-11-30 用户定）。
+fn dng_gxr(path: &str) -> bool {
+    preview::dng_model(path).is_some_and(|m| m.to_ascii_uppercase().contains("GXR"))
+}
+
 pub fn make(path: &str, bw: u32, bh: u32) -> Result<Thumb> {
     // 命中缓存：只解一张几十 KB 的小 JPEG，原图连文件都不打开，只 stat 一次。
     // 缓存里的像素是摆正过的，所以这条线不再读方向。
     if let Some((img, has_fp)) = crate::cache::lookup_full(path, bw, bh) {
+        // 占位灰块是「上次没出图」留下的账，不是成品：GPR 以前只给灰块、X3F 走自写
+        // 预览、CRW 也补了显影兜底，口径变了之后旧灰块一入库就永远命中，改也改不动。
+        // 认出灰块就绕过缓存重解一次、覆盖同键；还出不来本进程不再重复试（坏档别
+        // 每刷一次界面就再拖一遍盘）。
+        // 另一笔旧账：DNG 的 IFD0 预览太小（GXR 160×120）时，老口径会拿 SubIFD 里那张
+        // 别的画（640×480 测试条纹）当缩略图，缓存里存的根本不是原图那幅。这类档也
+        // 重解一次（现在会走低精度显影），同样每进程一次。
+        if preview::is_raw(path)
+            && ph_retry(path, bw, bh)
+            && (is_placeholder(&img) || dng_gxr(path))
+        {
+            let t = match tier_thumb(path, bw, bh) {
+                Some(t) => t,
+                None => decode(path, bw, bh)?,
+            };
+            stash(path, bw, bh, &t.img, true);
+            return Ok(t);
+        }
         // 生成口径从「内接」换成「短边贴齐、长边保留」，但档位 key 没变（也不许变：
         // 全软件只有一档）。旧记录里那批内接图照样会命中，认出来就重解一次覆盖同键，
         // JPEG 和指纹一起重写（`stash(force)`），浏览到哪张修到哪张，不清库不换档。
@@ -373,9 +442,8 @@ fn decode_buf(
     // 预览段自己可能已经是正立的（Phase One IIQ），那它就不该再跟着主 raw 转。
     let po = if preview_upright(path) { 1 } else { o };
     let (ptw, pth) = if po >= 5 { (th, tw) } else { (tw, th) };
-    // RAW 的缩略图与预览**只用档里自带的那张**（2026-11-16 用户定：
-    // "软件自己显影出来的缩略图不算数"）。档里没有预览段、或那张预览是别的画
-    // （彩条）时，宁可给占位图，也不拿显影结果去冒充相机给的预览。
+    // RAW 的缩略图源顺序（2026-11-30 用户定）：档里自带的预览 → 没有预览才显影
+    // （低精度）→ 再不行才占位灰块。DNG 只认 IFD0 那张，避免 SubIFD 里别的画顶上来。
     let (made, oo) = if let Some(t) = from_embedded(path, ptw, pth, &buf) {
         (Ok(t), po)
     } else if let Some(r) = from_psd(path, ptw, pth) {
@@ -385,10 +453,29 @@ fn decode_buf(
         // SVG：WIC 没有位图解码器，按缩略图口径直接栅格化（见 svg.rs）。
         // 目标尺寸已经是 `svg::fit_box` 算好的矢量口径，不再走后面的缩放。
         (Ok(t), po)
+    } else if dng_gxr(path) {
+        // Ricoh GXR 的 DNG：SubIFD 里那张 640×480 是测试条纹，系统的 DNG 解码器
+        // 恰好挑面积最大的那张，WIC 这条路也不能走。先低精度显影（内容与原图一致、
+        // 225 格位也够看）；显影关着或失败才退回 IFD0 那张 160×120 的真预览——软，
+        // 但仍是同一幅画。两者都没有才摆占位图。
+        let made = develop_thumb(path, dtw, dth)
+            .or_else(|| {
+                let (w, h, b) = preview::dng_ifd0_bgra(path)?;
+                bgra_thumb(w, h, b, dtw, dth)
+            })
+            .map(|img| Thumb {
+                img,
+                from_preview: false,
+            })
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        (made, o)
     } else {
         // 档内预览撑不满、非得整幅解码：这时候才把剩下的字节补进来（同一份缓冲，
         // 头那截不再重读）。补不动就让下面的 `make_wic` 按文件名去读，跟以前一样。
-        if small && !full {
+        // **RAW 不补**：WIC 的内存流没有一家 RAW 解码器认（DNG 是系统扩展按文件名
+        // 解的，不走内存流），补进来只是白读几十 MB —— GPR 这类整档 30MB 以上，
+        // 读完还是解不出，接着才去显影，等于多花两三百毫秒。
+        if small && !full && !preview::is_raw(path) {
             full = grow_to_full(path, &mut buf);
         }
         // 没有可用的档内预览才要开原图，这一步才是内存大户。
@@ -410,12 +497,27 @@ fn decode_buf(
                 if !huge_file(path) {
                     _p.take();
                 }
-                // 三段全废（CRW / GPR / X3F 这类：机内没有预览段，WIC 和
-                // image 都没有它们的解码器）：交回错误，格子里摆占位图。
-                // 这里**不做显影兜底**——那等于自己造一张预览。
+                // WIC 和 image 都不认、档里又没有预览段（GPR / CRW 这类）：按
+                // 2026-11-30 用户定的口径，这时候才允许拿**显影结果**当缩略图——
+                // 缩略图优先由内嵌预览生成，没有内置预览才有了"解码出来的那张"。
+                // 再不行才交回错误摆占位图。
                 match from_image_lib(path, ptw, pth) {
                     Some(t) => (Ok(t), po),
-                    None => (Err(e), o),
+                    None => {
+                        // 显影是整份档读进内存（24MP 约 100MB 起），令牌得自己再要一张；
+                        // 先把上面那张 WIC 的还回去，免得同一个线程占两槽跟别人顶死。
+                        drop(_p.take());
+                        match develop_thumb(path, dtw, dth) {
+                            Some(img) => (
+                                Ok(Thumb {
+                                    img,
+                                    from_preview: false,
+                                }),
+                                o,
+                            ),
+                            None => (Err(e), o),
+                        }
+                    }
                 }
             }
         }
@@ -1171,8 +1273,16 @@ fn from_embedded(path: &str, bw: u32, bh: u32, head: &[u8]) -> Option<Thumb> {
     //    因为 WIC 直接出 226 宽，不用先落一张 24MB 的位图）；
     // 2. 扫不到才问 rawler——它按各家容器结构解析（RAF 的预览不在连续段里，
     //    只有它认），代价是全解成 DynamicImage 再缩。
-    // 两边都没有的老 Canon CRW 返回 None，交给 `decode_buf` 末尾的显影兜底。
+    // 两边都没有的（GPR / CRW 这类）返回 None，交给 `decode_buf` 末尾的显影兜底
+    // （2026-11-30 用户定：缩略图优先由内嵌预览生成，没有预览才允许拿解码结果）。
     if preview::is_raw(path) {
+        // Ricoh **GXR** 的 DNG 是这里唯一的例外：它的 SubIFD 里那张 640×480 是测试
+        // 条纹，"扫字节取最大 JPEG"扫到的是另一幅画。这条档一律交回 `decode_buf`，
+        // 由那儿做低精度显影（好过拿条纹冒充）。GR 的容器布局一模一样，但那张
+        // 640×480 就是真预览，老路没问题——所以只按机型区别对待（2026-11-30 用户定）。
+        if dng_gxr(path) {
+            return None;
+        }
         let mut cand: Option<(u32, u32, Rgba)> = None;
         if let Some(e) = embedded_frame(path, RAW_EMBED_MIN, head) {
             let (mut pw, mut ph) = (0u32, 0u32);
@@ -1352,6 +1462,34 @@ fn rawler_scaled_emit(
     let mut px = bgra_resize(sw, sh, bgra, tw, th)?;
     crate::rawdev::display_finish(&mut px, tw, th, path);
     Some((sw, sh, tw, th, px))
+}
+
+/// 档里一点预览都没有时的缩略图来源：真显影一次，再缩到成品尺寸。
+///
+/// 2026-11-30 用户定：**缩略图优先由内嵌预览生成，没有内置预览才用解码出来的那张**。
+/// 在此之前这条线遇到没有预览段的容器（GPR / CRW）一律摆占位灰块，格子里是灰的、
+/// 双击却能看到显影结果，两处对不上。
+///
+/// 同一天用户又定：**缩略图的显影可以只出低精度**，不必全精度。所以走
+/// [`crate::rawdev::develop_bgra_thumb`]（Bayer 档 4×4 分色合桶、跳过反卷积），
+/// 出来的图比原图小一个数量级，再缩到格子大小；反正 226×156 放不下全幅的细节。
+///
+/// `bw/bh` 是**存储方向**的成品尺寸（调用方已按方向换过轴），显影输出同样在存储
+/// 方向，最后摆正仍由 `decode_buf` 统一做。真解码开关关着就不做——那是用户明确
+/// 关掉的"显影"，缩略图也不该偷偷跑。
+fn develop_thumb(path: &str, bw: u32, bh: u32) -> Option<Rgba> {
+    if !(preview::is_raw(path) && raw_dev_on()) {
+        return None;
+    }
+    // 显影要把整份档读进内存再出平面（24MP 档约 100MB，X-Trans/四色还要全幅
+    // 288MB 的 f32 平面），令牌口径和 WIC 那条一样按大小卡槽；60MB 以上的
+    // 超大档连查看器都按两槽卡，缩略图不为它开特例——还按老样子摆占位。
+    if huge_file(path) {
+        return None;
+    }
+    let _p = if big_file(path) { big_permit() } else { None };
+    let (w, h, bgra) = crate::rawdev::develop_bgra_thumb(path)?;
+    bgra_thumb(w, h, bgra, bw, bh)
 }
 
 /// 一份 BGRA 缓冲按给死的 (tw,th) 缩成缩略图。RAW 的机内预览和显影结果

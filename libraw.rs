@@ -323,6 +323,45 @@ pub fn develop_planes(path: &str) -> Result<
     ),
     String,
 > {
+    develop_planes_binned(path, 1)
+}
+
+/// 低精度显影（**缩略图专用**）：和 [`develop_planes`] 同一条色彩链，但 Bayer
+/// 三色档先把 CFA 按 `bin×bin` 分色合桶再出平面——像素量降到 1/bin²，
+/// 省掉全幅 RCD 与反卷积半径估计。X-Trans / 四色档仍走全幅（见 [`bin_to_planes`]）。
+///
+/// 2026-11-30 用户定：缩略图要用显影生成时"可以生成低精度的，不需要生成全精度的"。
+/// 226×156 的格子里看不出 RCD 插出来的超奈奎斯特细节，却要为它把 24MP 解一遍。
+pub fn develop_planes_quick(path: &str, bin: usize) -> Result<
+    (
+        Vec<[f32; 3]>,
+        usize,
+        usize,
+        [f32; 3],
+        [[f32; 4]; 3],
+        [[f32; 4]; 3],
+        [f32; 4],
+        f32,
+    ),
+    String,
+> {
+    develop_planes_binned(path, bin.max(1))
+}
+
+#[allow(clippy::type_complexity)]
+fn develop_planes_binned(path: &str, bin: usize) -> Result<
+    (
+        Vec<[f32; 3]>,
+        usize,
+        usize,
+        [f32; 3],
+        [[f32; 4]; 3],
+        [[f32; 4]; 3],
+        [f32; 4],
+        f32,
+    ),
+    String,
+> {
     let c = decode_file(path)?;
     // X-Trans（Fuji）filters < 1000：走 ART xtrans 去马赛克；Bayer 走 rcd。
     let is_xtrans = c.filters < 1000;
@@ -442,7 +481,8 @@ pub fn develop_planes(path: &str) -> Result<
     // rld 自动半径（只在 Bayer 有意义）：ART deconvautoradius.cc 从 scale_colors
     // 之后的 raw CFA（0..65535 域，pre_mul 已乘进）算，maxRatio 是相邻像素比值，
     // 与整体尺度无关，upper_limit 只用于排除削顶像素，取满域 65535 即可。
-    let deconv_radius = if !is_xtrans && rw > 8 && c.raw_height > 8 {
+    // 低精度缩略图不算半径（反卷积是给 1:1 看的，226 宽的格子用不上，还得全幅扫一遍）。
+    let deconv_radius = if bin == 1 && !is_xtrans && rw > 8 && c.raw_height > 8 {
         let rows: Vec<*const f32> = (0..c.raw_height)
             .map(|y| unsafe { cfa.as_ptr().add(y * rw) })
             .collect();
@@ -465,22 +505,29 @@ pub fn develop_planes(path: &str) -> Result<
     // 照搬 ART：去马赛克永远全幅 rcd/xtrans，不做 2×2 半尺寸合桶。
     // 合桶省的是解码时间，但丢的是强边缘细节（实测 p99 从 138 掉到 94，
     // ART 是 126）——效果一致优先，查看器缩放到屏幕那一步再降采样。
-    let (r, g, b) = if is_xtrans {
-        xtrans_demosaic_prepared(&c, &mut cfa)
+    // 唯一的例外是缩略图口径（`bin > 1`，见 [`develop_planes_quick`]）：那本来就是
+    // 226×156 的格子，全幅 RCD 的细节一点留不住，直接分色合桶还把噪声压掉 bin² 份。
+    let (planes, ow, oh) = if bin > 1 && !is_xtrans && c.colors == 3 {
+        bin_to_planes(&cfa, rw, x0, y0, w, h, c.filters, bin, norm)
     } else {
-        rcd_demosaic_prepared(&c, &mut cfa)
-    };
-    let mut planes = vec![[0f32; 3]; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y + y0) * rw + (x + x0);
-            planes[y * w + x] = [
-                (r[i] as f64 / norm).max(0.0) as f32,
-                (g[i] as f64 / norm).max(0.0) as f32,
-                (b[i] as f64 / norm).max(0.0) as f32,
-            ];
+        let (r, g, b) = if is_xtrans {
+            xtrans_demosaic_prepared(&c, &mut cfa)
+        } else {
+            rcd_demosaic_prepared(&c, &mut cfa)
+        };
+        let mut planes = vec![[0f32; 3]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y + y0) * rw + (x + x0);
+                planes[y * w + x] = [
+                    (r[i] as f64 / norm).max(0.0) as f32,
+                    (g[i] as f64 / norm).max(0.0) as f32,
+                    (b[i] as f64 / norm).max(0.0) as f32,
+                ];
+            }
         }
-    }
+        (planes, w, h)
+    };
     // as-shot WB：cam_mul 归一绿（LibRaw cam_mul 通常已是 green≈1，这里强制归一）。
     // CHDK 的裸传感器档（按文件大小识别的 PowerShot A620 等）没有 WB 元数据，
     // cam_mul 全是 0；0 交给 ART 链会被 ArtPipe::new 拒掉（要求逐通道 >0），
@@ -495,7 +542,71 @@ pub fn develop_planes(path: &str) -> Result<
             [1.0, 1.0, 1.0]
         };
     }
-    Ok((planes, w, h, wb, c.rgb_cam, c.cmatrix, pm, deconv_radius))
+    Ok((planes, ow, oh, wb, c.rgb_cam, c.cmatrix, pm, deconv_radius))
+}
+
+/// 低精度显影的分色合桶：把 `bin×bin` 的 CFA 块按**颜色站**分别平均，直接得到
+/// bin 分之一尺寸的 RGB 平面（"合桶即去马赛克"，不做任何插值）。
+///
+/// 只给缩略图用。Bayer 三色档每个 bin×bin 块都含齐三个颜色；X-Trans（6×6 马赛克，
+/// 2×2 块里可能整块只有一个颜色）和四色档不走这里，调用方直接回落全幅 RCD。
+/// 缺色时用本块已有通道的均值兜底，宁可灰度也不出黑块。
+fn bin_to_planes(
+    cfa: &[f32],
+    rw: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    filters: u32,
+    bin: usize,
+    norm: f64,
+) -> (Vec<[f32; 3]>, usize, usize) {
+    let bw = (w / bin).max(1);
+    let bh = (h / bin).max(1);
+    let mut planes = vec![[0f32; 3]; bw * bh];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut sum = [0f64; 3];
+            let mut cnt = [0u32; 3];
+            for dy in 0..bin {
+                let y = y0 + by * bin + dy;
+                if y >= y0 + h || y >= cfa.len() / rw.max(1) {
+                    break;
+                }
+                for dx in 0..bin {
+                    let x = x0 + bx * bin + dx;
+                    if x >= x0 + w || x >= rw {
+                        break;
+                    }
+                    let ci = fc(filters, y as i32, x as i32);
+                    if ci >= 3 {
+                        continue;
+                    }
+                    sum[ci] += cfa[y * rw + x] as f64;
+                    cnt[ci] += 1;
+                }
+            }
+            let fallback = {
+                let mut s = 0.0f64;
+                let mut n = 0u32;
+                for ci in 0..3 {
+                    if cnt[ci] > 0 {
+                        s += sum[ci] / cnt[ci] as f64;
+                        n += 1;
+                    }
+                }
+                if n > 0 { s / n as f64 } else { 0.0 }
+            };
+            let mut px = [0f32; 3];
+            for ci in 0..3 {
+                let v = if cnt[ci] > 0 { sum[ci] / cnt[ci] as f64 } else { fallback };
+                px[ci] = (v / norm).max(0.0) as f32;
+            }
+            planes[by * bw + bx] = px;
+        }
+    }
+    (planes, bw, bh)
 }
 
 pub fn make_model(path: &str) -> (String, String) {

@@ -249,8 +249,22 @@ pub fn develop_bgra(path: &str) -> Option<(u32, u32, Vec<u8>)> {
 /// 1.8 倍以上，PPG 插出来的那些超奈奎斯特细节留不住，而合桶这一步顺手把
 /// 噪声平均掉 4 份，后面降噪也轻。22MP 的 CR2 实测显影 265ms → 135ms。
 pub fn develop_bgra_core(path: &str, want: (u32, u32)) -> Option<(u32, u32, Vec<u8>)> {
-    develop_core(path, want, None)
+    develop_core(path, want, None, 1)
 }
+
+/// 缩略图专用的**低精度**显影（2026-11-30 用户定：缩略图要显影时"可以生成低精度的，
+/// 不需要生成全精度的"）。和正片同一条色彩链，只把 Bayer 档的 CFA 先分色合桶
+/// `THUMB_BIN²` 再出平面，并跳过反卷积半径估计——226×156 的格子看不出全幅 RCD 的
+/// 细节，没必要为它把 24MP 完整走一遍。
+///
+/// 出图尺寸约原图 1/`THUMB_BIN`（裁切后的宽高取整），调用方自己再缩到格子大小。
+pub fn develop_bgra_thumb(path: &str) -> Option<(u32, u32, Vec<u8>)> {
+    develop_core(path, (0, 0), None, THUMB_BIN)
+}
+
+/// 缩略图低精度显影的合桶边长。4 表示每边取 4 个 CFA 站（像素量 1/16）：
+/// 24MP 出 1500×1000，缩到 226×156 仍有余量；再大会把合桶块撑到跨过强边缘。
+pub const THUMB_BIN: usize = 4;
 
 /// 同 [`develop_bgra_core`]，额外在色彩链**完全走完后**经 emit 交一版全幅 BGRA
 /// （与返回值同一份像素，调用方自己缩），供查看器先贴低清帧再换全幅。
@@ -260,13 +274,14 @@ pub fn develop_bgra_core_emit(
     want: (u32, u32),
     emit: &mut dyn FnMut(u32, u32, Vec<u8>),
 ) -> Option<(u32, u32, Vec<u8>)> {
-    develop_core(path, want, Some(emit))
+    develop_core(path, want, Some(emit), 1)
 }
 
 fn develop_core(
     path: &str,
     want: (u32, u32),
     mut emit: Option<&mut dyn FnMut(u32, u32, Vec<u8>)>,
+    bin: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
     // 不需要低清帧的线（缩略图/编辑）不传 emit，末尾那一次整幅拷贝也一并省掉。
     let want_emit = emit.is_some();
@@ -325,7 +340,13 @@ fn develop_core(
             let table_cam = crate::art::cam_for(&make, &model);
             let known_cam = table_cam.is_some();
             let t_raw = std::time::Instant::now();
-            if let Ok((planes, w, h, wb, rgb_cam, cmatrix, pm, deconv_radius)) = crate::libraw::develop_planes(path) {
+            // 缩略图口径（bin > 1）走低精度平面：分色合桶、不插值、不算反卷积半径。
+            let planes_res = if bin > 1 {
+                crate::libraw::develop_planes_quick(path, bin)
+            } else {
+                crate::libraw::develop_planes(path)
+            };
+            if let Ok((planes, w, h, wb, rgb_cam, cmatrix, pm, deconv_radius)) = planes_res {
                 let t_decode = t_raw.elapsed();
                 let sat = [1.0f32, 1.0, 1.0];
                 let mut emit_fast = |ew: u32, eh: u32, bgra: Vec<u8>| {
