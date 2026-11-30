@@ -1019,6 +1019,27 @@ pub fn source_to_box(
     })
 }
 
+/// 缩略图专用：同上，但缩放完把 alpha 合成到给定底色再丢弃 alpha。
+///
+/// 不是界面配色，是图像归一化：透明 PNG 经 WIC 缩放后透明区 RGB 会被预乘成近黑，
+/// 随后 `bgra_to_rgba` 又把 alpha 写成 255，于是“透明底”和“白底另存”的同一张图
+/// 在缓存 JPEG 里一个黑底一个白底，指纹差到搜不到。这里在丢 alpha 之前按 alpha
+/// 混回固定底色，让两条路落到同一份像素。查看/预览仍走 `source_to_box`，不动透明度。
+pub fn source_to_box_flat(
+    factory: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+    bw: u32,
+    bh: u32,
+    bg: [u8; 3],
+) -> Result<Rgba> {
+    let (tw, th, buf) = source_to_box_bgra(factory, src, bw, bh)?;
+    Ok(Rgba {
+        w: tw,
+        h: th,
+        px: bgra_to_rgba_on(&buf, tw * 4, tw, th, bg),
+    })
+}
+
 /// 同上，但保留 GDI 直接能用的 BGRA 行对齐缓冲，不做通道翻转。插值档自动挑。
 pub fn source_to_box_bgra(
     factory: &IWICImagingFactory,
@@ -1318,6 +1339,26 @@ pub(crate) fn bgra_to_rgba(buf: &[u8], stride: u32, w: u32, h: u32) -> Vec<u8> {
             d[0] = s[2];
             d[1] = s[1];
             d[2] = s[0];
+            d[3] = 0xFF;
+        }
+    }
+    out
+}
+
+/// 同上，但按 alpha 把像素合成到 `bg` 再写死不透明。只给缩略图用。
+pub(crate) fn bgra_to_rgba_on(buf: &[u8], stride: u32, w: u32, h: u32, bg: [u8; 3]) -> Vec<u8> {
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let row = &buf[y * stride as usize..][..w as usize * 4];
+        let dst = &mut out[y * w as usize * 4..][..w as usize * 4];
+        for (d, s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+            let a = s[3] as u32;
+            // 源是 BGRA：输出 RGB 对应 s[2], s[1], s[0]。
+            for c in 0..3 {
+                let src = s[2 - c] as u32;
+                let base = bg[c] as u32;
+                d[c] = ((src * a + base * (255 - a) + 127) / 255) as u8;
+            }
             d[3] = 0xFF;
         }
     }

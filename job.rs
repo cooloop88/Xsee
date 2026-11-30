@@ -985,7 +985,8 @@ pub fn make_wic(path: &str, bw: u32, bh: u32) -> Result<Thumb> {
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
-        crate::dec::source_to_box(&factory, &frame, bw, bh).map(|img| Thumb {
+        // 缩略图统一把透明像素压到白底；查看/预览不经过这里，透明度不受影响。
+        crate::dec::source_to_box_flat(&factory, &frame, bw, bh, [u8::MAX; 3]).map(|img| Thumb {
             img,
             from_preview: false,
         })
@@ -1002,7 +1003,8 @@ fn make_wic_mem(factory: &IWICImagingFactory, bytes: &[u8], bw: u32, bh: u32) ->
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
-        crate::dec::source_to_box(factory, &frame, bw, bh).map(|img| Thumb {
+        // 缩略图统一把透明像素压到白底；查看/预览不经过这里，透明度不受影响。
+        crate::dec::source_to_box_flat(factory, &frame, bw, bh, [u8::MAX; 3]).map(|img| Thumb {
             img,
             from_preview: false,
         })
