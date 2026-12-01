@@ -36031,6 +36031,11 @@ unsafe fn open_cmd_list(hwnd: HWND) {
     }
 }
 
+/// 地址栏下拉去重用的键：Windows 路径不分大小写，末尾的 `\` 也不该算成另一个目录。
+fn addr_hist_key(p: &str) -> String {
+    p.trim_end_matches('\\').to_lowercase()
+}
+
 /// 工具栏 ▾ 菜单此刻该有哪些项。皮肤名、历史路径都是现取的；图标库按原生那版平铺。
 fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
     match btn {
@@ -36054,11 +36059,18 @@ fn bar_items(a: &App, btn: usize) -> Vec<BItem> {
         }
         M_ADDR => {
             let mut v = Vec::new();
-            if a.hist.is_empty() {
-                v.push(BItem::off("还没有浏览记录"));
-            }
+            // 回退再进、来回切目录都会在历史里各记一条，同一个目录常常出现十几次。
+            // 下拉里只留最近的一次：从新到旧扫，见过的不再摆；编号仍指原下标，
+            // 点下去照旧能定位到那一条（回退/前进的历史本身不动）。
+            let mut seen = HashSet::new();
             for (i, h) in a.hist.iter().enumerate().rev() {
+                if !seen.insert(addr_hist_key(h)) {
+                    continue;
+                }
                 v.push(BItem::new(h.clone(), 3000 + i));
+            }
+            if v.is_empty() {
+                v.push(BItem::off("还没有浏览记录"));
             }
             v
         }
