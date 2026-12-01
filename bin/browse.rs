@@ -1392,7 +1392,7 @@ fn grid_ctx_off(a: &App, id: usize) -> bool {
     if a.ctx_at.is_none() || a.ctx_tree {
         return false;
     }
-    // "此电脑"层的落点全是特殊行（盘符、桌面入口）：删/彻底删/剪/改名画灰，
+    // "此电脑"层的落点全是特殊行（盘符、桌面/我的文档入口）：删/彻底删/剪/改名画灰，
     // 点了也不执行——键盘那头（Del、F2）由 command/begin_rename 里的同一道判断拦。
     if matches!(id, M_DEL | M_DEL_PERM | M_CUT | M_RENAME) && a.sel_protected() {
         return true;
@@ -2774,6 +2774,40 @@ fn desktop_dir() -> Option<String> {
     let home = user_home()?;
     let d = format!("{home}\\Desktop");
     Path::new(&d).is_dir().then_some(d)
+}
+
+/// 「我的文档」：先问系统的 Known Folder（OneDrive 重定向、文档目录搬到别的盘都认），
+/// 问不到再退用户目录下的 Documents。返回不带尾斜杠的真路径。
+fn documents_dir() -> Option<String> {
+    documents_cached().clone()
+}
+
+fn documents_cached() -> &'static Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+        if let Ok(pw) = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) } {
+            let s = unsafe { pw.to_string().ok() };
+            unsafe { CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void)) };
+            if let Some(s) = s {
+                let t = s.trim_end_matches('\\');
+                if !t.is_empty() && Path::new(t).is_dir() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        let home = user_home()?;
+        let d = format!("{home}\\Documents");
+        Path::new(&d).is_dir().then_some(d)
+    })
+}
+
+/// 这个路径是不是「我的文档」本身（大小写不敏感，尾斜杠可有可无）。
+fn is_documents_path(path: &str) -> bool {
+    documents_cached()
+        .as_ref()
+        .is_some_and(|d| d.eq_ignore_ascii_case(path.trim_end_matches('\\')))
 }
 
 /// 不带尾斜杠的用户目录。
@@ -4219,13 +4253,14 @@ impl App {
         !(self.has_up && i == 0)
     }
 
-    /// 树上这一行能不能改名、剪切、删除：盘符、“此电脑”这个虚拟根、用户主目录
-    /// 都不在其列。右键菜单和慢两连击共用这一条，口径不会各说一套。
+    /// 树上这一行能不能改名、剪切、删除：盘符、“此电脑”这个虚拟根、用户主目录、
+    /// 我的文档都不在其列。右键菜单和慢两连击共用这一条，口径不会各说一套。
     fn tree_editable(&self, path: &str) -> bool {
         let pt = path.trim_end_matches('\\');
         !tree_virtual(pt)
             && !net_is_server(pt)
             && !pt.eq_ignore_ascii_case(self.home.trim_end_matches('\\'))
+            && !is_documents_path(pt)
             && pt.len() > 3
     }
 
@@ -4569,7 +4604,7 @@ impl App {
         self.src = Src::Folder;
         self.view_title = d.clone();
         self.end_rebuild();
-        // "此电脑"这一层不是真目录：列桌面入口 + 全部逻辑盘符，与左树同款摆法。
+        // "此电脑"这一层不是真目录：列桌面、我的文档入口 + 全部逻辑盘符，与左树同款摆法。
         self.entries = if d == "此电脑" {
             drive_entries()
         } else {
@@ -4686,7 +4721,7 @@ impl App {
 
     /// 按当前排列方式重排。文件夹永远在前，缩略图/尺寸表按新下标重建。
     fn apply_sort(&mut self) {
-        // "此电脑"层（桌面在首、盘符按字母）的序是设计序，不进排序——
+        // "此电脑"层（桌面、我的文档在首，盘符按字母）的序是设计序，不进排序——
         // 跟文件选择器那一层同一个口径，点列头/选排列都不改这一层的摆法。
         // 但 sort_fit_src 得照跑：从分类页带着「按入库时间」切过来，排序键要归位，
         // 不然排序菜单的勾停在旧档上。
@@ -5735,7 +5770,7 @@ impl App {
         v
     }
 
-    /// 选区里有没有不许删/剪/改名的行（盘符、桌面入口）。
+    /// 选区里有没有不许删/剪/改名的行（盘符、桌面、我的文档入口）。
     /// "此电脑"层的行全是特殊行，菜单画灰和键盘命令共用这一条。
     fn sel_protected(&self) -> bool {
         self.selected_paths().iter().any(|p| is_protected_row(p))
@@ -10320,7 +10355,16 @@ unsafe fn paint_path(hdc: HDC, a: &mut App, s: &Theme) {
             let mut acc = format!("{first}\\");
             for pp in &parts[1..] {
                 acc.push_str(pp);
-                segs.push(((*pp).to_string(), acc.clone()));
+                // 桌面和我的文档按左树的叫法显示，别在面包屑里冒出英文 Desktop/Documents
+                // （它们上位也可能是 OneDrive 重定向后的路径，所以按整条真路径比对）。
+                let shown = if desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(&acc)) {
+                    "桌面".to_string()
+                } else if is_documents_path(&acc) {
+                    "我的文档".to_string()
+                } else {
+                    (*pp).to_string()
+                };
+                segs.push((shown, acc.clone()));
                 acc.push('\\');
             }
         }
@@ -18503,12 +18547,13 @@ fn is_drive_root(path: &str) -> bool {
     b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic()
 }
 
-/// "此电脑"层里不许删/剪/改名的行：盘符、桌面入口。桌面是用户目录下的真文件夹，
-/// 改名/删掉都是砸自己的家，提示一句就收。
+/// "此电脑"层里不许删/剪/改名的行：盘符、桌面入口、我的文档入口。它们都是
+/// 用户目录下（或系统指定的）真文件夹，改名/删掉都是砸自己的家，提示一句就收。
 fn is_protected_row(path: &str) -> bool {
     is_drive_root(path)
         || desktop_dir()
             .is_some_and(|d| d.eq_ignore_ascii_case(path.trim_end_matches('\\')))
+        || is_documents_path(path)
 }
 
 /// 把一条真实目录变成树节点（收藏夹/最近访问共用）：统一补尾斜杠，盘根不动。
@@ -18525,6 +18570,9 @@ fn dir_node(path: &str) -> Node {
         } else if desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(t)) {
             // 桌面目录在收藏夹/最近访问里也叫「桌面」，别冒出英文 Desktop。
             "桌面".to_string()
+        } else if is_documents_path(t) {
+            // 我的文档同理，别冒出英文 Documents。
+            "我的文档".to_string()
         } else {
             stem(t).to_string()
         },
@@ -19102,14 +19150,22 @@ fn recent_root_node(recents: &[String]) -> Node {
     }
 }
 
-/// "此电脑"层的列表内容：桌面入口在最前，后面是全部逻辑盘符。盘符来源和左树
+/// "此电脑"层的列表内容：桌面入口、我的文档入口，后面是全部逻辑盘符。盘符来源和左树
 /// `drive_nodes` 一致——位掩码一次拿全，不逐个 exists 探（断掉的映射盘会让整层拖成好几秒）。
-/// 桌面是用户目录下的真路径：双击照常进目录，只是显示名按左树根的叫法写作「桌面」
-/// （真名 Desktop 会冒英文，收藏夹/最近访问里 dir_node 也是这么改的）。
-/// 这一层的顺序就是设计序（桌面在首、盘符按字母），apply_sort 见此层直接跳过。
+/// 桌面和文档都是真路径：双击照常进目录，只是显示名按左树根的叫法写作「桌面」
+/// 「我的文档」（真名 Desktop / Documents 会冒英文，收藏夹/最近访问里 dir_node
+/// 也是这么改的）。
+/// 这一层的顺序就是设计序（桌面在首、文档次之、盘符按字母），apply_sort 见此层直接跳过。
 fn drive_entries() -> Vec<scan::Entry> {
     let mut out = Vec::new();
     if let Some(d) = desktop_dir() {
+        out.push(scan::Entry {
+            path: d,
+            is_dir: true,
+            is_image: false,
+        });
+    }
+    if let Some(d) = documents_dir() {
         out.push(scan::Entry {
             path: d,
             is_dir: true,
@@ -19127,6 +19183,18 @@ fn drive_entries() -> Vec<scan::Entry> {
 
 fn drive_nodes() -> Vec<Node> {
     let mut drives = Vec::new();
+    // 「我的文档」和盘符一起摆在「此电脑」下面，和列表层同一摆法（桌面之后、
+    // 盘符之前）。子项等展开时再读盘。
+    if let Some(d) = documents_dir() {
+        drives.push(Node {
+            name: "我的文档".into(),
+            path: format!("{d}\\"),
+            open: false,
+            loaded: false,
+            kids: Vec::new(),
+            pics: None,
+        });
+    }
     // 一次拿盘符位掩码，别对 C..Z 逐个 Path::exists()：盘不在位掩码里就不碰它。
     // 逐个探的时候，一个断掉的映射盘/网络盘会让每次探测都等重定向器超时，
     // 二十个字母就是二十次等待，启动直接被拖成好几秒。
@@ -19155,7 +19223,19 @@ fn build_roots(favs: &[String], recents: &[String]) -> Vec<Node> {
     if !recents.is_empty() {
         roots.push(recent_root_node(recents));
     }
-    // 桌面放在第一项并直接展开，桌面上的文件夹一眼就能点到
+    // 「我的文档」摆在桌面上面单独占一行，也是常用起点；子文件夹等展开或
+    // 走进这一支时再读盘。
+    if let Some(docs) = documents_dir() {
+        roots.push(Node {
+            name: "我的文档".into(),
+            path: format!("{docs}\\"),
+            open: false,
+            loaded: false,
+            kids: Vec::new(),
+            pics: None,
+        });
+    }
+    // 桌面紧接「我的文档」并直接展开，桌面上的文件夹一眼就能点到
     if let Some(desktop) = desktop_dir() {
         let kids = sub_dirs(&desktop);
         roots.push(Node {
@@ -24817,7 +24897,7 @@ unsafe fn begin_rename(hwnd: HWND, idx: usize) {
     if app_lock().ren_edit.is_some() {
         return;
     }
-    // 盘符、桌面入口（"此电脑"层的行）不在改名之列：提示一句就收，别把编辑框架上去。
+    // 盘符、桌面/我的文档入口（"此电脑"层的行）不在改名之列：提示一句就收，别把编辑框架上去。
     if app_lock()
         .entries
         .get(idx)
@@ -35099,6 +35179,10 @@ impl App {
             let base = desk.path.clone();
             let dp = base.trim_end_matches('\\').len();
             desk.open = true;
+            if !desk.loaded {
+                desk.kids = node_kids(&desk.path);
+                desk.loaded = true;
+            }
             let mut cur = base;
             let mut nodes = &mut desk.kids;
             let rest = d.get(dp..).unwrap_or("").trim_start_matches('\\');
@@ -35783,6 +35867,10 @@ impl App {
             && desktop_dir().is_some_and(|d| d.eq_ignore_ascii_case(&e.path))
         {
             return "桌面".to_string();
+        }
+        // 「我的文档」入口同理：树根和「此电脑」层都叫「我的文档」，别冒出英文 Documents。
+        if is_documents_path(&e.path) {
+            return "我的文档".to_string();
         }
         // 名字口径只有一支 `rename_show`：列上看到什么、改名框里就填什么。
         rename_show(&e.path, e.is_dir)
@@ -37223,7 +37311,7 @@ unsafe fn command(hwnd: HWND, id: usize) {
                 refresh(hwnd);
                 return;
             }
-            // "此电脑"层的落点全是特殊行（盘符、桌面）：不进回收站，提示一句就收。
+            // "此电脑"层的落点全是特殊行（盘符、桌面、我的文档）：不进回收站，提示一句就收。
             if paths.iter().any(|p| is_protected_row(p)) {
                 app_lock().msg = "这一项不能删除".to_string();
                 refresh(hwnd);
