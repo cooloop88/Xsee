@@ -31,7 +31,7 @@ JPEG / PNG / BMP / GIF / WebP 互转，每个格式各存一份自己的质量�
 把 Xsee 登记成图片格式的「打开方式」候选，每种格式配一张自己的图标牌（不是共用一个通用图标）。启动时会复查一遍这些登记，被别的程序或清理工具抹掉的会补回来。
 
 **外观**  
-24 套皮肤（浅色 / 深色 / 莫兰迪 / 撞色系列）和 47 套开源图标库都编在 exe 里，不用另外带文件；配色和每块字号都能自己改，改完只覆盖在你本机。
+20 套皮肤（浅色 / 深色 / 莫兰迪 / 撞色系列）和 15 套开源图标库都编在 exe 里，不用另外带文件；配色和每块字号都能自己改，改完只覆盖在你本机。
 
 **格式**  
 JPG、PNG、BMP、GIF、TIFF、ICO、WebP、PSD、AVIF、TGA、DDS、QOI、EXR、HDR、PNM（PBM / PGM / PPM / PAM）、JPEG XR（WDP / HDP / JXR），以及常见的 RAW（NEF / CR2 / CR3 / ARW / RW2 / DNG / ORF / RAF / PEF / SRW / X3F / 3FR / FFF / IIQ）。HEIC 和 AVIF 走系统解码器，装了相应扩展的机器上才出图。
@@ -163,7 +163,7 @@ Rust 依赖（`image`、`png`、`exr`、`jpeg-decoder`、`jpeg-encoder`、`cross
 - **西西图 SEESEE**（作者 WUHAO）——浏览器形态、解码与缩略图缓存的组织方式。
 - **ImageSearch**（作者 ldqk，MIT）——以图搜图的感知哈希 + 汉明距离思路，未接入它的代码。
 
-界面的 47 套版式图标取自 36 个开源图标库（Tabler、Lucide、Phosphor、Bootstrap Icons、Fluent、Material Symbols 等），菜单那一列固定在 Tabler 这一套。逐套的上游、许可证、版权行和取图口径记在 [`THIRD-PARTY.md`](THIRD-PARTY.md)，许可全文在 [`LICENSES/`](LICENSES)，每枚图标对应的上游图标名在 `LICENSES/glyph-names.json`。仓库里带的是摊平后的 SVG 路径（`resources/skins/图标/*.icons`），不二次分发上游的原始文件。
+界面的 15 套版式图标取自 15 个开源图标库（Phosphor、Iconoir、Material Design Icons、Carbon、Radix、Majesticons、Pixelarticons、Akar、TDesign、Grommet、Teenyicons、ProIcons、Famicons、Meteor、Mono），菜单那一列固定在 Tabler 这一套。逐套的上游、许可证、版权行和取图口径记在 [`THIRD-PARTY.md`](THIRD-PARTY.md)，许可全文在 [`LICENSES/`](LICENSES)，每枚图标对应的上游图标名在 `LICENSES/glyph-names.json`。仓库里带的是摊平后的 SVG 路径（`resources/skins/图标/*.icons`），不二次分发上游的原始文件。
 
 作者：星雨文成。
 
