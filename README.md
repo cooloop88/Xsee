@@ -31,30 +31,10 @@ JPEG / PNG / BMP / GIF / WebP 互转，每个格式各存一份自己的质量�
 把 Xsee 登记成图片格式的「打开方式」候选，每种格式配一张自己的图标牌（不是共用一个通用图标）。启动时会复查一遍这些登记，被别的程序或清理工具抹掉的会补回来。
 
 **外观**  
-皮肤 24 套（浅色 / 深色 / 莫兰迪 / 撞色系列，一个色系一个文件夹），配色和每块字号都能自己改，改完只覆盖在你本机。版式 47 套开源图标库可换，同样走文件：`skins\图标\` 下一套一个 `.icons`。`skins\` 目录 exe 旁边有就用它，没有就用 `%LOCALAPPDATA%\xsee\skins`，设置窗里也能单独指定。
+24 套皮肤（浅色 / 深色 / 莫兰迪 / 撞色系列）和 47 套开源图标库都编在 exe 里，不用另外带文件；配色和每块字号都能自己改，改完只覆盖在你本机。
 
 **格式**  
 JPG、PNG、BMP、GIF、TIFF、ICO、WebP、PSD、AVIF、TGA、DDS、QOI、EXR、HDR、PNM（PBM / PGM / PPM / PAM）、JPEG XR（WDP / HDP / JXR），以及常见的 RAW（NEF / CR2 / CR3 / ARW / RW2 / DNG / ORF / RAF / PEF / SRW / X3F / 3FR / FFF / IIQ）。HEIC 和 AVIF 走系统解码器，装了相应扩展的机器上才出图。
-
----
-
-## 上手
-
-从 [Release](https://github.com/cooloop88/Xsee/releases/tag/v0.1.0) 下载解压就能用，**不需要安装、不需要管理员权限**。
-
-```
-xsee\
-  xsee.exe          浏览窗口
-  skins\
-    图标\           47 套版式图标，一套一个 .icons
-    皮肤\           24 套皮肤，按色系分文件夹
-```
-
-把整个文件夹放哪都行。有三个小坑：
-
-- **第一次运行会弹蓝框**。这个 exe 没有购买代码签名证书，从浏览器下载下来会带上"来自 Internet"的标记，Windows 可能拦一次 SmartScreen。点「更多信息」→「仍要运行」就过去了，之后不再拦这个文件。这是没有 OV/EV 证书的正常现象，不是包被改过。
-- **别放在桌面根目录运行**。Windows 会把桌面下的文件按"从网上下载"处理，双击时弹一句"无法验证发布者"——这是系统对新文件的例行提示，不是软件问题。放 D 盘、E 盘或桌面下的子文件夹都不会弹。
-- 想让它成为双击图片的默认程序：软件里勾完关联后，仍然要在系统的「默认应用」设置里按文件类型选一次 Xsee。Windows 10/11 不允许任何程序静默改这一层，这不是本软件能绕过的。
 
 ---
 
@@ -64,7 +44,6 @@ xsee\
 | -------------------------------- | ----------------------------- |
 | 分类库、格式转换设置                       | exe 旁边的 `data\`（第一次建类别时才创建）   |
 | 缩略图缓存、版式偏好、每套皮肤的个人改动、搜图指纹库       | `%LOCALAPPDATA%\xsee\thumbs\` |
-| 皮肤（exe 旁没有 `skins\` 时）           | `%LOCALAPPDATA%\xsee\skins\`  |
 | 界面状态（当前皮肤、视图档、排序、窗口尺寸、上次目录、关联清单） | 注册表 `HKCU\Software\Xsee\UI`   |
 
 缓存目录可以用环境变量 `XSEE_CACHE_DIR` 指到别处。**删掉上面这些就等于清空全部本地记录**——软件不联网，不含任何云端服务，不会上传任何东西。
@@ -141,24 +120,24 @@ Xsee 那一格给的是墙钟不是 CPU 秒，跟 nomacs 那一行不能直接�
 
 ## 从源码构建
 
-只在 Windows 上构建，需要 Rust（edition 2024，1.85 以上）和 Windows SDK。代码在仓库的 `host\` 目录里，进去跑：
+只在 Windows 上构建，需要 Rust（edition 2024，1.85 以上）和 Windows SDK。在仓库根目录跑：
 
 ```
-cargo build --release --bin xsee      # 浏览窗口
+cargo build --release --bin xsee_glass      # 浏览窗口
 ```
 
-产物在 `target/release/`。**界面用的 `skins\` 不会自动跟着编译产物走**：把仓库根目录的 `skins\` 复制到 exe 旁边，47 套版式和 24 套皮肤才会出现在菜单里；不拷也能跑，exe 里编了一套 Lucide 图标和一套兜底配色顶着。`skins\` 里的文件改了下次启动就生效，不用重编译。发布用的二进制开了 strip 和 thin LTO（见 `Cargo.toml` 的 `[profile.release]`），比默认 release 配置小一圈。
+产物在 `target/release/`。出厂皮肤和图标档由 `build.rs` 从 `resources/skins/` 编进 exe，运行时不需要 exe 旁边再带 `skins\` 目录。发布用的二进制开了 strip 和 thin LTO（见 `Cargo.toml` 的 `[profile.release]`），比默认 release 配置小一圈。
 
 `build.rs` 调 Windows SDK 自带的 `rc.exe` 把图标编进 exe；没有 `rc.exe` 时只报一条警告并跳过图标，程序照常能跑。
 
-直接依赖只有 7 个 crate：`image`、`jpeg-decoder`、`jpeg-encoder`、`tiff`、`crossbeam-channel`、`windows`、`windows-core`，其余是它们的传递依赖。界面不挂任何 UI 框架，Win32 调用全走 `windows` 这套绑定。`src\bin\` 下除了这个正式窗口，还有一批开发期用的命令行探针（解码计时、图标生成、库检查等），不参与发布，可以忽略。
+直接依赖是 `image`、`png`、`exr`、`jpeg-decoder`、`jpeg-encoder`、`crossbeam-channel`、`rayon`、`flate2`、`serde`、`serde_json`、`windows`、`windows-core`，其余是它们的传递依赖。界面不挂任何 UI 框架，Win32 调用全走 `windows` 这套绑定。`bin\` 下除了这个正式窗口，还有一批开发期用的命令行探针（解码计时、图标生成、库检查等），不参与发布，可以忽略。
 
 ---
 
 ## 已知边界
 
 - 只支持 Windows。窗口全部自绘，因此高 DPI 缩放的观感是自己一套规则，不是系统控件的默认表现。
-- 不能替用户把 Xsee 设成文件类型的默认程序，系统那一层锁着（见上面「上手」）。
+- 不能替用户把 Xsee 设成文件类型的默认程序，系统那一层锁着。
 - 搜图阈值目前是写死的，界面上还没做成可调；「查找转过的／镜像的」在界面上有开关，取最小汉明距离那套优化已经实测过但没接进主流程。
 - 软件图标是字标，32 像素以下会发糊——这是字形本身决定的，不是压缩坏的。
 - 不连接任何在线服务，也不做云同步。分类库是自己的一份 `catalog.tsv`，导入导出只认它。
@@ -167,15 +146,24 @@ cargo build --release --bin xsee      # 浏览窗口
 
 ## 许可与致谢
 
-按 **GPL-3.0** 发布，全文见 [`LICENSE`](LICENSE)。可以自由使用、修改、分发；改了再分发时请同样以 GPL-3.0 公开源码。
+本项目按 **GPL-3.0** 发布，全文见 [`LICENSE`](LICENSE)。可以自由使用、修改、分发；改了再分发时请同样以 GPL-3.0 公开源码。
 
-开发中参考了三款开源项目，在此一并致谢：
+程序实际编入或改编了这些第三方代码：
 
-- **西西图 SEESEE**（作者 WUHAO）——浏览器形态、解码与缩略图缓存的做法
-- **ImageSearch**（作者 ldqk，MIT）——以图搜图的感知哈希 + 汉明距离思路，只借思路，未接入它的代码
-- **nomacs 3.22.4**（GPL-3.0）——`src/edit.rs` 里的像素运算参考了它的功能和参数口径，文件头注明了出处
+- **LibRaw 0.22.3**（LGPL-2.1 / CDDL-1.0 双许可）——RAW 解码主链，静态编进 exe。完整源码在 `third_party/LibRaw-0.22.3`，C 桥接层在 `third_party/libraw_bridge`。
+- **ART 1.26.11**（GPL-3.0）——显影链的颜色、色调曲线、镜头校正、锐化等算法从 ART 源码移植，源码在 `third_party/artalgo`，`art.rs` 和 `artalgo.cpp` 的文件头逐条注明了出处。
+- **GoPro VC-5**（Apache-2.0 / MIT 双许可）——GPR 的 VC-5 小波解码，源码在 `third_party/gpr_vc5`。
+- **rawler 0.8.0**（LGPL-2.1）——放在 `vendor/rawler`，只给 `--features rawler` 的开发探针用，默认发布版不链接。
 
-版式菜单里那 47 档工具栏图标取自 36 个开源图标库（Tabler、Lucide、Phosphor、Bootstrap Icons、Fluent、Material Symbols 等），菜单那一列固定用 Tabler 那一套。每套的上游、许可证和版权行逐条记在 [`THIRD-PARTY.md`](THIRD-PARTY.md)，许可全文在 [`LICENSES/`](LICENSES)，每枚图标对应上游哪个图标名在 `LICENSES/glyph-names.json`。仓库里带的是摊平过的 SVG 路径：47 套版式在 `skins\图标\*.icons`（一套一个文本文件），菜单那一列在 `src/menuicons.rs` 里编进 exe。不二次分发上游的原始文件。
+Rust 依赖（`image`、`png`、`exr`、`jpeg-decoder`、`jpeg-encoder`、`crossbeam-channel`、`rayon`、`flate2`、`serde`、`serde_json`、`windows`、`windows-core` 等）都是 MIT / Apache-2.0 / BSD-3-Clause 这类宽松许可，具体版本和许可以 [`Cargo.lock`](Cargo.lock) 及各 crate 自带的 LICENSE 为准。
+
+开发中参考了这些项目的做法：
+
+- **nomacs 3.22.4**（GPL-3.0）——`edit.rs` 的图像编辑像素运算和参数口径参考了它的 `DkImageStorage` / `DkManipulatorsIpl`，文件头已注明。
+- **西西图 SEESEE**（作者 WUHAO）——浏览器形态、解码与缩略图缓存的组织方式。
+- **ImageSearch**（作者 ldqk，MIT）——以图搜图的感知哈希 + 汉明距离思路，未接入它的代码。
+
+界面的 47 套版式图标取自 36 个开源图标库（Tabler、Lucide、Phosphor、Bootstrap Icons、Fluent、Material Symbols 等），菜单那一列固定在 Tabler 这一套。逐套的上游、许可证、版权行和取图口径记在 [`THIRD-PARTY.md`](THIRD-PARTY.md)，许可全文在 [`LICENSES/`](LICENSES)，每枚图标对应的上游图标名在 `LICENSES/glyph-names.json`。仓库里带的是摊平后的 SVG 路径（`resources/skins/图标/*.icons`），不二次分发上游的原始文件。
 
 作者：星雨文成。
 
