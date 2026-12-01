@@ -31,7 +31,7 @@ JPEG / PNG / BMP / GIF / WebP 互转，每个格式各存一份自己的质量�
 把 Xsee 登记成图片格式的「打开方式」候选，每种格式配一张自己的图标牌（不是共用一个通用图标）。启动时会复查一遍这些登记，被别的程序或清理工具抹掉的会补回来。
 
 **外观**  
-20 套皮肤（浅色 / 深色 / 莫兰迪 / 撞色系列）和 15 套开源图标库都编在 exe 里，不用另外带文件；配色和每块字号都能自己改，改完只覆盖在你本机。
+20 套皮肤（浅色 / 深色各 10 套）和 15 套开源图标库都编在 exe 里，不用另外带文件；配色和每块字号都能自己改，改完只覆盖在你本机。
 
 **格式**  
 JPG、PNG、BMP、GIF、TIFF、ICO、WebP、PSD、AVIF、TGA、DDS、QOI、EXR、HDR、PNM（PBM / PGM / PPM / PAM）、JPEG XR（WDP / HDP / JXR），以及常见的 RAW（NEF / CR2 / CR3 / ARW / RW2 / DNG / ORF / RAF / PEF / SRW / X3F / 3FR / FFF / IIQ）。HEIC 和 AVIF 走系统解码器，装了相应扩展的机器上才出图。
