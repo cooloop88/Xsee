@@ -169,4 +169,4 @@ Rust 依赖（`image`、`png`、`exr`、`jpeg-decoder`、`jpeg-encoder`、`cross
 
 ## 版本
 
-当前 **0.1.0**。程序崩溃时会往 `%TEMP%\xsee-panic.log` 写一行原因，自己排查时先看它。
+当前 **1.0.0**。程序崩溃时会往 `%TEMP%\xsee-panic.log` 写一行原因，自己排查时先看它。

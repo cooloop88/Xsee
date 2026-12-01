@@ -2,7 +2,7 @@
 # 悬浮玻璃那一套版式的分叉。库名沿用 xsee_host：三个入口的 use 一行不用改。
 # 产物一律带 _glass 后缀，和 src/ 编出来的那几个 exe 不同名，两版可以并排放着比。
 name = "xsee_glass"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 
 # 发布版体积优先：strip 去符号，LTO + 单 codegen unit 合并代码段（全量重编约 3 分半）。
@@ -219,7 +219,7 @@ path = "bin/frame_probe.rs"
 name = "winshot"
 path = "bin/winshot.rs"
 
-# 把全部图标摊成一张 PNG（菜单那一套 + 47 套版式），逐枚看图形对不对
+# 把全部图标摊成一张 PNG（菜单那一套 + 15 套版式），逐枚看图形对不对
 [[bin]]
 name = "glyphgrid"
 path = "bin/glyphgrid.rs"
@@ -234,7 +234,7 @@ path = "bin/skin_probe.rs"
 name = "layout_probe"
 path = "bin/layout_probe.rs"
 
-# 把 glyphs::all() 重新写成 skins\图标\*.icons（改了内置那套或加了新槽时用）
+# 把 glyphs::all() 重新写成 resources/skins/图标/*.icons（改了内置那套或加了新槽时用）
 [[bin]]
 name = "mkglyphs"
 path = "bin/mkglyphs.rs"
